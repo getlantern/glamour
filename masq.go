@@ -85,8 +85,9 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	// Defaults replace only zero values, so a negative one would survive and
 	// quietly disable forwarding or admission.
 	if c.Bandwidth < capWire {
-		// Bandwidth is also the token bucket's burst; under one datagram,
-		// nothing could ever be forwarded.
+		// Bandwidth is also the burst of the bucket toward the target, so it
+		// must hold the largest client datagram the server reads (capWire),
+		// or that datagram could never be forwarded.
 		return c, fmt.Errorf("glamour: masquerade bandwidth must be at least %d bytes/s", capWire)
 	}
 	if c.Burst < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
@@ -99,6 +100,9 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	}
 	return c, nil
 }
+
+// relayBuf is the largest target reply the relay reads.
+const relayBuf = 65535
 
 type masquerade struct {
 	cfg    MasqueradeConfig
@@ -249,6 +253,13 @@ func sourcePrefix(a netip.Addr) netip.Prefix {
 	return p
 }
 
+// replyBurst is the fixed burst of the bucket toward clients: large enough
+// for the biggest reply relay can read, so no reply is starved by a burst
+// smaller than itself however busy the other flows are.
+func (m *masquerade) replyBurst() float64 {
+	return float64(max(m.cfg.Bandwidth, relayBuf))
+}
+
 func (m *masquerade) forwarding(ap netip.AddrPort) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -342,7 +353,7 @@ func (m *masquerade) send(f *fwdFlow, d []byte, now int64) {
 // return-routability byte budget and the bandwidth cap.
 func (m *masquerade) relay(f *fwdFlow) {
 	defer m.remove(f)
-	buf := make([]byte, 65535)
+	buf := make([]byte, relayBuf)
 	client := net.UDPAddrFromAddrPort(f.client)
 	for {
 		now := m.clock()
@@ -368,7 +379,7 @@ func (m *masquerade) relay(f *fwdFlow) {
 			continue
 		}
 		m.mu.Lock()
-		ok := m.toClient.take(float64(n), float64(m.cfg.Bandwidth), float64(max(m.cfg.Bandwidth, n)), now) // a reply larger than the burst must still pass eventually
+		ok := m.toClient.take(float64(n), float64(m.cfg.Bandwidth), m.replyBurst(), now)
 		m.mu.Unlock()
 		if !ok {
 			m.stats.MasqBudgetDrop.Add(1)

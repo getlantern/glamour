@@ -1230,3 +1230,32 @@ func TestUnframedHintsIgnoreWireCap(t *testing.T) {
 		t.Fatalf("an unframed spec's QUIC hints followed the prelude-only wire cap: %+v", h)
 	}
 }
+
+func TestUnframedInitialOverrideIgnoresWireCap(t *testing.T) {
+	_, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_wire":1000},"transport":{"quic":{"initial_packet_size":1200}},
+		"prelude":[{"when":"flow_start","size":8,"content":{"random":{}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatalf("an unframed spec's initial_packet_size was held to the prelude-only wire cap: %v", err)
+	}
+}
+
+// TestLargeReplyNotStarved: the client-bound bucket's burst is fixed and
+// covers any reply relay reads, so small replies on other flows can't keep
+// a large one from ever passing.
+func TestLargeReplyNotStarved(t *testing.T) {
+	m := &masquerade{cfg: MasqueradeConfig{Bandwidth: capWire}}
+	now := int64(1)
+	for i := 0; i < 50; i++ { // a steady stream of small replies
+		m.toClient.take(1200, float64(m.cfg.Bandwidth), m.replyBurst(), now)
+		now += int64(600 * time.Millisecond)
+	}
+	passed := false
+	for i := 0; i < 60 && !passed; i++ {
+		now += int64(time.Second)
+		passed = m.toClient.take(4000, float64(m.cfg.Bandwidth), m.replyBurst(), now)
+		m.toClient.take(1200, float64(m.cfg.Bandwidth), m.replyBurst(), now)
+	}
+	if !passed {
+		t.Fatal("a reply larger than the bandwidth never passed")
+	}
+}

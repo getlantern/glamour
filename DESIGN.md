@@ -801,7 +801,8 @@ matching exemption in `hy2`'s validation.
 
 `Program.QUICHints()` sets the sing-quic `QUICOptions`:
 
-- `InitialPacketSize` = clamp(1232 − O, 1200, 1452 − O). This generalizes the
+- `InitialPacketSize` = clamp(1232 − O, 1200, 1452 − O), and for specs with
+  framing at most the wire cap less O. This generalizes the
   hard-coded 1200 in `transport/hy2/hy2.go`.
 - `DisablePathMTUDiscovery` = !DF, or, for specs with framing, the wire cap
   less O can't carry quic-go's 1452-byte probes (a probe would then fail

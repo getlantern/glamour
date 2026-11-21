@@ -75,7 +75,7 @@ func (p *Program) Explain() string {
 	if h.DisablePathMTUDiscovery {
 		pmtud = "PMTUD off even with DF"
 	}
-	fmt.Fprintf(&b, "quic hints:  initial packet size %d, %s\n", h.InitialPacketSize, pmtud)
+	fmt.Fprintf(&b, "quic:        initial packet size %d, %s\n", h.InitialPacketSize, pmtud)
 	if tr := p.transport; tr != (Transport{}) {
 		fmt.Fprintf(&b, "transport:   %s\n", transportString(tr))
 	}

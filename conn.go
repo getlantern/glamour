@@ -31,7 +31,8 @@ type Conn struct {
 
 	closed atomic.Bool
 	done   chan struct{} // closed by Close; interrupts gap waits
-	wdl    atomic.Int64  // write deadline, Unix ns; 0 for none
+	dlMu   sync.Mutex
+	wdl    time.Time     // write deadline (zero for none); keeps its monotonic reading
 	wdlCh  chan struct{} // signalled when the write deadline changes
 }
 
@@ -104,8 +105,8 @@ func (c *Conn) wait(d time.Duration) error {
 	end := time.Now().Add(d)
 	for {
 		left, err := time.Until(end), error(nil)
-		if dl := c.wdl.Load(); dl != 0 {
-			untilDL := time.Until(time.Unix(0, dl))
+		if dl := c.writeDeadline(); !dl.IsZero() {
+			untilDL := time.Until(dl)
 			if untilDL <= 0 {
 				return os.ErrDeadlineExceeded
 			}
@@ -121,7 +122,7 @@ func (c *Conn) wait(d time.Duration) error {
 		case <-t.C:
 			if err != nil {
 				// The deadline may have moved later as the timer fired.
-				if dl := c.wdl.Load(); dl == 0 || time.Until(time.Unix(0, dl)) > 0 {
+				if dl := c.writeDeadline(); dl.IsZero() || time.Until(dl) > 0 {
 					continue
 				}
 			}
@@ -248,12 +249,16 @@ func (c *Conn) SetDeadline(t time.Time) error {
 	return c.c.SetDeadline(t)
 }
 
+func (c *Conn) writeDeadline() time.Time {
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
+	return c.wdl
+}
+
 func (c *Conn) setWriteDeadline(t time.Time) {
-	if t.IsZero() {
-		c.wdl.Store(0)
-	} else {
-		c.wdl.Store(t.UnixNano())
-	}
+	c.dlMu.Lock()
+	c.wdl = t
+	c.dlMu.Unlock()
 	select {
 	case c.wdlCh <- struct{}{}:
 	default: // a wake-up is already pending
