@@ -20,6 +20,12 @@ func (p *Program) openersDistinct() bool {
 		if a.trig != tFlowStart || a.tmpl == nil {
 			continue
 		}
+		// An opener must not parse as framed data either: the server tries
+		// the framing first, so an opener that decoded as data would skip
+		// replay admission.
+		if len(p.layers) > 0 && !constsDiffer(a.tmpl, p.wire()) {
+			return false
+		}
 		for _, b := range p.preludes {
 			if b.trig == tFlowStart || b.tmpl == nil {
 				continue
@@ -1030,6 +1036,13 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 			}
 			p.hsReply[on] = rep
 		}
+		// A reply that itself draws a reply would bounce between two peers
+		// forever.
+		for _, rep := range p.hsReply {
+			if _, loops := p.hsReply[rep]; loops {
+				return fmt.Errorf("handshake.responder: reply %q is itself answered, so two peers would reply to each other forever", p.msgs[rep].name)
+			}
+		}
 		if h.AdoptOn != "" {
 			i, err := idx(h.AdoptOn)
 			if err != nil {
@@ -1216,6 +1229,21 @@ func checkNonceEntropy(w *layer, ranges [][2]int) error {
 	}
 	if !perPacket {
 		return errors.New("must include an on_send counter or a random field, which changes on every packet")
+	}
+	// Without a counter, uniqueness rests on random bits alone, and random
+	// nonces collide at about the square root of their space: 48 bits are
+	// likely to repeat within 2^24 packets under one key.
+	counter, random := false, 0
+	for _, f := range w.fields {
+		switch {
+		case f.kind == fCounter && !f.perMessage && f.step != 0 && coveredLowBits(&f, ranges) > bits.TrailingZeros64(f.step):
+			counter = true
+		case f.kind == fRandom:
+			random += coveredBits(&f, ranges)
+		}
+	}
+	if !counter && random < 64 {
+		return fmt.Errorf("relies on %d random bits with no on_send counter; random-only nonces need at least 64 to avoid birthday collisions", random)
 	}
 	if entropy < 32 {
 		return fmt.Errorf("covers %d bits of counter, timestamp or random fields; at least 32 are required", entropy)

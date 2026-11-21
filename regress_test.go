@@ -765,7 +765,7 @@ func TestOnlyOpenersAdmit(t *testing.T) {
 		{ "name": "qts", "bytes": 4, "kind": "timestamp", "unit": "s", "epoch": "unix" }, { "name": "qtag", "bytes": 8, "kind": "tag" } ] } },
     { "when": "flow_start"`, form)
 	}
-	ambiguous := strings.Replace(string(b), `{ "when": "flow_start"`, periodic(1), 1)
+	ambiguous := strings.Replace(string(b), `{ "when": "flow_start"`, periodic(3), 1) // the opener's form
 	if p, err := CompileJSON([]byte(ambiguous), CompileOptions{}); err != nil || p.Masquerade() {
 		t.Fatalf("an opener indistinguishable from a periodic prelude allowed masquerade (%v)", err)
 	}
@@ -903,5 +903,145 @@ func TestStaleReadmissionIsBounded(t *testing.T) {
 	}
 	if srv.servedBefore(s, ap, ps, 1+int64(3*time.Minute)) {
 		t.Fatal("a long-stale peer entry re-admitted its address")
+	}
+}
+
+func TestCopilotRound1Rejects(t *testing.T) {
+	cases := map[string]string{
+		"reply cycle": `{"shaping":1,"framing":{"stages":[{"header":[{"name":"t","bytes":1,"kind":"message"},{"bytes":4,"kind":"random"}],
+			"messages":{"d":{"value":0,"payload":true},"st":{"value":2}},"handshake":{"responder":[{"on":"st","reply":"st"}]}}]}}`,
+		"48 random nonce bits": `{"shaping":1,"key":{"kdf":"hkdf-sha256"},"framing":{"stages":[{"header":[{"name":"n","bytes":6,"kind":"random"}]},
+			{"cipher":"chacha20","nonce":["n"],"nonce_pad":"key"}]}}`,
+		"stun over max_wire": `{"shaping":1,"limits":{"max_wire":16},"prelude":[{"when":"flow_start","content":{"stun_binding_request":{}}}]}`,
+		"initial over max_wire": `{"shaping":1,"key":{"kdf":"raw"},"limits":{"max_wire":1232},"framing":{"stages":[{"header":[{"name":"s","bytes":8,"kind":"random"}]},
+			{"cipher":"blake2b256-xor","salt":"s"}]},"transport":{"quic":{"initial_packet_size":1232}}}`,
+	}
+	for name, js := range cases {
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+			t.Errorf("%s: compiled", name)
+		}
+	}
+	// An opener that would also parse as framed data rules out masquerade.
+	b, _ := BuiltinJSON("h3-tagged")
+	same := strings.Replace(string(b), `"name": "pform", "bits": 2, "kind": "const", "value": 3`, `"name": "pform", "bits": 2, "kind": "const", "value": 1`, 1)
+	if p, err := CompileJSON([]byte(same), CompileOptions{}); err != nil || p.Masquerade() {
+		t.Fatalf("an opener indistinguishable from framed data allowed masquerade (%v)", err)
+	}
+}
+
+func TestMatchNextRespectsMaxWire(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_wire":1232},"prelude":[{"when":"client_hello","size":"match_next","size_fallback":1200,
+		"content":{"quic_invalid_initial":{"version":"reserved_random","dcid_len":8,"scid_len":8}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dgs := newPair(t, p).send(t, quicInitial(1400))
+	if len(dgs) != 2 || len(dgs[0].B) != 1200 {
+		t.Fatalf("prelude %d bytes, want the 1200-byte fallback under max_wire 1232", len(dgs[0].B))
+	}
+}
+
+// TestEncodeErrorLeavesNoTrace: the public Flow.Encode undoes itself on
+// error, so a retry still sends the opener.
+func TestEncodeErrorLeavesNoTrace(t *testing.T) {
+	f, _ := mustBuiltin(t, "h3-tagged").NewFlow(Env{Key: testKey, Role: RoleClient})
+	var b Batch
+	if err := f.Encode(&b, make([]byte, capWire), 0); err == nil || b.Len() != 0 {
+		t.Fatalf("oversized encode: err %v, %d datagrams left in the batch", err, b.Len())
+	}
+	f.Encode(&b, shortHeader(50, 1), 0)
+	if b.Len() != 2 {
+		t.Fatalf("retry sent %d datagrams; the opener was consumed by the failed encode", b.Len())
+	}
+}
+
+// TestReceiveKeepsPeriodicAlive: receive traffic alone counts as activity
+// for while_active_ms, and rearms the timer.
+func TestReceiveKeepsPeriodicAlive(t *testing.T) {
+	p, _ := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":{"periodic_ms":1000,"while_active_ms":1500},"content":{"stun_binding_request":{}}}]}`), CompileOptions{})
+	raw := listen(t)
+	c, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{})
+	c.Write(shortHeader(50, 1))
+	buf := make([]byte, 2048)
+	raw.SetReadDeadline(time.Now().Add(time.Second))
+	_, from, _ := raw.ReadFrom(buf)
+	go func() {
+		for i := 0; i < 40; i++ { // the peer keeps sending; we never write again
+			raw.WriteTo([]byte("x"), from)
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			if _, err := c.Read(b); err != nil {
+				return
+			}
+		}
+	}()
+	stun := 0
+	deadline := time.Now().Add(3500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		raw.SetReadDeadline(deadline)
+		n, _, err := raw.ReadFrom(buf)
+		if err != nil {
+			break
+		}
+		if n == 20 {
+			stun++
+		}
+	}
+	c.Close()
+	if stun < 2 {
+		t.Fatalf("%d periodic preludes while the peer kept sending; receive activity should keep them going", stun)
+	}
+}
+
+// TestClientChosenIDsDontValidate: a target echoing the client's own DCID
+// as a source ID (QUIC error replies do) proves nothing.
+func TestClientChosenIDsDontValidate(t *testing.T) {
+	f := &fwdFlow{}
+	client := []byte{0xc0, 0, 0, 0, 1, 4, 7, 7, 7, 7, 0, 0}
+	f.recordClientIDs(client)
+	echo := []byte{0xc0, 0, 0, 0, 1, 0, 4, 7, 7, 7, 7, 0}
+	f.recordIssuedCID(echo)
+	if f.matchesIssuedCID(client) {
+		t.Fatal("an echoed client-chosen ID validated the flow")
+	}
+}
+
+// TestReplayCacheFailsClosed: once an opener on a served flow goes
+// unrecorded for lack of room, no new flow is admitted until it expires,
+// even after the cache rotates and has room again.
+func TestReplayCacheFailsClosed(t *testing.T) {
+	p := mustBuiltin(t, "h3-tagged")
+	k, _ := p.deriveKeys(testKey)
+	base := time.Now().UnixNano()
+	c := &codec{p: p, k: k}
+	_, c.clk = (&Env{Clock: func() int64 { return 0 }, WallStart: base}).clock()
+	// gen makes an opener stamped at server time at, so it is fresh then.
+	gen := func(at int64) []byte {
+		f, _ := p.NewFlow(Env{Key: testKey, Role: RoleClient, Clock: func() int64 { return 0 }, WallStart: base + at})
+		var b Batch
+		f.Encode(&b, shortHeader(50, 1), 0)
+		return bytes.Clone(b.d[0].B)
+	}
+	tmpl := p.preludes[0].tmpl
+	window := int64(time.Minute)
+	gen1 := 2*window + 2e9 // one cache generation
+	run := func(fill bool) bool {
+		r := newReplayCaches(window, 1)
+		r.admit(c, gen(1), tmpl, 1) // fills the one slot
+		if fill {
+			r.record(c, gen(gen1-1e9), tmpl, gen1-1e9) // no room: unrecorded
+		}
+		at := gen1 + 1e9 // rotated: the cache has room again
+		return r.admit(c, gen(at), tmpl, at)
+	}
+	if !run(false) {
+		t.Fatal("control: a fresh opener after rotation was refused")
+	}
+	if run(true) {
+		t.Fatal("admitted a new flow while an unrecorded opener could still be replayed")
 	}
 }

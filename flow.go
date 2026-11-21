@@ -86,6 +86,18 @@ func (p *Program) newFlow(e Env, clk clock, df bool) (*flow, error) {
 
 func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 	f.save()
+	n0, pending0 := len(out.d), out.pending
+	if err := f.encode(out, pkt, now); err != nil {
+		// Leave no trace: the caller may retry, and external callers have
+		// no way to undo a half-applied encode themselves.
+		f.unsent()
+		out.d, out.pending = out.d[:n0], pending0
+		return err
+	}
+	return nil
+}
+
+func (f *flow) encode(out *Batch, pkt []byte, now int64) error {
 	f.lastActive = now
 	if f.role == RoleClient {
 		for i, pr := range f.p.preludes {
@@ -229,6 +241,15 @@ func (f *flow) Decode(d []byte, now int64) ([]byte, []byte, bool) {
 		return f.reasmOut[:n], reply, true
 	}
 	return dec.payload, reply, true
+}
+
+func (p *Program) hasPeriodic() bool {
+	for _, pr := range p.preludes {
+		if pr.trig == tPeriodic {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Program) wireTagged() bool { return len(p.layers) > 0 && p.wire().tagField >= 0 }

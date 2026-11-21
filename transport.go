@@ -119,7 +119,7 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 	if q := t.QUIC; q != nil {
 		// The Initial must still fit the path once the framing overhead is
 		// added; above 1232 it relies on the path's real MTU.
-		out.InitialPacketSize = try("quic.initial_packet_size", q.InitialPacketSize, minPacketSize, maxPacketSize-p.overhead)
+		out.InitialPacketSize = try("quic.initial_packet_size", q.InitialPacketSize, minPacketSize, min(maxPacketSize, p.lim.wire)-p.overhead)
 		if q.InitialPacketSize != nil && *q.InitialPacketSize+p.overhead > capPaddedNoDF {
 			p.warnings = append(p.warnings, fmt.Sprintf(
 				"transport.quic.initial_packet_size %d plus %d bytes of overhead exceeds the 1232-byte IPv6 minimum; paths with a smaller MTU will drop the Initial",

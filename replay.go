@@ -47,23 +47,23 @@ func (g *replayGuard) rotateLocked(now int64) {
 	}
 }
 
-// insert records tag, reporting false if it was already present or the
-// current generation is full.
-func (g *replayGuard) insert(tag uint64, now int64) bool {
+// insert records tag. ok is false if it was already present or could not
+// be stored; full says the generation had no room.
+func (g *replayGuard) insert(tag uint64, now int64) (ok, full bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.rotateLocked(now)
-	if _, ok := g.cur[tag]; ok {
-		return false
+	if _, seen := g.cur[tag]; seen {
+		return false, false
 	}
-	if _, ok := g.prev[tag]; ok {
-		return false
+	if _, seen := g.prev[tag]; seen {
+		return false, false
 	}
 	if len(g.cur) >= g.max {
-		return false
+		return false, true
 	}
 	g.cur[tag] = struct{}{}
-	return true
+	return true, false
 }
 
 // replayCaches records openers: the flow_start preludes that alone may open
@@ -72,6 +72,12 @@ func (g *replayGuard) insert(tag uint64, now int64) bool {
 type replayCaches struct {
 	windowNS int64
 	openers  *replayGuard
+
+	mu sync.Mutex
+	// closedUntil: an opener on a served flow went unrecorded because the
+	// cache was full, so it stays replayable until its timestamp expires.
+	// Until then no new flow is admitted (fail closed).
+	closedUntil int64
 }
 
 func newReplayCaches(windowNS int64, max int) *replayCaches {
@@ -82,13 +88,27 @@ func newReplayCaches(windowNS int64, max int) *replayCaches {
 // and recorded.
 func (r *replayCaches) admit(c *codec, d []byte, l *layer, now int64) bool {
 	tag, ok := stamp(c, d, l, now, r.windowNS)
-	return ok && r.openers.insert(tag, now)
+	if !ok {
+		return false
+	}
+	r.mu.Lock()
+	closed := now < r.closedUntil
+	r.mu.Unlock()
+	if closed {
+		return false
+	}
+	inserted, _ := r.openers.insert(tag, now)
+	return inserted
 }
 
 // record notes an opener seen on a flow already served (a spec may send
 // several), so it cannot be replayed to open another.
 func (r *replayCaches) record(c *codec, d []byte, l *layer, now int64) {
 	if tag, ok := stamp(c, d, l, now, r.windowNS); ok {
-		r.openers.insert(tag, now)
+		if _, full := r.openers.insert(tag, now); full {
+			r.mu.Lock()
+			r.closedUntil = max(r.closedUntil, now+2*r.windowNS+2e9)
+			r.mu.Unlock()
+		}
 	}
 }

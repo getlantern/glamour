@@ -145,6 +145,11 @@ type fwdFlow struct {
 	scids [4][]byte
 	nscid int // filled slots
 	next  int // next slot to overwrite once full
+	// IDs the client chose (its long-header DCIDs and SCIDs). A target can
+	// echo one back as a source ID, a QUIC error reply to an Initial does,
+	// so seeing it proves nothing about receipt.
+	clientIDs [8][]byte
+	nclient   int
 }
 
 func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock func() int64) (*masquerade, error) {
@@ -302,6 +307,7 @@ func (m *masquerade) forward(ap netip.AddrPort, d []byte, now int64) {
 func (m *masquerade) send(f *fwdFlow, d []byte, now int64) {
 	f.lastActive.Store(now)
 	f.fromClient.Add(int64(len(d)))
+	f.recordClientIDs(d)
 	if !f.validated.Load() && f.matchesIssuedCID(d) {
 		f.validated.Store(true)
 		m.stats.MasqValidated.Add(1)
@@ -383,6 +389,11 @@ func (f *fwdFlow) recordIssuedCID(d []byte) {
 	scid := d[7+dl : 7+dl+sl]
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for i := 0; i < min(f.nclient, len(f.clientIDs)); i++ {
+		if bytes.Equal(f.clientIDs[i], scid) {
+			return // the client chose it; the target only echoed it
+		}
+	}
 	for i := 0; i < f.nscid; i++ {
 		if bytes.Equal(f.scids[i], scid) {
 			return
@@ -391,6 +402,37 @@ func (f *fwdFlow) recordIssuedCID(d []byte) {
 	f.scids[f.next] = append([]byte(nil), scid...)
 	f.next = (f.next + 1) % len(f.scids)
 	f.nscid = min(f.nscid+1, len(f.scids))
+}
+
+// recordClientIDs remembers the connection IDs a client chose in its
+// long-header packets.
+func (f *fwdFlow) recordClientIDs(d []byte) {
+	if len(d) < 7 || d[0]&0x80 == 0 {
+		return
+	}
+	dl := int(d[5])
+	if 6+dl >= len(d) {
+		return
+	}
+	sl := int(d[6+dl])
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	add := func(id []byte) {
+		if len(id) == 0 {
+			return
+		}
+		for i := 0; i < min(f.nclient, len(f.clientIDs)); i++ {
+			if bytes.Equal(f.clientIDs[i], id) {
+				return
+			}
+		}
+		f.clientIDs[f.nclient%len(f.clientIDs)] = append([]byte(nil), id...)
+		f.nclient++
+	}
+	add(d[6 : 6+dl])
+	if 7+dl+sl <= len(d) {
+		add(d[7+dl : 7+dl+sl])
+	}
 }
 
 // matchesIssuedCID reports whether a client datagram is addressed to a

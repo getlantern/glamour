@@ -22,6 +22,7 @@ type Conn struct {
 
 	wmu   sync.Mutex // writes and the batch
 	batch Batch
+	tmu   sync.Mutex // the periodic timer
 	timer *time.Timer
 
 	rmu  sync.Mutex // reads and rbuf
@@ -55,10 +56,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 	defer c.wmu.Unlock()
 	c.mu.Lock()
 	c.batch.Reset()
-	err := c.f.Encode(&c.batch, b, c.clock())
-	if err != nil {
-		c.f.unsent() // nothing was sent
-	}
+	err := c.f.Encode(&c.batch, b, c.clock()) // undoes itself on error
 	c.mu.Unlock()
 	if err != nil {
 		return 0, err
@@ -74,7 +72,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 		}
 		return 0, err
 	}
-	c.armLocked()
+	c.arm()
 	return len(b), nil
 }
 
@@ -92,13 +90,19 @@ func (c *Conn) send() (int, error) {
 	return len(c.batch.d), nil
 }
 
-// armLocked schedules the periodic-injection timer. It runs on runtime
-// timers, so an idle flow holds no goroutine.
-func (c *Conn) armLocked() {
+// arm schedules the periodic-injection timer if one is due and none is
+// set. It runs on runtime timers, so an idle flow holds no goroutine. It
+// has its own lock, so reads can rearm it without waiting on writes.
+func (c *Conn) arm() {
+	if !c.f.p.hasPeriodic() {
+		return
+	}
 	c.mu.Lock()
 	next := c.f.NextTimer()
 	now := c.clock()
 	c.mu.Unlock()
+	c.tmu.Lock()
+	defer c.tmu.Unlock()
 	if next == 0 || c.closed.Load() || c.timer != nil {
 		return
 	}
@@ -106,23 +110,42 @@ func (c *Conn) armLocked() {
 }
 
 func (c *Conn) tick() {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
+	c.tmu.Lock()
 	c.timer = nil
+	c.tmu.Unlock()
 	if c.closed.Load() {
 		return
 	}
+	c.wmu.Lock()
 	c.mu.Lock()
 	c.batch.Reset()
 	c.f.Tick(&c.batch, c.clock())
 	c.mu.Unlock()
 	_, _ = c.send()
-	c.armLocked()
+	c.wmu.Unlock()
+	c.arm()
+}
+
+// received records receive activity, which keeps periodic injection
+// running (while_active_ms counts traffic in either direction) and rearms
+// a timer that stopped during an idle spell.
+func (c *Conn) received() {
+	if !c.f.p.hasPeriodic() {
+		return
+	}
+	c.mu.Lock()
+	c.f.lastActive = c.clock()
+	c.mu.Unlock()
+	c.arm()
 }
 
 func (c *Conn) Read(b []byte) (int, error) {
 	if !c.f.p.HasFraming() {
-		return c.c.Read(b)
+		n, err := c.c.Read(b)
+		if err == nil {
+			c.received()
+		}
+		return n, err
 	}
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
@@ -150,6 +173,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 			c.c.Write(reply[:m])
 		}
 		if ok {
+			c.arm() // Decode recorded the activity
 			return k, nil
 		}
 	}
@@ -160,12 +184,12 @@ func (c *Conn) Close() error {
 	// backpressure holds it, and only closing the socket unblocks it.
 	c.closed.Store(true)
 	err := c.c.Close()
-	c.wmu.Lock()
+	c.tmu.Lock()
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
 	}
-	c.wmu.Unlock()
+	c.tmu.Unlock()
 	return err
 }
 

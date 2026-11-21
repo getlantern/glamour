@@ -282,6 +282,21 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 	if natural && pr.size != nil {
 		return nil, errors.New("size: this content kind has a natural size, so size must be absent")
 	}
+	if natural {
+		n := 20 // STUN binding request, uTP SYN
+		switch pr.content {
+		case cHex:
+			n = len(pr.hex)
+		case cDNS:
+			n = 0
+			for _, q := range pr.dnsNames {
+				n = max(n, 12+len(q)+4)
+			}
+		}
+		if n > p.lim.wire {
+			return nil, fmt.Errorf("content: %d-byte datagrams exceed the %d-byte wire cap", n, p.lim.wire)
+		}
+	}
 	if pr.size != nil && pr.size.kind != distMatchNext {
 		if pr.size.lo < int64(minSize) || pr.size.hi > int64(p.lim.wire) {
 			return nil, fmt.Errorf("size: must be %d–%d for this content", minSize, p.lim.wire)
@@ -450,7 +465,7 @@ func (pr *prelude) drawSize(f *flow, next []byte) int {
 		case cTemplate:
 			lo = pr.tmpl.hdrLen
 		}
-		if n < lo || n > capWire {
+		if n < lo || n > f.p.lim.wire {
 			n = pr.sizeFallback
 		}
 		return n
