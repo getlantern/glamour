@@ -372,7 +372,7 @@ for three reasons:
     "connection_receive_window": 2621440,  // 16 KiB to 20 MiB, ≥ the stream window
     "max_concurrent_streams": 64           // 1 to 1024
   },
-  "up_mbps": 20, "down_mbps": 100,         // Brutal at these rates; absent means BBR
+  "up_mbps": 20, "down_mbps": 100,         // Brutal rates, each direction independent; 0 means BBR
   "bbr_profile": "conservative",           // standard | conservative | aggressive
   "hop_interval_ms": 30000,                // port hopping, fixed or random in [min, max];
   "hop_interval_max_ms": 60000,            //   the ports themselves are deployment config
@@ -432,8 +432,10 @@ on a flow that was meant to open with unparseable bytes. The compiler should
 warn whenever a `client_only` spec emits a long-header prelude of 1200 bytes or
 more. To use this default anyway, there are two ways out:
 
-- Run the server as an `engine` inbound, which drops preludes before quic-go
-  sees them.
+- Run the server as a glamour inbound (`WrapPacketConn`) with the same spec.
+  For a `client_only` spec it passes datagrams through to quic-go, but it
+  drops long-header datagrams of any version other than QUIC v1 or v2, so
+  quic-go never sends Version Negotiation.
 - Get sing-quic to set `DisableVersionNegotiationPackets` for us (§8.2).
 
 Outline's measurements found the technique effective. The issue is the reply
@@ -694,7 +696,15 @@ sound:
   within `replay_window` (default 2 min) of the server's clock and its tag is
   not in a replay cache. The cache keeps two generations of 2 × window and is
   capped (65,536 tags by default). A replayed, stale or over-cap datagram
-  pins its flow to forward.
+  pins its flow to forward. The timestamp must take at least a century to
+  wrap (seconds with 32 bits, milliseconds with 42), or a captured opener
+  would look fresh again once the cache had forgotten it.
+- Under masquerade, only a fresh tagged `flow_start` prelude opens a flow. A
+  framed datagram from an unknown address is forwarded, because it could be a
+  replay of any packet a client sent, whose tag was never recorded. The spec
+  must therefore send such a prelude at every flow start. A client whose
+  opening prelude is lost is forwarded on that socket, and recovers on its
+  next one (sing-quic opens a new socket per port hop).
 
 **Data path.** Each forwarded flow gets its own connected UDP socket to the
 target, from an ephemeral port. The kernel demuxes the target's replies per
@@ -1149,11 +1159,14 @@ instead of `UTP{}`; nothing else in `transport/hy2` changes. P2P has its own nee
 
 ## 13. Testing
 
-- **Golden equivalence:**
+- **Equivalence:**
   - utpshape spec vs `utpshape.Conn`, Salamander spec vs
-    `SalamanderPacketConn`, Gecko spec vs `GeckoPacketConn`: byte-identical
-    with a pinned seed and clock, and interop in both directions against the
-    stock implementations.
+    `SalamanderPacketConn`, Gecko spec vs `GeckoPacketConn`: interop in both
+    directions against the stock implementations (`interop/`). Byte-identical
+    golden vectors are not possible, because the stock implementations draw
+    randomness and time internally. `TestUTPHeaderSemantics` checks the uTP
+    fields' meaning instead: sequence numbers, acks, connection IDs and
+    timestamp differences.
   - junk spec: `TestStockServerNeverAnswersJunk`.
   - quicprelude spec: outline-sdk's `mayCarryClientHello` vectors.
 - **Properties** over the spec corpus and over specs generated from the

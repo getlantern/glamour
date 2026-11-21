@@ -608,3 +608,40 @@ func TestPeerStateSize(t *testing.T) {
 		t.Fatalf("peerState is %d bytes, over the 128-byte bound", n)
 	}
 }
+
+// TestHashFollowsMutation: a spec changed after parsing gets a new identity.
+func TestHashFollowsMutation(t *testing.T) {
+	s := mustParse(t, "utp-bt")
+	a, err := Compile(s, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Key.Info = "something else "
+	b, err := Compile(s, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Hash() == b.Hash() || !strings.Contains(string(b.CanonicalJSON()), "something else") {
+		t.Fatal("a modified spec kept its old hash")
+	}
+	// The canonical form recompiles to the same program.
+	c, err := CompileJSON(b.CanonicalJSON(), CompileOptions{})
+	if err != nil || c.Hash() != b.Hash() {
+		t.Fatalf("canonical JSON does not round-trip: %v", err)
+	}
+}
+
+// TestCanonicalRoundTrip: every built-in's canonical JSON parses and
+// compiles back to the same hash, so the canonical form is a spec.
+func TestCanonicalRoundTrip(t *testing.T) {
+	for _, n := range BuiltinNames() {
+		p := mustBuiltin(t, n)
+		q, err := CompileJSON(p.CanonicalJSON(), CompileOptions{})
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", n, err, p.CanonicalJSON())
+		}
+		if q.Hash() != p.Hash() {
+			t.Fatalf("%s: hash changed through canonical JSON", n)
+		}
+	}
+}

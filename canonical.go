@@ -6,15 +6,15 @@ import (
 	"errors"
 )
 
-// canonicalJSON returns the spec with sorted keys and no whitespace. raw is
-// the text Parse saw; a Spec built in code (raw empty) is marshalled first.
-func canonicalJSON(raw []byte, s *Spec) ([]byte, error) {
-	if len(raw) == 0 {
-		b, err := json.Marshal(s)
-		if err != nil {
-			return nil, err
-		}
-		raw = b
+// canonicalJSON returns the spec as it stands now, with sorted keys and no
+// whitespace. It marshals the Spec rather than reusing the text Parse saw,
+// so a spec changed after parsing never keeps its old identity, and
+// equivalent spellings (an explicit "resample": "per_packet", say) hash
+// alike.
+func canonicalJSON(s *Spec) ([]byte, error) {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()

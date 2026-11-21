@@ -23,7 +23,7 @@ func TestTransport(t *testing.T) {
 		InitialPacketSize: 1220, DisablePathMTUDiscovery: true,
 		IdleTimeout: 30 * time.Second, KeepAlivePeriod: 10 * time.Second,
 		StreamReceiveWindow: 1 << 20, ConnectionReceiveWindow: 5 << 19, MaxConcurrentStreams: 64,
-		SendBPS: 20 * bytesPerMbps, ReceiveBPS: 100 * bytesPerMbps, BrutalSet: true,
+		SendBPS: 20 * bytesPerMbps, ReceiveBPS: 100 * bytesPerMbps, SendSet: true, ReceiveSet: true,
 		BBRProfile: "conservative", HopInterval: 30 * time.Second, HopIntervalMax: time.Minute,
 		UDPTimeout: time.Minute,
 	}
@@ -41,7 +41,7 @@ func TestTransport(t *testing.T) {
 func TestTransportDefaults(t *testing.T) {
 	p := mustBuiltin(t, "utp-bt")
 	tr := p.Transport(false)
-	if tr.InitialPacketSize != 1212 || !tr.DisablePathMTUDiscovery || tr.BrutalSet || tr.IdleTimeout != 0 {
+	if tr.InitialPacketSize != 1212 || !tr.DisablePathMTUDiscovery || tr.SendSet || tr.ReceiveSet || tr.IdleTimeout != 0 {
 		t.Fatalf("defaults %+v", tr)
 	}
 	js := `{"shaping":1,"transport":{"quic":{"disable_path_mtu_discovery":false}}}`

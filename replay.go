@@ -8,8 +8,8 @@ import "sync"
 // datagram could replay it from its own address, be served instead of
 // forwarded, and learn the server is not the site it masquerades as (§5.1).
 //
-// A timestamp stays acceptable for 2×window of server time, so tags are
-// kept in two generations of 2×window each. A full generation refuses new
+// A timestamp stays acceptable for 2×window of server time plus two units,
+// so tags are kept in two generations at least that long. A full generation refuses new
 // tags: under a flood, new flows are forwarded rather than trusted.
 type replayGuard struct {
 	windowNS int64
@@ -39,7 +39,9 @@ func (g *replayGuard) fresh(c *codec, d []byte, l *layer, now int64) bool {
 	tag := getField(d, &l.fields[l.tagField])
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if now-g.rotated >= 2*g.windowNS {
+	// A whole-unit timestamp accepted at both ends of the window stays
+	// acceptable for 2×window plus two units; seconds are the coarsest unit.
+	if now-g.rotated >= 2*g.windowNS+2e9 {
 		g.prev, g.cur, g.rotated = g.cur, make(map[uint64]struct{}, len(g.cur)), now
 	}
 	if _, seen := g.cur[tag]; seen {

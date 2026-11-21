@@ -32,8 +32,6 @@ type Spec struct {
 	Transport *TransportSpec  `json:"transport,omitempty"`
 	Expect    *ExpectSpec     `json:"expect,omitempty"`
 	Test      json.RawMessage `json:"test,omitempty"`
-
-	raw []byte
 }
 
 // KeySpec says how the engine derives its keys from the shared secret.
@@ -63,6 +61,18 @@ type Trigger struct {
 	AfterIdleMS   *Dist
 	PeriodicMS    *Dist
 	WhileActiveMS int
+}
+
+func (t Trigger) MarshalJSON() ([]byte, error) {
+	switch t.Kind {
+	case "every_packets":
+		return json.Marshal(map[string]any{"every_packets": t.Every})
+	case "after_idle_ms":
+		return json.Marshal(map[string]any{"after_idle_ms": t.AfterIdleMS})
+	case "periodic_ms":
+		return json.Marshal(map[string]any{"periodic_ms": t.PeriodicMS, "while_active_ms": t.WhileActiveMS})
+	}
+	return json.Marshal(t.Kind)
 }
 
 func (t *Trigger) UnmarshalJSON(b []byte) error {
@@ -308,7 +318,6 @@ func Parse(specJSON []byte) (*Spec, error) {
 	if s.Shaping != 1 {
 		return nil, fmt.Errorf("glamour: unsupported spec version %d (this build reads version 1)", s.Shaping)
 	}
-	s.raw = append([]byte(nil), specJSON...)
 	return &s, nil
 }
 

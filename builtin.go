@@ -199,8 +199,11 @@ func transportString(t Transport) string {
 	if t.MaxConcurrentStreams != 0 {
 		add("max_streams=%d", t.MaxConcurrentStreams)
 	}
-	if t.BrutalSet {
-		add("brutal up=%dMbps down=%dMbps", t.SendBPS/bytesPerMbps, t.ReceiveBPS/bytesPerMbps)
+	if t.SendSet {
+		add("up=%dMbps", t.SendBPS/bytesPerMbps)
+	}
+	if t.ReceiveSet {
+		add("down=%dMbps", t.ReceiveBPS/bytesPerMbps)
 	}
 	if t.BBRProfile != "" {
 		add("bbr=%s", t.BBRProfile)

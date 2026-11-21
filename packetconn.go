@@ -116,7 +116,7 @@ func (p *Program) WrapPacketConn(pc net.PacketConn, e Env, l ServerLimits) (*Pac
 		c.shards[i] = shard{peers: map[netip.AddrPort]*peerState{}, rng: root.child(), max: maxPeers / nShards}
 	}
 	if p.frag != nil {
-		c.reasm = newReassembler(p.frag, capReassemblyServer)
+		c.reasm = newReassembler(p.frag, p.layers[0].fields[p.frag.msgIDField].mask(), capReassemblyServer)
 	}
 	c.batches.New = func() any { return new(Batch) }
 	if l.Masquerade != nil {
@@ -158,6 +158,9 @@ func (c *PacketConn) peerLocked(s *shard, ap netip.AddrPort, now int64) *peerSta
 	if ps != nil && now-max(ps.lastSeen, ps.lastSend) <= c.idleNS {
 		return ps
 	}
+	// The peer is new or starting over: partial messages from before belong
+	// to a flow that no longer exists.
+	c.dropReassembly(ap)
 	if ps == nil {
 		if len(s.peers) >= s.max {
 			var oldest netip.AddrPort
@@ -170,6 +173,7 @@ func (c *PacketConn) peerLocked(s *shard, ap netip.AddrPort, now int64) *peerSta
 				}
 			}
 			delete(s.peers, oldest)
+			c.dropReassembly(oldest)
 			c.stats.Evicted.Add(1)
 			c.stats.PeersActive.Add(-1)
 		}
@@ -244,7 +248,10 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			}
 			continue
 		}
-		if !known && c.masq != nil && !c.masq.replay.fresh(&c.codec, c.obuf[:n], p.wire(), now) {
+		if !known && c.masq != nil {
+			// Under masquerade only a fresh opener prelude opens a flow. A
+			// framed datagram from an unknown address could be a replay of
+			// any packet a client sent, whose tag was never recorded.
 			s.mu.Unlock()
 			c.masq.open(ap, c.obuf[:n], now)
 			continue
@@ -317,10 +324,23 @@ func (c *PacketConn) matchPrelude(d []byte) *prelude {
 
 // readPassthrough serves client_only specs: datagrams go to QUIC untouched,
 // and anything before the first Initial on a new flow counts as a prelude.
+// Long-header datagrams of a version other than QUIC v1 or v2 are dropped:
+// quic-go would answer them with Version Negotiation, which is the reply a
+// stock server gives to quicprelude's invalid Initials (§4.2).
 func (c *PacketConn) readPassthrough(b []byte) (int, net.Addr, error) {
-	n, addr, err := c.pc.ReadFrom(b)
-	if err != nil {
-		return n, addr, err
+	var n int
+	var addr net.Addr
+	var err error
+	for {
+		n, addr, err = c.pc.ReadFrom(b)
+		if err != nil {
+			return n, addr, err
+		}
+		if v, ok := longHeaderVersion(b[:n]); ok && v != quicVersion1 && v != quicVersion2 {
+			c.stats.Preludes.Add(1)
+			continue
+		}
+		break
 	}
 	if ap, ok := toAddrPort(addr); ok {
 		now := c.clock()
@@ -361,17 +381,45 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	s.mu.Lock()
 	ps := c.peerLocked(s, ap, now)
 	ps.lastSend = now
-	err := c.codec.encodeData(batch, b, ps, s.rng, now, &s.sc)
-	s.mu.Unlock()
+	opened, err := c.codec.encodeData(batch, b, ps, s.rng, now, &s.sc)
 	if err != nil {
+		s.mu.Unlock()
 		return 0, err
 	}
-	for _, d := range batch.d {
-		if _, err := c.pc.WriteTo(d.B, addr); err != nil {
+	if opened {
+		// The opening batch goes out under the shard lock, once per peer, so
+		// a concurrent write to the same peer cannot overtake the handshake,
+		// and a handshake the socket refused is sent again next time.
+		defer s.mu.Unlock()
+		if err := c.send(batch, addr); err != nil {
+			unopen(ps)
 			return 0, err
 		}
+		return len(b), nil
+	}
+	s.mu.Unlock()
+	if err := c.send(batch, addr); err != nil {
+		return 0, err
 	}
 	return len(b), nil
+}
+
+func (c *PacketConn) send(batch *Batch, addr net.Addr) error {
+	for _, d := range batch.d {
+		if _, err := c.pc.WriteTo(d.B, addr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *PacketConn) dropReassembly(ap netip.AddrPort) {
+	if c.reasm == nil {
+		return
+	}
+	c.reasmMu.Lock()
+	c.reasm.dropPeer(ap)
+	c.reasmMu.Unlock()
 }
 
 func (c *PacketConn) Close() error {

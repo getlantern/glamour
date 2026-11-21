@@ -78,6 +78,13 @@ func (pr *prelude) longHeaderAtLeast1200() bool {
 	return false
 }
 
+// Trigger bounds. Durations are converted to nanoseconds, so an unbounded
+// value would overflow into a deadline in the past and fire continuously.
+const (
+	maxTriggerMS    = 3600000
+	maxEveryPackets = 1000000
+)
+
 var qtypes = map[string]uint16{"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "SRV": 33, "SVCB": 64, "HTTPS": 65}
 
 func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int) (*prelude, error) {
@@ -93,16 +100,16 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		if pr.every, err = compileDist(r.When.Every, "when.every_packets", nextID(), false); err != nil {
 			return nil, err
 		}
-		if pr.every.lo < 1 {
-			return nil, errors.New("when.every_packets: must be at least 1")
+		if pr.every.lo < 1 || pr.every.hi > maxEveryPackets {
+			return nil, fmt.Errorf("when.every_packets: must be 1–%d", maxEveryPackets)
 		}
 	case "after_idle_ms":
 		pr.trig = tIdle
 		if pr.idle, err = compileDist(r.When.AfterIdleMS, "when.after_idle_ms", nextID(), false); err != nil {
 			return nil, err
 		}
-		if pr.idle.lo < 1 {
-			return nil, errors.New("when.after_idle_ms: must be at least 1")
+		if pr.idle.lo < 1 || pr.idle.hi > maxTriggerMS {
+			return nil, fmt.Errorf("when.after_idle_ms: must be 1–%d", maxTriggerMS)
 		}
 	case "periodic_ms":
 		pr.trig = tPeriodic
@@ -111,6 +118,9 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		}
 		if pr.periodic.lo < int64(p.lim.minPeriodicMS) {
 			return nil, fmt.Errorf("when.periodic_ms: %d is under the %d ms minimum (battery and radio)", pr.periodic.lo, p.lim.minPeriodicMS)
+		}
+		if pr.periodic.hi > maxTriggerMS {
+			return nil, fmt.Errorf("when.periodic_ms: must be at most %d", maxTriggerMS)
 		}
 		if r.When.WhileActiveMS <= 0 || r.When.WhileActiveMS > capWhileActiveMS {
 			return nil, fmt.Errorf("when: periodic rules need while_active_ms in 1–%d, so an idle tunnel goes quiet", capWhileActiveMS)

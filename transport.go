@@ -61,9 +61,10 @@ type Transport struct {
 	ConnectionReceiveWindow uint64
 	MaxConcurrentStreams    int
 	// SendBPS and ReceiveBPS are bytes per second, as sing-quic takes them.
-	// BrutalSet reports whether the spec set them (zero then means BBR).
+	// SendSet and ReceiveSet report whether the spec set each direction; an
+	// unset direction keeps the deployment's rate, and a set zero means BBR.
 	SendBPS, ReceiveBPS uint64
-	BrutalSet           bool
+	SendSet, ReceiveSet bool
 	BBRProfile          string
 	HopInterval         time.Duration
 	HopIntervalMax      time.Duration
@@ -149,9 +150,12 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 		}
 		out.MaxConcurrentStreams = try("quic.max_concurrent_streams", q.MaxConcurrentStreams, 1, maxConcurrentStreams)
 	}
-	if t.UpMbps != nil || t.DownMbps != nil {
-		out.BrutalSet = true
+	if t.UpMbps != nil {
+		out.SendSet = true
 		out.SendBPS = uint64(try("up_mbps", t.UpMbps, 0, maxMbps)) * bytesPerMbps
+	}
+	if t.DownMbps != nil {
+		out.ReceiveSet = true
 		out.ReceiveBPS = uint64(try("down_mbps", t.DownMbps, 0, maxMbps)) * bytesPerMbps
 	}
 	switch t.BBRProfile {
@@ -168,9 +172,9 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 	if out.HopIntervalMax > 0 && out.HopInterval == 0 {
 		errs = append(errs, errors.New("hop_interval_max_ms needs hop_interval_ms"))
 	}
-	out.ChromeParrot = t.ChromeParrot
+	out.ChromeParrot = cloneBool(t.ChromeParrot)
 	if s := t.Server; s != nil {
-		out.IgnoreClientBandwidth = s.IgnoreClientBandwidth
+		out.IgnoreClientBandwidth = cloneBool(s.IgnoreClientBandwidth)
 		out.UDPTimeout = ms(try("server.udp_timeout_ms", s.UDPTimeoutMS, 1000, maxUDPTimeoutMS))
 	}
 	return errors.Join(errs...)
@@ -188,5 +192,16 @@ func (p *Program) Transport(df bool) Transport {
 		t.InitialPacketSize = int(h.InitialPacketSize)
 	}
 	t.DisablePathMTUDiscovery = t.DisablePathMTUDiscovery || h.DisablePathMTUDiscovery
+	t.ChromeParrot = cloneBool(t.ChromeParrot)
+	t.IgnoreClientBandwidth = cloneBool(t.IgnoreClientBandwidth)
 	return t
+}
+
+// cloneBool keeps the Program immutable: callers get their own pointers.
+func cloneBool(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
 }

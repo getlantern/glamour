@@ -287,6 +287,20 @@ func TestPreludesAgainstStockServer(t *testing.T) {
 	if !answered(pre[0]) {
 		t.Fatal("stock server stayed silent for a full-size reserved-version Initial; §4.2 expects Version Negotiation")
 	}
+
+	// The §4.2 way out: a glamour inbound with the same spec keeps the
+	// prelude from quic-go, so the same datagram draws nothing.
+	gc := udp(t)
+	gsrv, err := hy2.Serve(context.Background(), gc, key("server"),
+		hy2.Options{Shaper: &glamour.Shaper{Program: program(t, "quicprelude-default"), Role: glamour.RoleServer}, Password: "pw"}, echo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gsrv.Close()
+	sc = gc
+	if answered(pre[0]) {
+		t.Fatal("glamour inbound let quic-go answer the prelude with Version Negotiation")
+	}
 }
 
 // TestTransportKnobs applies a spec's transport section to hysteria2 the way
@@ -315,7 +329,7 @@ func TestTransportKnobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := p.Transport(false)
-	if !tr.BrutalSet || tr.StreamReceiveWindow != 512<<10 {
+	if !tr.SendSet || !tr.ReceiveSet || tr.StreamReceiveWindow != 512<<10 {
 		t.Fatalf("transport %+v", tr)
 	}
 	o := hy2.Options{

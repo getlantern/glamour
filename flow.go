@@ -40,6 +40,7 @@ type flow struct {
 	reasmOut   [capWire]byte
 	replyBuf   [capWire]byte
 	sc         scratch
+	opened     bool
 }
 
 // NewFlow returns a sans-IO flow for one peer. Most callers want WrapConn
@@ -63,7 +64,7 @@ func (p *Program) newFlow(e Env, clk clock, df bool) (*flow, error) {
 	}
 	p.initPeer(&f.peer, f.rng)
 	if p.frag != nil {
-		f.reasm = newReassembler(p.frag, capReassemblyClient)
+		f.reasm = newReassembler(p.frag, p.layers[0].fields[p.frag.msgIDField].mask(), capReassemblyClient)
 	}
 	return f, nil
 }
@@ -105,7 +106,18 @@ func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 	}
 	f.started = true
 	f.peer.lastSend = now
-	return f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
+	var err error
+	f.opened, err = f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
+	return err
+}
+
+// unsent tells the flow its last batch was not sent, so a handshake it
+// opened is sent again on the next write.
+func (f *flow) unsent() {
+	if f.opened {
+		unopen(&f.peer)
+		f.opened = false
+	}
 }
 
 // inject appends one trigger's prelude datagrams, within the per-flow

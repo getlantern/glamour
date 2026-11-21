@@ -1,0 +1,438 @@
+package glamour
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// TestMasqueradeForwardsReplayedData: a client's data datagram, captured
+// after its flow was served and replayed from another address, is forwarded
+// to the target. Only an opener prelude may open a flow.
+func TestMasqueradeForwardsReplayedData(t *testing.T) {
+	p := mustBuiltin(t, "h3-tagged")
+	target := echoTarget(t, func([]byte) []byte { return []byte("site") })
+	raw := listen(t)
+	srv, err := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{Masquerade: masqConfig(target.LocalAddr())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	served := make(chan struct{}, 8)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+			served <- struct{}{}
+		}
+	}()
+	f, _ := p.NewFlow(Env{Key: testKey, Role: RoleClient})
+	var b Batch
+	f.Encode(&b, shortHeader(100, 1), 0)
+	prelude, first := bytes.Clone(b.d[0].B), bytes.Clone(b.d[1].B)
+	b.Reset()
+	f.Encode(&b, shortHeader(100, 2), 0)
+	second := bytes.Clone(b.d[0].B)
+
+	legit := dial(t, raw.LocalAddr())
+	legit.Write(prelude)
+	legit.Write(first)
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("legitimate client not served")
+	}
+	prober := dial(t, raw.LocalAddr())
+	prober.Write(second)
+	prober.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := prober.Read(make([]byte, 16)); err != nil || n != 4 {
+		t.Fatalf("replayed data datagram was not forwarded (%v)", err)
+	}
+	select {
+	case <-served:
+		t.Fatal("replayed data datagram was served")
+	default:
+	}
+}
+
+func TestMasqueradeNeedsLongLivedTimestamp(t *testing.T) {
+	b, _ := BuiltinJSON("h3-tagged")
+	js := strings.ReplaceAll(string(b), `"unit": "s"`, `"unit": "ms"`)
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Masquerade() {
+		t.Fatal("a 32-bit millisecond timestamp, which wraps every 49 days, allowed masquerade")
+	}
+	noOpener := strings.Replace(string(b), `"when": "flow_start"`, `"when": { "every_packets": 10 }`, 1)
+	if p, err := CompileJSON([]byte(noOpener), CompileOptions{}); err != nil || p.Masquerade() {
+		t.Fatalf("masquerade allowed without a flow_start opener (%v)", err)
+	}
+}
+
+func TestNonceMustVary(t *testing.T) {
+	spec := func(ctr, iv string) string {
+		return `{"shaping":1,"key":{"kdf":"hkdf-sha256"},"framing":{"stages":[{"header":[` + ctr +
+			`]},{"cipher":"aes-256-ctr","iv":{"header_bytes":` + iv + `,"block_counter":4}}]}}`
+	}
+	bad := map[string]string{
+		"step zero":       spec(`{"name":"n","bytes":4,"kind":"counter","step":0}`, `[0,4]`),
+		"high bytes only": spec(`{"name":"n","bytes":8,"kind":"counter"}`, `[0,4]`),
+		"even step":       spec(`{"name":"n","bytes":4,"kind":"counter","step":256}`, `[0,4]`),
+	}
+	for name, js := range bad {
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+			t.Errorf("%s: compiled", name)
+		}
+	}
+	good := map[string]string{
+		"low bytes":     spec(`{"name":"n","bytes":8,"kind":"counter"}`, `[4,8]`),
+		"little endian": spec(`{"name":"n","bytes":8,"kind":"counter","le":true}`, `[0,4]`),
+	}
+	for name, js := range good {
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestNestedDatagramLength: a length-of-datagram field in an inner stage
+// counts that stage, which is what its decoder sees.
+func TestNestedDatagramLength(t *testing.T) {
+	js := `{"shaping":1,"framing":{"stages":[
+		{"pad":{"wire_size":{"uniform":[200,400]}},"header":[{"bytes":2,"kind":"length","of":"datagram"},{"bytes":2,"kind":"length","of":"padding"}]},
+		{"header":[{"bytes":1,"kind":"const","value":7},{"bytes":2,"kind":"length","of":"datagram","adjust":3}]}]}}`
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := newPair(t, p)
+	for _, n := range []int{50, 300, 1200} {
+		got, _ := pr.send(t, shortHeader(n, 4))
+		if len(got) != 1 || len(got[0]) != n {
+			t.Fatalf("%d-byte packet did not round-trip", n)
+		}
+	}
+}
+
+func TestTriggerBounds(t *testing.T) {
+	for _, js := range []string{
+		`{"shaping":1,"prelude":[{"when":{"periodic_ms":9223372036855,"while_active_ms":1000},"content":{"stun_binding_request":{}}}]}`,
+		`{"shaping":1,"prelude":[{"when":{"after_idle_ms":9223372036855},"content":{"stun_binding_request":{}}}]}`,
+		`{"shaping":1,"prelude":[{"when":{"every_packets":9223372036855},"content":{"stun_binding_request":{}}}]}`,
+	} {
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+			t.Errorf("compiled: %s", js)
+		}
+	}
+}
+
+func TestProgramImmutable(t *testing.T) {
+	s := mustParse(t, "utp-bt")
+	p, err := Compile(s, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Framing.Stages[1].IV.HeaderBytes[0] = [2]int{0, 400}
+	pr := newPair(t, p)
+	if got, _ := pr.send(t, shortHeader(100, 1)); len(got) != 1 {
+		t.Fatal("mutating the spec after compiling changed the program")
+	}
+	tp, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"chrome_parrot":true}}`), CompileOptions{})
+	*tp.Transport(false).ChromeParrot = false
+	if !*tp.Transport(false).ChromeParrot {
+		t.Fatal("Transport returned a pointer into the program")
+	}
+}
+
+// blockingConn is a net.Conn whose Write blocks until Close.
+type blockingConn struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (b *blockingConn) Write(p []byte) (int, error) { <-b.closed; return 0, errors.New("closed") }
+func (b *blockingConn) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestCloseUnblocksWrite(t *testing.T) {
+	bc := &blockingConn{Conn: dial(t, listen(t).LocalAddr()), closed: make(chan struct{})}
+	c, err := mustBuiltin(t, "utp-bt").WrapConn(bc, Env{Key: testKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go c.Write(shortHeader(100, 1))
+	time.Sleep(50 * time.Millisecond)
+	done := make(chan struct{})
+	go func() { c.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close hung behind a blocked write")
+	}
+}
+
+// TestConcurrentReads runs two readers on one Conn; the race detector
+// catches a shared receive buffer.
+func TestConcurrentReads(t *testing.T) {
+	p := mustBuiltin(t, "salamander-compat")
+	raw := listen(t)
+	srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{})
+	cli, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{Key: testKey})
+	cli.Write(shortHeader(10, 1))
+	buf := make([]byte, 2048)
+	srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, from, err := srv.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 200
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	got := 0
+	for r := 0; r < 2; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b := make([]byte, 2048)
+			for {
+				cli.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+				n, err := cli.Read(b)
+				if err != nil {
+					return
+				}
+				if !bytes.Equal(b[:n], shortHeader(300, byte(b[1]))) {
+					t.Error("corrupted payload")
+				}
+				mu.Lock()
+				got++
+				mu.Unlock()
+			}
+		}()
+	}
+	for i := 0; i < total; i++ {
+		srv.WriteTo(shortHeader(300, byte(i)), from)
+	}
+	wg.Wait()
+	if got == 0 {
+		t.Fatal("no reads")
+	}
+}
+
+// TestPassthroughDropsUnknownVersions: an engine inbound running a
+// client_only spec keeps quicprelude's invalid Initials, and junk, from
+// quic-go, so it never answers them with Version Negotiation (§4.2).
+func TestPassthroughDropsUnknownVersions(t *testing.T) {
+	p := mustBuiltin(t, "quicprelude-default")
+	raw := listen(t)
+	srv, _ := p.WrapPacketConn(raw, Env{}, ServerLimits{})
+	cli, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{})
+	ini := quicInitial(1252)
+	cli.Write(ini)
+	buf := make([]byte, 2048)
+	srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := srv.ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:n], ini) {
+		t.Fatalf("first datagram delivered was not the Initial (%v)", err)
+	}
+	if srv.Stats().Preludes.Load() != 1 {
+		t.Fatalf("preludes counted %d", srv.Stats().Preludes.Load())
+	}
+}
+
+// TestUTPHeaderSemantics checks the uTP fields carry their meaning across a
+// conversation, not just bytes a lenient receiver ignores: sequence numbers
+// increment, acks echo the peer, connection IDs pair up, and the timestamp
+// difference reflects elapsed time.
+func TestUTPHeaderSemantics(t *testing.T) {
+	p := mustBuiltin(t, "utp-bt")
+	pr := newPair(t, p)
+	hdr := func(d []byte) (typ byte, conn, seq, ack uint16, ts, diff uint32) {
+		return d[0] >> 4, binary.BigEndian.Uint16(d[2:]), binary.BigEndian.Uint16(d[16:]), binary.BigEndian.Uint16(d[18:]),
+			binary.BigEndian.Uint32(d[4:]), binary.BigEndian.Uint32(d[8:])
+	}
+	_, dgs := pr.send(t, shortHeader(100, 1))
+	if len(dgs) != 2 {
+		t.Fatalf("first write: %d datagrams, want SYN + data", len(dgs))
+	}
+	st, synConn, synSeq, _, _, _ := hdr(dgs[0].B)
+	dt, dataConn, dataSeq, _, ts1, _ := hdr(dgs[1].B)
+	if st != 4 || dt != 0 || dataConn != synConn+1 || dataSeq != synSeq+1 {
+		t.Fatalf("SYN type %d conn %d seq %d, data type %d conn %d seq %d", st, synConn, synSeq, dt, dataConn, dataSeq)
+	}
+	pr.clk.advance(5e6) // 5 ms
+	var out Batch
+	pr.s.Encode(&out, shortHeader(100, 2), pr.clk.now())
+	_, srvConn, srvSeq, srvAck, _, srvDiff := hdr(out.d[0].B)
+	if srvConn != synConn || srvAck != dataSeq {
+		t.Fatalf("server data conn %d ack %d, want conn %d ack %d", srvConn, srvAck, synConn, dataSeq)
+	}
+	if srvDiff != 0 && srvDiff > 1e6 {
+		t.Fatalf("ts_diff %d µs", srvDiff)
+	}
+	pr.c.Decode(bytes.Clone(out.d[0].B), pr.clk.now())
+	_, dgs = pr.send(t, shortHeader(100, 3))
+	_, _, seq3, ack3, ts3, _ := hdr(dgs[0].B)
+	if seq3 != dataSeq+1 || ack3 != srvSeq || ts3-ts1 < 5000 {
+		t.Fatalf("second client datagram seq %d ack %d (Δts %d µs)", seq3, ack3, ts3-ts1)
+	}
+}
+
+func TestContentKinds(t *testing.T) {
+	cases := map[string]func([]byte) bool{
+		`{"hex":"deadbeef"}`: func(d []byte) bool { return bytes.Equal(d, []byte{0xde, 0xad, 0xbe, 0xef}) },
+		`{"dns_query":{"names":["example.com"],"qtype":"HTTPS"}}`: func(d []byte) bool {
+			return len(d) == 12+13+4 && d[12] == 7 && string(d[13:20]) == "example" &&
+				binary.BigEndian.Uint16(d[25:]) == 65 && binary.BigEndian.Uint16(d[27:]) == 1
+		},
+		`{"utp_syn":{}}`: func(d []byte) bool { return len(d) == 20 && d[0] == 0x41 },
+	}
+	for content, ok := range cases {
+		p, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","content":`+content+`}]}`), CompileOptions{})
+		if err != nil {
+			t.Fatalf("%s: %v", content, err)
+		}
+		_, dgs := newPair(t, p).send(t, shortHeader(50, 1))
+		if len(dgs) != 2 || !ok(dgs[0].B) {
+			t.Fatalf("%s: prelude %x", content, dgs[0].B)
+		}
+	}
+}
+
+func TestAfterIdle(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":{"after_idle_ms":1000},"content":{"utp_syn":{}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := newPair(t, p)
+	count := func() int { _, d := pr.send(t, shortHeader(50, 1)); return len(d) }
+	if count() != 1 {
+		t.Fatal("fired on the first packet")
+	}
+	pr.clk.advance(500e6)
+	if count() != 1 {
+		t.Fatal("fired before the idle period")
+	}
+	pr.clk.advance(1500e6)
+	if count() != 2 {
+		t.Fatal("did not fire after the idle period")
+	}
+}
+
+func TestDistributions(t *testing.T) {
+	d, err := compileDist(&Dist{Normal: &NormalSpec{Mean: 900, SD: 150, Min: 600, Max: 1200}}, "x", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newPRNG([32]byte{9})
+	sum := 0.0
+	for i := 0; i < 10000; i++ {
+		v := d.sample(r, 0)
+		if v < 600 || v > 1200 {
+			t.Fatalf("normal sample %d outside its clamp", v)
+		}
+		sum += float64(v)
+	}
+	if mean := sum / 10000; mean < 880 || mean > 920 {
+		t.Fatalf("normal mean %v", mean)
+	}
+	pf, _ := compileDist(&Dist{Uniform: &[2]int64{0, 1 << 30}, PerFlow: true}, "x", 2, false)
+	a, b := pf.sample(r, 7), pf.sample(r, 7)
+	if a != b {
+		t.Fatal("per_flow resampled within a flow")
+	}
+	if pf.sample(r, 8) == a && pf.sample(r, 9) == a {
+		t.Fatal("per_flow draws do not vary across flows")
+	}
+}
+
+func TestUpMbpsAloneKeepsDownstream(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"transport":{"up_mbps":50}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := p.Transport(false)
+	if !tr.SendSet || tr.ReceiveSet || tr.SendBPS != 50*bytesPerMbps {
+		t.Fatalf("up_mbps alone: %+v", tr)
+	}
+}
+
+func TestCompileRejectsUnworkableControl(t *testing.T) {
+	cases := map[string]string{
+		"narrow fragment index": `{"shaping":1,"framing":{"stages":[{"fragment":{"select":{"byte":0,"mask":128,"equals":128},"count":4,
+			"header":[{"bits":4,"kind":"const","value":8},{"bits":1,"kind":"fragment_index"},{"bits":3,"kind":"fragment_count"},{"bytes":1,"kind":"counter","advance":"per_message"}],
+			"reassembly":{"ttl_ms":1000,"max_per_peer":4,"max_total":16}}},{"header":[{"bytes":1,"kind":"random"}]}]}}`,
+		"adopt_on carries recv": `{"shaping":1,"framing":{"stages":[{"header":[{"name":"t","bytes":1,"kind":"message"},{"name":"c","bytes":2,"kind":"conn_id"}],
+			"messages":{"d":{"value":0,"payload":true},"o":{"value":1,"conn_id":"recv"}},"conn_id":{"initiator_recv":"random","send":"recv"},
+			"handshake":{"adopt_on":"o"}}]}}`,
+	}
+	for name, js := range cases {
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+			t.Errorf("%s: compiled", name)
+		}
+	}
+}
+
+// failOnce fails its first Write.
+type failOnce struct {
+	net.Conn
+	failed bool
+	sent   [][]byte
+}
+
+func (f *failOnce) Write(b []byte) (int, error) {
+	if !f.failed {
+		f.failed = true
+		return 0, errors.New("ENOBUFS")
+	}
+	f.sent = append(f.sent, bytes.Clone(b))
+	return len(b), nil
+}
+
+// TestFailedHandshakeIsResent: a SYN the socket refused is sent again with
+// the next write rather than skipped.
+func TestFailedHandshakeIsResent(t *testing.T) {
+	fc := &failOnce{Conn: dial(t, listen(t).LocalAddr())}
+	c, _ := mustBuiltin(t, "utp-bt").WrapConn(fc, Env{Key: testKey})
+	if _, err := c.Write(shortHeader(50, 1)); err == nil {
+		t.Fatal("first write should fail")
+	}
+	if _, err := c.Write(shortHeader(50, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.sent) != 2 || len(fc.sent[0]) != 20 || fc.sent[0][0] != 0x41 {
+		t.Fatalf("retry did not resend the SYN: %d datagrams", len(fc.sent))
+	}
+}
+
+// TestStaleFragmentsDropped: an incomplete message far behind the newest
+// one is discarded, so a later message reusing its ID can't absorb it.
+func TestStaleFragmentsDropped(t *testing.T) {
+	p := mustBuiltin(t, "gecko-compat")
+	r := newReassembler(p.frag, 0xff, capReassemblyClient)
+	var out [capWire]byte
+	frag := func(id uint64, idx int, b byte) int {
+		return r.add(netip.AddrPort{}, &decoded{msgID: id, fragIdx: idx, fragCnt: 2, payload: []byte{b}}, 1, out[:])
+	}
+	frag(5, 0, 'a') // never completes
+	for id := uint64(6); id < 6+20; id++ {
+		frag(id, 0, 'x')
+		frag(id, 1, 'y')
+	}
+	frag(5+256, 0, 'b') // the ID wraps around to 5
+	if n := frag(5+256, 1, 'c'); n != 2 || string(out[:2]) != "bc" {
+		t.Fatalf("reassembled %q, want \"bc\" (stale fragment mixed in)", out[:max(n, 0)])
+	}
+}

@@ -29,6 +29,28 @@ type NormalSpec struct {
 	Max  int64   `json:"max"`
 }
 
+func (d Dist) MarshalJSON() ([]byte, error) {
+	o := map[string]any{}
+	switch {
+	case d.Fixed != nil:
+		return json.Marshal(*d.Fixed)
+	case d.MatchNext:
+		return json.Marshal("match_next")
+	case d.Uniform != nil:
+		o["uniform"] = d.Uniform
+	case d.Choice != nil:
+		o["choice"] = d.Choice
+	case d.Normal != nil:
+		o["normal"] = d.Normal
+	default:
+		return nil, errors.New("distribution: empty")
+	}
+	if d.PerFlow {
+		o["resample"] = "per_flow"
+	}
+	return json.Marshal(o)
+}
+
 func (d *Dist) UnmarshalJSON(b []byte) error {
 	var n int64
 	if err := json.Unmarshal(b, &n); err == nil {

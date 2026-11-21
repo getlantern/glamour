@@ -7,9 +7,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 )
+
+// wrapsAfterCentury reports whether a timestamp of the given width and unit
+// takes at least a century to wrap.
+func wrapsAfterCentury(width int, unitNS int64) bool {
+	const century = 100 * 365 * 24 * 3600 // seconds
+	if width >= 63 {
+		return true
+	}
+	return float64(uint64(1)<<width)*float64(unitNS)/1e9 >= century
+}
 
 // Built-in caps (§5). A spec's limits may tighten them, never loosen them.
 const (
@@ -358,11 +369,18 @@ func (p *Program) compile(s *Spec) error {
 	// Masquerade needs every datagram that can open a flow to be tagged and
 	// to carry a unix timestamp, so the server can refuse replays (§5.1).
 	p.masq = p.class == Engine && p.outer == OuterQUIC && len(p.layers) > 0 && p.wire().tagField >= 0 && p.wire().unixTS >= 0
+	// Only a fresh opener prelude may open a flow (packetconn.go), so the
+	// spec must send one at every flow start.
+	opener := false
 	for _, pr := range p.preludes {
 		if !pr.tagged() || pr.tmpl.unixTS < 0 {
 			p.masq = false
 		}
+		if pr.trig == tFlowStart && pr.count.lo >= 1 {
+			opener = true
+		}
 	}
+	p.masq = p.masq && opener
 	p.warn()
 
 	if s.Expect != nil {
@@ -374,7 +392,7 @@ func (p *Program) compile(s *Spec) error {
 		}
 	}
 
-	canon, err := canonicalJSON(s.raw, s)
+	canon, err := canonicalJSON(s)
 	if err != nil {
 		return err
 	}
@@ -527,7 +545,10 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 			case "", "engine_start":
 			case "unix":
 				f.unix = true
-				if f.unitNS >= 1e6 && f.bits >= 32 && l.unixTS < 0 {
+				// Freshness checks need a timestamp that never wraps in practice:
+				// one that repeats every 49 days (32-bit ms) would let a captured
+				// datagram look fresh again long after the replay cache forgot it.
+				if f.unitNS >= 1e6 && wrapsAfterCentury(f.bits, f.unitNS) && l.unixTS < 0 {
 					l.unixTS = i
 				}
 			default:
@@ -815,6 +836,9 @@ func (p *Program) compileFragment(fs *FragmentSpec, nfields *int, names map[stri
 	if int64(l.fields[fc.countField].mask()) < fc.count.hi {
 		return nil, nil, errors.New("fragment: fragment_count field is too narrow for the count")
 	}
+	if int64(l.fields[fc.idxField].mask()) < fc.count.hi-1 {
+		return nil, nil, errors.New("fragment: fragment_index field is too narrow for the count")
+	}
 	// The fragment header must itself satisfy select, or the decoder could not
 	// tell a fragment from an unfragmented datagram.
 	if fc.selByte >= l.hdrLen {
@@ -979,6 +1003,9 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 			if err != nil {
 				return fmt.Errorf("handshake.adopt_on: %w", err)
 			}
+			if p.msgs[i].carryRecv {
+				return errors.New("handshake.adopt_on: the adopted message must carry the send ID, not conn_id recv")
+			}
 			p.adoptOn = i
 		}
 	}
@@ -1057,7 +1084,7 @@ func (p *Program) compileCipher(s *StageSpec, w *layer) error {
 			}
 			total += r[1] - r[0]
 		}
-		c.ivRanges = s.IV.HeaderBytes
+		c.ivRanges = append([][2]int(nil), s.IV.HeaderBytes...)
 		c.blockCounter = s.IV.BlockCounter
 		if c.blockCounter < 4 || c.blockCounter > 8 {
 			return errors.New("cipher.iv: block_counter must be 4–8 bytes, so per-packet fields sit in the nonce, not in the bits CTR increments")
@@ -1137,11 +1164,19 @@ func checkNonceEntropy(w *layer, ranges [][2]int) error {
 		if f.kind != fCounter && f.kind != fRandom && f.kind != fTimestamp {
 			continue
 		}
-		covered := 0
-		for _, r := range ranges {
-			lo, hi := max(f.bitOff, r[0]*8), min(f.bitOff+f.bits, r[1]*8)
-			if hi > lo {
-				covered += hi - lo
+		var covered int
+		if f.kind == fRandom {
+			covered = coveredBits(&f, ranges)
+		} else {
+			// A counter or clock changes from its low-order end, so only the
+			// contiguous low-order bits the nonce covers vary, and a counter
+			// stepping by s leaves its low tz(s) bits fixed.
+			covered = coveredLowBits(&f, ranges)
+			if f.kind == fCounter {
+				if f.step == 0 {
+					continue
+				}
+				covered -= min(covered, bits.TrailingZeros64(f.step))
 			}
 		}
 		if covered == 0 {
@@ -1159,6 +1194,42 @@ func checkNonceEntropy(w *layer, ranges [][2]int) error {
 		return fmt.Errorf("covers %d bits of counter, timestamp or random fields; at least 32 are required", entropy)
 	}
 	return nil
+}
+
+// wireBit is the header bit position holding value bit j (0 = least
+// significant) of f.
+func wireBit(f *field, j int) int {
+	if f.le {
+		return f.bitOff + (j/8)*8 + 7 - j%8
+	}
+	return f.bitOff + f.bits - 1 - j
+}
+
+func inRanges(pos int, ranges [][2]int) bool {
+	for _, r := range ranges {
+		if pos >= r[0]*8 && pos < r[1]*8 {
+			return true
+		}
+	}
+	return false
+}
+
+func coveredBits(f *field, ranges [][2]int) int {
+	n := 0
+	for j := 0; j < f.bits; j++ {
+		if inRanges(wireBit(f, j), ranges) {
+			n++
+		}
+	}
+	return n
+}
+
+func coveredLowBits(f *field, ranges [][2]int) int {
+	n := 0
+	for n < f.bits && inRanges(wireBit(f, n), ranges) {
+		n++
+	}
+	return n
 }
 
 func (p *Program) compileOuter(s string) error {

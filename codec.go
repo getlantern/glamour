@@ -329,7 +329,9 @@ func (c *codec) encodeChain(buf, payload []byte, layers []*layer, a chainArgs, p
 				case lenPadding:
 					v = uint64(pads[i])
 				case lenDatagram:
-					v = uint64(total)
+					// This stage's header and everything inside it, which is
+					// what the decoder sees once outer stages are removed.
+					v = uint64(regions[i])
 				}
 				v = uint64(int64(v) + f.adjust)
 			case fFragIndex:
@@ -367,20 +369,24 @@ func (c *codec) encodeControl(buf []byte, msg int, ps *peerState, r *prng, now i
 // encodeData appends the wire datagrams for one QUIC datagram: any
 // handshake messages the initiator owes, then the framed datagram or its
 // fragments.
-func (c *codec) encodeData(out *Batch, pkt []byte, ps *peerState, r *prng, now int64, sc *scratch) error {
+// It reports whether this call opened the connection: if the caller fails
+// to send the batch, it must undo that with unopen so the next write sends
+// the handshake again.
+func (c *codec) encodeData(out *Batch, pkt []byte, ps *peerState, r *prng, now int64, sc *scratch) (opened bool, err error) {
 	p := c.p
 	if len(p.layers) == 0 {
 		out.push(pkt)
-		return nil
+		return false, nil
 	}
 	if len(pkt)+p.overhead > p.lim.wire {
-		return errTooBig
+		return false, errTooBig
 	}
 	if len(pkt) > int(ps.maxInner) {
 		ps.maxInner = uint16(len(pkt))
 	}
 	if ps.flags&(pInitiated|pEstablished) == 0 {
 		ps.flags |= pInitiated
+		opened = true
 		if p.connID != nil {
 			cf := &p.wire().fields[p.wire().connF]
 			ps.recvID = r.Uint64() & cf.mask()
@@ -400,16 +406,24 @@ func (c *codec) encodeData(out *Batch, pkt []byte, ps *peerState, r *prng, now i
 		layers = layers[1:]
 		if len(pkt) > f.selByte && pkt[f.selByte]&f.selMask == f.selEq {
 			if err := c.encodeFragments(out, pkt, msg, ps, r, now, sc); err != nil {
-				return err
+				return opened, err
 			}
 			c.advancePerMessage(ps)
-			return nil
+			return opened, nil
 		}
 	}
 	b := out.buf()
 	out.push(b[:c.encodeChain(b, pkt, layers, chainArgs{msg: msg}, ps, r, now, sc)])
 	c.advancePerMessage(ps)
-	return nil
+	return opened, nil
+}
+
+// unopen undoes an opening whose batch was never sent, unless the peer has
+// established the connection since.
+func unopen(ps *peerState) {
+	if ps.flags&pEstablished == 0 {
+		ps.flags &^= pInitiated
+	}
 }
 
 func (c *codec) encodeFragments(out *Batch, pkt []byte, msg int, ps *peerState, r *prng, now int64, sc *scratch) error {
@@ -690,6 +704,7 @@ func (c *codec) update(dec *decoded, ps *peerState, role Role, authenticated boo
 type reassembler struct {
 	ttlNS      int64
 	maxPerPeer int
+	idMask     uint64
 	maxEntries int
 	entries    map[reasmKey]*reasmEntry
 	perPeer    map[netip.AddrPort]int
@@ -711,9 +726,9 @@ type reasmEntry struct {
 	deadline int64
 }
 
-func newReassembler(f *fragCfg, budget int) *reassembler {
+func newReassembler(f *fragCfg, idMask uint64, budget int) *reassembler {
 	return &reassembler{
-		ttlNS: f.ttlNS, maxPerPeer: f.maxPerPeer,
+		ttlNS: f.ttlNS, maxPerPeer: f.maxPerPeer, idMask: idMask,
 		maxEntries: max(1, min(f.maxTotal, budget/capWire)),
 		entries:    map[reasmKey]*reasmEntry{}, perPeer: map[netip.AddrPort]int{},
 	}
@@ -733,6 +748,17 @@ func (r *reassembler) add(peer netip.AddrPort, dec *decoded, now int64, out []by
 	}
 	key := reasmKey{peer, dec.msgID}
 	e := r.entries[key]
+	if e == nil && r.perPeer[peer] > 0 {
+		// Message IDs only advance, and wrap. An incomplete entry more than
+		// max_per_peer messages behind this one belongs to a message that
+		// will never complete; left in place, it would absorb fragments of
+		// a later message that reuses its ID.
+		for k, x := range r.entries {
+			if k.peer == peer && (dec.msgID-k.msgID)&r.idMask > uint64(r.maxPerPeer) {
+				r.drop(k, x)
+			}
+		}
+	}
 	if e == nil {
 		if r.perPeer[peer] >= r.maxPerPeer {
 			return -1
@@ -775,6 +801,18 @@ func (r *reassembler) add(peer netip.AddrPort, dec *decoded, now int64, out []by
 	}
 	r.drop(key, e)
 	return n
+}
+
+// dropPeer discards a peer's partial messages when its state resets.
+func (r *reassembler) dropPeer(peer netip.AddrPort) {
+	if r.perPeer[peer] == 0 {
+		return
+	}
+	for k, e := range r.entries {
+		if k.peer == peer {
+			r.drop(k, e)
+		}
+	}
 }
 
 func (r *reassembler) drop(k reasmKey, e *reasmEntry) {

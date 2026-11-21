@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,8 +24,10 @@ type Conn struct {
 	batch Batch
 	timer *time.Timer
 
-	rbuf   []byte
-	closed bool
+	rmu  sync.Mutex // reads and rbuf
+	rbuf []byte
+
+	closed atomic.Bool
 }
 
 // WrapConn shapes a connected UDP socket for one peer, normally as
@@ -58,6 +61,9 @@ func (c *Conn) Write(b []byte) (int, error) {
 		return 0, err
 	}
 	if err := c.send(); err != nil {
+		c.mu.Lock()
+		c.f.unsent()
+		c.mu.Unlock()
 		return 0, err
 	}
 	c.armLocked()
@@ -83,7 +89,7 @@ func (c *Conn) armLocked() {
 	next := c.f.NextTimer()
 	now := c.clock()
 	c.mu.Unlock()
-	if next == 0 || c.closed || c.timer != nil {
+	if next == 0 || c.closed.Load() || c.timer != nil {
 		return
 	}
 	c.timer = time.AfterFunc(time.Duration(max(next-now, 0)), c.tick)
@@ -93,7 +99,7 @@ func (c *Conn) tick() {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	c.timer = nil
-	if c.closed {
+	if c.closed.Load() {
 		return
 	}
 	c.mu.Lock()
@@ -108,6 +114,8 @@ func (c *Conn) Read(b []byte) (int, error) {
 	if !c.f.p.HasFraming() {
 		return c.c.Read(b)
 	}
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
 	for {
 		n, err := c.c.Read(c.rbuf)
 		if err != nil {
@@ -138,14 +146,17 @@ func (c *Conn) Read(b []byte) (int, error) {
 }
 
 func (c *Conn) Close() error {
+	// Close the socket before taking the write lock: a write blocked under
+	// backpressure holds it, and only closing the socket unblocks it.
+	c.closed.Store(true)
+	err := c.c.Close()
 	c.wmu.Lock()
-	c.closed = true
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
 	}
 	c.wmu.Unlock()
-	return c.c.Close()
+	return err
 }
 
 func (c *Conn) LocalAddr() net.Addr                { return c.c.LocalAddr() }
