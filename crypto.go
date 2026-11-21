@@ -223,9 +223,7 @@ func siphash24(k0, k1 uint64, a, b []byte) uint64 {
 			b = b[8:]
 		}
 		w = [8]byte{}
-		n = copy(w[:], b)
-	} else {
-		n += k
+		copy(w[:], b)
 	}
 	w[7] = byte(total)
 	compress(binary.LittleEndian.Uint64(w[:]))
