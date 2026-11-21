@@ -237,9 +237,7 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 				if known {
 					continue
 				}
-				// Only a flow_start prelude opens a flow; others (periodic,
-				// idle) are recorded above but never admit one.
-				if !fresh || pr.trig != tFlowStart {
+				if !fresh {
 					c.masq.open(ap, c.obuf[:n], now)
 					continue
 				}

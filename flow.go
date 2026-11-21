@@ -130,7 +130,8 @@ func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 // unsent tells the flow none of its last batch was sent, so everything that
 // Encode did (handshake, preludes, budgets, counters) is undone and repeated
 // on the next write. Call it only when no datagram left: sent datagrams
-// spend their counters for good.
+// spend their counters for good, and a batch that left only in part is
+// treated like packet loss, which specs survive through adopt_on.
 func (f *flow) unsent() {
 	s := &f.snap
 	f.started, f.injected, f.injBytes = s.started, s.injected, s.injBytes

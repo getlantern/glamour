@@ -1010,15 +1010,6 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 		}
 	}
 	if p.connID != nil {
-		// A responder learns the initiator's ID from an opening message it
-		// answers, or adopts it from a data message; without either, no
-		// datagram could ever be accepted.
-		opens := p.adoptOn >= 0
-		for _, m := range p.hsInit {
-			if _, ok := p.hsReply[m]; ok {
-				opens = true
-			}
-		}
 		// With send = recv+1, an opener must carry the sender's receive ID
 		// (uTP's SYN), or the responder adopts an ID off by one.
 		for on := range p.hsReply {
@@ -1026,8 +1017,12 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 				return fmt.Errorf("message %q opens a connection under send recv+1, so it needs conn_id recv", p.msgs[on].name)
 			}
 		}
-		if !opens {
-			return errors.New("conn_id needs a handshake opening message the responder answers, or adopt_on")
+		// The responder must be able to adopt the connection from data: an
+		// opening message can be lost on the path (or refused by the local
+		// socket), and nothing on the initiator's side can tell, so without
+		// adopt_on one lost datagram strands the connection.
+		if p.adoptOn < 0 {
+			return errors.New("conn_id needs adopt_on, so a lost opening message does not strand the connection")
 		}
 	}
 	switch ws.UnauthenticatedReplies {

@@ -671,9 +671,9 @@ completes a handshake with the real site and gets its certificate.
 
 **Classification.** The server keeps a flow table keyed by the client's
 address and port. A new flow is pinned to **serve** only by a fresh tagged
-`flow_start` prelude: its `const` fields, length and `tag` check out, its
-timestamp is within the replay window, and its tag hasn't been seen (see the
-rules below). Anything else from an unknown address, including a framed
+prelude: its `const` fields, length and `tag` check out, its timestamp is
+within the replay window, and its tag hasn't been seen (see the rules
+below). Anything else from an unknown address, including a framed
 datagram that decodes, pins the flow to **forward**, because it could be a
 replay of a packet some client sent. A flow is classified
 once. A forwarded flow is never promoted to served when a valid datagram later
@@ -702,10 +702,12 @@ sound:
   pins its flow to forward. The timestamp must take at least a century to
   wrap (seconds with 32 bits, milliseconds with 42), or a captured opener
   would look fresh again once the cache had forgotten it.
-- Under masquerade, only a fresh tagged `flow_start` prelude opens a flow. A
-  framed datagram from an unknown address is forwarded, because it could be a
-  replay of any packet a client sent, whose tag was never recorded. The spec
-  must therefore send such a prelude at every flow start. A client whose
+- Under masquerade, only a fresh tagged prelude opens a flow. A framed
+  datagram from an unknown address is forwarded, because it could be a
+  replay of any packet a client sent, whose tag was never recorded. Every
+  tagged prelude's tag is recorded, whichever flow it arrives on, so none
+  can be replayed to open another flow. The spec must send a tagged
+  `flow_start` prelude, so every flow has an opener. A client whose
   opening prelude is lost is forwarded on that socket, and recovers on its
   next one (sing-quic opens a new socket per port hop).
 

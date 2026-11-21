@@ -690,43 +690,45 @@ func TestRollbackKeepsWhatThePeerTaughtUs(t *testing.T) {
 	}
 }
 
-// TestOnlyFlowStartPreludesOpen: a fresh tagged prelude from a non-opening
-// rule never admits a flow.
-func TestOnlyFlowStartPreludesOpen(t *testing.T) {
-	b, _ := BuiltinJSON("h3-tagged")
-	periodic := `{ "when": { "periodic_ms": 1000, "while_active_ms": 60000 }, "count": 1, "content": { "template": [
-		{ "name": "qform", "bits": 2, "kind": "const", "value": 2 }, { "name": "qrand", "bits": 6, "kind": "random" },
-		{ "name": "qts", "bytes": 4, "kind": "timestamp", "unit": "s", "epoch": "unix" }, { "name": "qtag", "bytes": 8, "kind": "tag" } ] } },
-    { "when": "flow_start"`
-	js := strings.Replace(string(b), `{ "when": "flow_start"`, periodic, 1)
-	p, err := CompileJSON([]byte(js), CompileOptions{})
-	if err != nil || !p.Masquerade() {
-		t.Fatalf("spec: %v", err)
+// TestPacketConnPartialSendKeepsCounters: an opening batch that left in
+// part keeps its spent message ID, so the next datagram reassembles.
+func TestPacketConnPartialSendKeepsCounters(t *testing.T) {
+	p := mustBuiltin(t, "gecko-compat")
+	fp := &failNthPC{PacketConn: listen(t), fail: 1}
+	srv, _ := p.WrapPacketConn(fp, Env{Key: testKey, Role: RolePeer, Seed: seed(4)}, ServerLimits{})
+	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+	srv.WriteTo(quicInitial(1200), to) // fragment 0 leaves, fragment 1 is refused
+	next := quicInitial(1252)
+	if _, err := srv.WriteTo(next, to); err != nil {
+		t.Fatal(err)
 	}
-	target := echoTarget(t, func([]byte) []byte { return []byte("site") })
-	raw := listen(t)
-	srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{Masquerade: masqConfig(target.LocalAddr())})
-	defer srv.Close()
-	go func() {
-		buf := make([]byte, 2048)
-		for {
-			if _, _, err := srv.ReadFrom(buf); err != nil {
-				return
-			}
+	clk := &fakeClock{t: 1}
+	_, cc := (&Env{Clock: clk.now}).clock()
+	rx, _ := p.newFlow(Env{Key: testKey, Role: RoleServer}, cc, true)
+	var got []byte
+	for _, d := range fp.sent {
+		if payload, _, ok := rx.Decode(bytes.Clone(d), 1); ok {
+			got = bytes.Clone(payload)
 		}
-	}()
-	f, _ := p.NewFlow(Env{Key: testKey, Role: RoleClient, Clock: func() int64 { return 0 }})
-	var batch Batch
-	f.Encode(&batch, shortHeader(50, 1), 0)
-	batch.Reset()
-	f.Tick(&batch, f.NextTimer())
-	if batch.Len() != 1 {
-		t.Fatalf("periodic tick sent %d", batch.Len())
 	}
-	prober := dial(t, raw.LocalAddr())
-	prober.Write(batch.d[0].B)
-	prober.SetReadDeadline(time.Now().Add(time.Second))
-	if n, err := prober.Read(make([]byte, 16)); err != nil || n != 4 {
-		t.Fatalf("a periodic prelude opened a flow (%v)", err)
+	if !bytes.Equal(got, next) {
+		t.Fatal("the datagram after a partial send did not reassemble: its message ID was reused")
 	}
+}
+
+// failNthPC is a PacketConn whose write number fail fails.
+type failNthPC struct {
+	net.PacketConn
+	n, fail int
+	sent    [][]byte
+}
+
+func (f *failNthPC) WriteTo(b []byte, a net.Addr) (int, error) {
+	i := f.n
+	f.n++
+	if i == f.fail {
+		return 0, errors.New("ENOBUFS")
+	}
+	f.sent = append(f.sent, bytes.Clone(b))
+	return len(b), nil
 }
