@@ -1,0 +1,371 @@
+// Package glamour is a declarative packet-shaping engine for QUIC transports.
+//
+// A spec, written in JSON, says how datagrams should look on the wire:
+// datagrams to inject around QUIC's own (preludes), and stages that frame
+// each QUIC datagram (headers, padding, fragmentation and a keystream). A
+// spec compiles once into an immutable [Program], which checks every bound
+// the engine relies on: overhead, injected bytes, reply sizes and per-peer
+// state. A Program wraps a net.Conn (client) or net.PacketConn (server or
+// P2P peer), and implements warren's hy2.Shaper through [Shaper].
+//
+// See DESIGN.md in the repository for the model and its rationale.
+package glamour
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+)
+
+// Spec is a parsed but not yet validated shaping spec. Compile validates it.
+type Spec struct {
+	Shaping int             `json:"shaping"`
+	Name    string          `json:"name,omitempty"`
+	Key     *KeySpec        `json:"key,omitempty"`
+	Outer   string          `json:"outer,omitempty"`
+	Prelude []PreludeRule   `json:"prelude,omitempty"`
+	Framing *FramingSpec    `json:"framing,omitempty"`
+	Limits  *LimitsSpec     `json:"limits,omitempty"`
+	Expect  *ExpectSpec     `json:"expect,omitempty"`
+	Test    json.RawMessage `json:"test,omitempty"`
+
+	raw []byte
+}
+
+// KeySpec says how the engine derives its keys from the shared secret.
+type KeySpec struct {
+	// KDF is "raw" (the secret as is), "sha256-prefix" (SHA-256 of info
+	// followed by the secret) or "hkdf-sha256".
+	KDF  string `json:"kdf"`
+	Info string `json:"info,omitempty"`
+}
+
+// PreludeRule injects datagrams around QUIC's own (§3.1).
+type PreludeRule struct {
+	When         Trigger     `json:"when"`
+	Count        *Dist       `json:"count,omitempty"`
+	GapMS        *Dist       `json:"gap_ms,omitempty"`
+	Size         *Dist       `json:"size,omitempty"`
+	SizeFallback int         `json:"size_fallback,omitempty"`
+	Content      ContentSpec `json:"content"`
+	Set          []BitEdit   `json:"set,omitempty"`
+}
+
+// Trigger is when a prelude rule fires: a string ("flow_start",
+// "client_hello") or an object with one of the other forms.
+type Trigger struct {
+	Kind          string // flow_start, client_hello, every_packets, after_idle_ms, periodic_ms
+	Every         *Dist
+	AfterIdleMS   *Dist
+	PeriodicMS    *Dist
+	WhileActiveMS int
+}
+
+func (t *Trigger) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		t.Kind = s
+		return nil
+	}
+	var o struct {
+		EveryPackets  *Dist `json:"every_packets"`
+		AfterIdleMS   *Dist `json:"after_idle_ms"`
+		PeriodicMS    *Dist `json:"periodic_ms"`
+		WhileActiveMS int   `json:"while_active_ms"`
+	}
+	if err := strictUnmarshal(b, &o); err != nil {
+		return fmt.Errorf("when: %w", err)
+	}
+	n := 0
+	if o.EveryPackets != nil {
+		t.Kind, t.Every = "every_packets", o.EveryPackets
+		n++
+	}
+	if o.AfterIdleMS != nil {
+		t.Kind, t.AfterIdleMS = "after_idle_ms", o.AfterIdleMS
+		n++
+	}
+	if o.PeriodicMS != nil {
+		t.Kind, t.PeriodicMS = "periodic_ms", o.PeriodicMS
+		n++
+	}
+	if n != 1 {
+		return errors.New("when: object must have exactly one of every_packets, after_idle_ms, periodic_ms")
+	}
+	if o.WhileActiveMS != 0 && t.Kind != "periodic_ms" {
+		return errors.New("when: while_active_ms only applies to periodic_ms")
+	}
+	t.WhileActiveMS = o.WhileActiveMS
+	return nil
+}
+
+// ContentSpec is what a prelude datagram contains. Exactly one field is set.
+type ContentSpec struct {
+	Random             *struct{}           `json:"random,omitempty"`
+	Hex                *string             `json:"hex,omitempty"`
+	Template           []FieldSpec         `json:"template,omitempty"`
+	QUICInvalidInitial *InvalidInitialSpec `json:"quic_invalid_initial,omitempty"`
+	DNSQuery           *DNSQuerySpec       `json:"dns_query,omitempty"`
+	STUNBindingRequest *struct{}           `json:"stun_binding_request,omitempty"`
+	UTPSyn             *struct{}           `json:"utp_syn,omitempty"`
+}
+
+// InvalidInitialSpec is the port of outline-sdk quicprelude's invalidInitial.
+type InvalidInitialSpec struct {
+	// Version is "reserved_random", "draft_random" or a fixed hex codepoint
+	// such as "0x6b3343cf".
+	Version string `json:"version"`
+	DCIDLen int    `json:"dcid_len"`
+	SCIDLen int    `json:"scid_len"`
+}
+
+// DNSQuerySpec is a DNS query for one of names, chosen per datagram.
+type DNSQuerySpec struct {
+	Names []string        `json:"names"`
+	QType json.RawMessage `json:"qtype,omitempty"`
+}
+
+// BitEdit changes one byte after the content is generated.
+type BitEdit struct {
+	Byte int  `json:"byte"`
+	Or   *int `json:"or,omitempty"`
+	And  *int `json:"and,omitempty"`
+	Xor  *int `json:"xor,omitempty"`
+}
+
+// FramingSpec lists the framing stages, inner (next to QUIC) to outer.
+type FramingSpec struct {
+	Stages []StageSpec `json:"stages"`
+}
+
+// StageSpec is one framing stage. Which kind it is follows from the keys
+// present: cipher, fragment, pad (optionally with its own header holding the
+// padding length) or header.
+type StageSpec struct {
+	Header                 []FieldSpec            `json:"header,omitempty"`
+	Messages               map[string]MessageSpec `json:"messages,omitempty"`
+	ConnID                 *ConnIDSpec            `json:"conn_id,omitempty"`
+	Handshake              *HandshakeSpec         `json:"handshake,omitempty"`
+	UnauthenticatedReplies string                 `json:"unauthenticated_replies,omitempty"`
+
+	Pad      *PadSpec      `json:"pad,omitempty"`
+	Fragment *FragmentSpec `json:"fragment,omitempty"`
+
+	Cipher string   `json:"cipher,omitempty"`
+	IV     *IVSpec  `json:"iv,omitempty"`
+	Salt   string   `json:"salt,omitempty"`
+	Nonce  []string `json:"nonce,omitempty"`
+	// NoncePad fills the nonce bytes the named fields don't cover: "key"
+	// (key-derived) or "zero" (the default).
+	NoncePad string `json:"nonce_pad,omitempty"`
+}
+
+// FieldSpec is one header field (§3.2).
+type FieldSpec struct {
+	Name  string `json:"name,omitempty"`
+	Bytes int    `json:"bytes,omitempty"`
+	Bits  int    `json:"bits,omitempty"`
+	LE    bool   `json:"le,omitempty"`
+	Kind  string `json:"kind"`
+
+	Value   *uint64         `json:"value,omitempty"`   // const
+	Start   json.RawMessage `json:"start,omitempty"`   // counter: "zero", "random" or a number
+	Step    *uint64         `json:"step,omitempty"`    // counter
+	Advance string          `json:"advance,omitempty"` // counter: on_send, per_message
+	Unit    string          `json:"unit,omitempty"`    // timestamp: us, ms, s
+	Epoch   string          `json:"epoch,omitempty"`   // timestamp: engine_start, unix
+	Of      string          `json:"of,omitempty"`      // echo, echo_delta: field; length: payload, padding, datagram
+	Adjust  int64           `json:"adjust,omitempty"`  // length
+}
+
+// MessageSpec is one message type carried in the header's message field.
+type MessageSpec struct {
+	Value   uint64 `json:"value"`
+	Payload bool   `json:"payload"`
+	// ConnID overrides which connection ID the message carries: "recv" for
+	// the sender's own receive ID (uTP's SYN), or "send" (the default).
+	ConnID string `json:"conn_id,omitempty"`
+}
+
+// ConnIDSpec gives the rules for the conn_id field. Only uTP's scheme and a
+// symmetric one are supported.
+type ConnIDSpec struct {
+	InitiatorRecv string `json:"initiator_recv"`           // "random"
+	Send          string `json:"send"`                     // "recv+1" or "recv"
+	ResponderSend string `json:"responder_send,omitempty"` // "peer_conn_id"
+}
+
+// HandshakeSpec is the control-message state machine. It has no loops: the
+// initiator sends a fixed list, and each received message draws at most one
+// reply.
+type HandshakeSpec struct {
+	Initiator []struct {
+		Send   string `json:"send"`
+		Before string `json:"before"`
+	} `json:"initiator,omitempty"`
+	Responder []struct {
+		On    string `json:"on"`
+		Reply string `json:"reply"`
+	} `json:"responder,omitempty"`
+	// AdoptOn names a message that establishes a peer whose opening message
+	// was lost.
+	AdoptOn string `json:"adopt_on,omitempty"`
+}
+
+// PadSpec pads datagrams to an on-wire size.
+type PadSpec struct {
+	WireSize    *Dist  `json:"wire_size"`
+	Fill        string `json:"fill,omitempty"`         // random (default) or zero
+	LengthField string `json:"length_field,omitempty"` // the length-of-padding field; inferred when absent
+	After       string `json:"after,omitempty"`        // header (default) or payload
+}
+
+// IVSpec builds a counter-mode IV: header bytes, then key-derived or zero
+// padding, then a block counter starting at zero.
+type IVSpec struct {
+	HeaderBytes  Ranges `json:"header_bytes"`
+	BlockCounter int    `json:"block_counter"`
+	Pad          string `json:"pad,omitempty"` // key or zero (default)
+}
+
+// Ranges is a list of half-open [start, end) byte ranges. A single range
+// may be written without the outer list.
+type Ranges [][2]int
+
+func (r *Ranges) UnmarshalJSON(b []byte) error {
+	var one [2]int
+	if err := json.Unmarshal(b, &one); err == nil {
+		*r = Ranges{one}
+		return nil
+	}
+	var many [][2]int
+	if err := json.Unmarshal(b, &many); err != nil {
+		return fmt.Errorf("header_bytes: want [start, end] or a list of them")
+	}
+	*r = many
+	return nil
+}
+
+// FragmentSpec splits datagrams that match Select into pieces.
+type FragmentSpec struct {
+	Select     SelectSpec     `json:"select"`
+	Count      *Dist          `json:"count"`
+	Header     []FieldSpec    `json:"header"`
+	Pad        *PadSpec       `json:"pad,omitempty"`
+	Reassembly ReassemblySpec `json:"reassembly"`
+}
+
+// SelectSpec matches datagrams whose byte at Byte, masked, equals Equals.
+type SelectSpec struct {
+	Byte   int  `json:"byte"`
+	Mask   byte `json:"mask"`
+	Equals byte `json:"equals"`
+}
+
+// ReassemblySpec bounds fragment reassembly.
+type ReassemblySpec struct {
+	TTLMS      int `json:"ttl_ms"`
+	MaxPerPeer int `json:"max_per_peer"`
+	MaxTotal   int `json:"max_total"`
+}
+
+// LimitsSpec may tighten the built-in caps, never loosen them.
+type LimitsSpec struct {
+	MaxOverhead            *int `json:"max_overhead,omitempty"`
+	MaxWire                *int `json:"max_wire,omitempty"`
+	MaxPreludePerTrigger   *int `json:"max_prelude_per_trigger,omitempty"`
+	MaxPreludePerFlow      *int `json:"max_prelude_per_flow,omitempty"`
+	MaxPreludeBytesPerFlow *int `json:"max_prelude_bytes_per_flow,omitempty"`
+	MaxGapMS               *int `json:"max_gap_ms,omitempty"`
+	MinPeriodicMS          *int `json:"min_periodic_ms,omitempty"`
+	MaxFragments           *int `json:"max_fragments,omitempty"`
+}
+
+// ExpectSpec holds assertions the compiler checks.
+type ExpectSpec struct {
+	Overhead *int   `json:"overhead,omitempty"`
+	Class    string `json:"class,omitempty"`
+}
+
+// Parse decodes a spec strictly: unknown fields, duplicate keys, trailing
+// data and specs over the size cap are errors. It does not validate the
+// spec's semantics; Compile does.
+func Parse(specJSON []byte) (*Spec, error) {
+	if len(specJSON) > capSpecBytes {
+		return nil, fmt.Errorf("glamour: spec is %d bytes, over the %d-byte cap", len(specJSON), capSpecBytes)
+	}
+	if err := checkDuplicateKeys(specJSON); err != nil {
+		return nil, fmt.Errorf("glamour: %w", err)
+	}
+	var s Spec
+	if err := strictUnmarshal(specJSON, &s); err != nil {
+		return nil, fmt.Errorf("glamour: %w", err)
+	}
+	if s.Shaping != 1 {
+		return nil, fmt.Errorf("glamour: unsupported spec version %d (this build reads version 1)", s.Shaping)
+	}
+	s.raw = append([]byte(nil), specJSON...)
+	return &s, nil
+}
+
+func strictUnmarshal(b []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
+}
+
+// checkDuplicateKeys rejects objects that repeat a key. encoding/json keeps
+// the last value silently, which would let two readers of one spec disagree.
+func checkDuplicateKeys(b []byte) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	var walk func(depth int) error
+	walk = func(depth int) error {
+		if depth > 32 {
+			return errors.New("spec nests too deeply")
+		}
+		t, err := d.Token()
+		if err != nil {
+			return err
+		}
+		delim, ok := t.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for d.More() {
+				k, err := d.Token()
+				if err != nil {
+					return err
+				}
+				key := k.(string)
+				if seen[key] {
+					return fmt.Errorf("duplicate key %q", key)
+				}
+				seen[key] = true
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+		case '[':
+			for d.More() {
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+		}
+		_, err = d.Token() // closing delimiter
+		return err
+	}
+	return walk(0)
+}

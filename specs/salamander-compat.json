@@ -1,0 +1,9 @@
+{
+  "shaping": 1, "name": "salamander-compat",
+  "key": { "kdf": "raw" },
+  "framing": { "stages": [
+    { "header": [{ "name": "salt", "bytes": 8, "kind": "random" }] },
+    { "cipher": "blake2b256-xor", "salt": "salt" }
+  ]},
+  "expect": { "overhead": 8, "class": "stock_compatible" }
+}

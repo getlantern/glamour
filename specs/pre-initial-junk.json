@@ -1,0 +1,9 @@
+{
+  "shaping": 1, "name": "pre-initial-junk",
+  "prelude": [{
+    "when": "flow_start", "count": 1,
+    "size": { "uniform": [8, 64] },
+    "content": { "random": {} },
+    "set": [{ "byte": 0, "or": 128 }]
+  }]
+}

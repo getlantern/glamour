@@ -1,7 +1,9 @@
 # glamour: declarative packet shaping for QUIC transports
 
-Status: design draft, nothing built. Audience: Lantern engineers working on
-lantern-box, lantern-cloud, radiance and warren.
+Status: the engine is implemented in this module (phases 1–2 and the
+phase 3 peer table and masquerade forwarder); see "Implementation notes"
+below. Audience: Lantern engineers working on lantern-box, lantern-cloud,
+radiance and warren.
 
 ## 1. Summary
 
@@ -42,6 +44,39 @@ That is the main reason to prefer a declarative spec over WASM (WATER) or a
 general bytecode VM (§12). Datagrams that fail authentication on a server are
 forwarded to a configured masquerade site when there is one, so active probes
 see a real server's replies (§5.1).
+
+## Implementation notes
+
+The module follows this document, with these decisions made while building
+it:
+
+- **Wire layout.** A `cipher` stage must be the outermost stage, and it
+  encrypts every byte after the header of the stage just before it. That
+  header stays in cleartext and is the only place `message`, `conn_id`,
+  `echo`, `echo_delta` and `tag` fields may appear. This one rule gives
+  Salamander, utpshape, Gecko and the DTLS example their real layouts.
+- **`tag`** is SipHash-2-4 over the finished wire datagram minus the tag
+  bytes (encrypt-then-MAC). Its key, and the `iv.pad: "key"` bytes, come
+  from HKDF-SHA256 over the spec's derived key.
+- **`fragment`** must be the innermost stage.
+- **IV syntax.** `pad` and `block_counter` live inside `iv`, and
+  `header_bytes` takes one range or a list of them (§4.6 updated to match).
+- **Per-peer state** is capped at 4 counter fields and 4 echoed fields, so
+  `peerState` stays a fixed 112 bytes.
+- **Padding cap.** A padded datagram never exceeds the largest inner datagram
+  sent to that peer plus the overhead, nor 1232 bytes without Don't Fragment
+  (§6). This is enforced at run time.
+- **AES-CTR** is allocation-free and as fast as `crypto/cipher`'s. When the
+  IV ends in a 4-byte block counter, blocks 0–1 are computed directly and a
+  reused AES-GCM generates the rest of the keystream (GCM's encryption is CTR
+  starting at counter 2).
+- **Preludes** run only for `RoleClient`. `RolePeer` takes initiator or
+  responder from who writes first, as utpshape does. A simultaneous open
+  keeps the lower `conn_id`.
+- **Not here:** the lantern-box inbound and outbound, lantern-cloud and
+  radiance changes (§8), the sing-quic VN option, SO_REUSEPORT sharding, the
+  quic-go hook (§9.3), and the tshark harness (tshark is not installed on the
+  development machine).
 
 ## Handoff: starting the glamour work
 
@@ -484,7 +519,7 @@ keepalive, and frames QUIC as DTLS 1.2 `application_data` records:
         { "name": "seq",     "bytes": 6, "kind": "counter", "start": "random", "advance": "on_send" },
         { "name": "len",     "bytes": 2, "kind": "length", "of": "payload" }
     ]},
-    { "cipher": "aes-256-ctr", "iv": { "header_bytes": [3, 11] }, "iv_pad": "key", "block_counter": 4 }
+    { "cipher": "aes-256-ctr", "iv": { "header_bytes": [3, 11], "pad": "key", "block_counter": 4 } }
   ]},
   "expect": { "overhead": 15, "class": "engine" }
 }

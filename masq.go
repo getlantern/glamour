@@ -1,0 +1,430 @@
+package glamour
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"hash/maphash"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// MasqueradeConfig forwards flows that fail authentication to a real server
+// that speaks the spec's outer protocol, and relays its replies, so active
+// probes see that server (§5.1). Zero fields take the defaults shown.
+type MasqueradeConfig struct {
+	// Server is the target, host:port. It is resolved by the server and
+	// re-resolved every 5 minutes, never taken from packet contents.
+	Server string
+	// MaxFlows caps forwarded flows (1024). Each holds one socket.
+	MaxFlows int
+	// MaxFlowsPerSource caps forwarded flows per source /24 (IPv4) or /56
+	// (IPv6) (8).
+	MaxFlowsPerSource int
+	// Idle and Lifetime end a forwarded flow (30s, 5m).
+	Idle, Lifetime time.Duration
+	// NewFlowsPerSource and Burst rate-limit new forwarded flows per source
+	// prefix (2/s, burst 8).
+	NewFlowsPerSource float64
+	Burst             int
+	// Bandwidth caps forwarded bytes per second in each direction, over all
+	// flows (4 Mbit/s).
+	Bandwidth int
+	// Amplification is k: until a flow proves it can receive at its
+	// address, the relay sends it at most k times the bytes it sent (3).
+	Amplification int
+	// AllowPrivate permits targets on loopback or private addresses. Tests
+	// only.
+	AllowPrivate bool
+	// Resolve overrides DNS resolution. Tests only.
+	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
+}
+
+func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
+	c := *m
+	def := func(v *int, d int) {
+		if *v == 0 {
+			*v = d
+		}
+	}
+	def(&c.MaxFlows, 1024)
+	def(&c.MaxFlowsPerSource, 8)
+	def(&c.Burst, 8)
+	def(&c.Bandwidth, 4_000_000/8)
+	def(&c.Amplification, 3)
+	if c.Idle == 0 {
+		c.Idle = 30 * time.Second
+	}
+	if c.Lifetime == 0 {
+		c.Lifetime = 5 * time.Minute
+	}
+	if c.NewFlowsPerSource == 0 {
+		c.NewFlowsPerSource = 2
+	}
+	if c.Amplification < 1 || c.Amplification > 3 {
+		return c, errors.New("glamour: masquerade amplification must be 1–3")
+	}
+	if c.MaxFlows < 1 || c.MaxFlows > 65536 || c.MaxFlowsPerSource < 1 {
+		return c, errors.New("glamour: masquerade flow limits out of range")
+	}
+	if c.Resolve == nil {
+		c.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	return c, nil
+}
+
+type masquerade struct {
+	cfg   MasqueradeConfig
+	pc    net.PacketConn
+	stats *Stats
+	clock func() int64
+	seed  maphash.Seed
+	host  string
+	port  uint16
+
+	target atomic.Pointer[netip.AddrPort]
+
+	mu        sync.Mutex
+	flows     map[netip.AddrPort]*fwdFlow
+	perSource map[netip.Prefix]int
+	srcRate   [1024]tokenBucket
+	toTarget  tokenBucket
+	toClient  tokenBucket
+	closed    bool
+	done      chan struct{}
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   int64
+}
+
+func (b *tokenBucket) take(n, rate, burst float64, now int64) bool {
+	if b.last == 0 {
+		b.tokens = burst
+	} else {
+		b.tokens = min(burst, b.tokens+float64(now-b.last)/1e9*rate)
+	}
+	b.last = now
+	if b.tokens < n {
+		return false
+	}
+	b.tokens -= n
+	return true
+}
+
+type fwdFlow struct {
+	client     netip.AddrPort
+	prefix     netip.Prefix
+	up         *net.UDPConn
+	created    int64
+	lastActive atomic.Int64
+	fromClient atomic.Int64
+	toClient   atomic.Int64
+	validated  atomic.Bool
+
+	mu    sync.Mutex
+	scids [4][]byte
+	nscid int
+}
+
+func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock func() int64) (*masquerade, error) {
+	c, err := cfg.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	host, port, err := net.SplitHostPort(c.Server)
+	if err != nil {
+		return nil, fmt.Errorf("glamour: masquerade server: %w", err)
+	}
+	pn, err := net.LookupPort("udp", port)
+	if err != nil {
+		return nil, fmt.Errorf("glamour: masquerade server port: %w", err)
+	}
+	if err := checkFileLimit(c.MaxFlows); err != nil {
+		return nil, err
+	}
+	m := &masquerade{
+		cfg: c, pc: pc, stats: stats, clock: clock, seed: maphash.MakeSeed(),
+		host: host, port: uint16(pn),
+		flows: map[netip.AddrPort]*fwdFlow{}, perSource: map[netip.Prefix]int{},
+		done: make(chan struct{}),
+	}
+	if err := m.resolve(); err != nil {
+		return nil, err
+	}
+	go m.refresh()
+	return m, nil
+}
+
+func (m *masquerade) resolve() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	addrs, err := m.cfg.Resolve(ctx, m.host)
+	if err != nil {
+		return fmt.Errorf("glamour: resolve masquerade target: %w", err)
+	}
+	own := localAddrs()
+	for _, a := range addrs {
+		a = a.Unmap()
+		if !m.cfg.AllowPrivate && (!a.IsGlobalUnicast() || a.IsPrivate() || own[a]) {
+			continue
+		}
+		t := netip.AddrPortFrom(a, m.port)
+		m.target.Store(&t)
+		return nil
+	}
+	return fmt.Errorf("glamour: masquerade target %q resolves to no public address", m.host)
+}
+
+func (m *masquerade) refresh() {
+	t := time.NewTicker(5 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-t.C:
+			_ = m.resolve() // keep the previous target on failure
+		}
+	}
+}
+
+func localAddrs() map[netip.Addr]bool {
+	out := map[netip.Addr]bool{}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			out[p.Addr().Unmap()] = true
+		}
+	}
+	return out
+}
+
+func sourcePrefix(a netip.Addr) netip.Prefix {
+	if a.Is4() {
+		p, _ := a.Prefix(24)
+		return p
+	}
+	p, _ := a.Prefix(56)
+	return p
+}
+
+func (m *masquerade) forwarding(ap netip.AddrPort) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.flows[ap] != nil
+}
+
+// open classifies a new flow as forwarded and sends it its first datagram.
+func (m *masquerade) open(ap netip.AddrPort, d []byte, now int64) {
+	target := m.target.Load()
+	if target == nil {
+		return
+	}
+	pfx := sourcePrefix(ap.Addr())
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	b := &m.srcRate[maphash.Comparable(m.seed, pfx)%uint64(len(m.srcRate))]
+	if m.perSource[pfx] >= m.cfg.MaxFlowsPerSource || !b.take(1, m.cfg.NewFlowsPerSource, float64(m.cfg.Burst), now) {
+		m.mu.Unlock()
+		m.stats.MasqRateDrop.Add(1)
+		return
+	}
+	if len(m.flows) >= m.cfg.MaxFlows {
+		var oldest *fwdFlow
+		for _, f := range m.flows {
+			if oldest == nil || f.lastActive.Load() < oldest.lastActive.Load() {
+				oldest = f
+			}
+		}
+		m.removeLocked(oldest)
+		m.stats.MasqEvicted.Add(1)
+	}
+	m.mu.Unlock()
+
+	up, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(*target))
+	if err != nil {
+		return
+	}
+	f := &fwdFlow{client: ap, prefix: pfx, up: up, created: now}
+	f.lastActive.Store(now)
+	m.mu.Lock()
+	if m.closed || m.flows[ap] != nil {
+		m.mu.Unlock()
+		up.Close()
+		return
+	}
+	m.flows[ap] = f
+	m.perSource[pfx]++
+	m.mu.Unlock()
+	m.stats.MasqFlowOpen.Add(1)
+	go m.relay(f)
+	m.send(f, d, now)
+}
+
+func (m *masquerade) forward(ap netip.AddrPort, d []byte, now int64) {
+	m.mu.Lock()
+	f := m.flows[ap]
+	m.mu.Unlock()
+	if f != nil {
+		m.send(f, d, now)
+	}
+}
+
+// send relays a client datagram to the target.
+func (m *masquerade) send(f *fwdFlow, d []byte, now int64) {
+	f.lastActive.Store(now)
+	f.fromClient.Add(int64(len(d)))
+	if !f.validated.Load() && f.matchesIssuedCID(d) {
+		f.validated.Store(true)
+		m.stats.MasqValidated.Add(1)
+	}
+	m.mu.Lock()
+	ok := m.toTarget.take(float64(len(d)), float64(m.cfg.Bandwidth), float64(m.cfg.Bandwidth), now)
+	m.mu.Unlock()
+	if !ok {
+		m.stats.MasqBudgetDrop.Add(1)
+		return
+	}
+	if _, err := f.up.Write(d); err == nil {
+		m.stats.MasqBytesToTarget.Add(uint64(len(d)))
+	}
+}
+
+// relay copies the target's replies back to the client, within the
+// return-routability byte budget and the bandwidth cap.
+func (m *masquerade) relay(f *fwdFlow) {
+	defer m.remove(f)
+	buf := make([]byte, 65535)
+	client := net.UDPAddrFromAddrPort(f.client)
+	for {
+		now := m.clock()
+		idleLeft := time.Duration(f.lastActive.Load() + int64(m.cfg.Idle) - now)
+		lifeLeft := time.Duration(f.created + int64(m.cfg.Lifetime) - now)
+		wait := min(idleLeft, lifeLeft)
+		if wait <= 0 {
+			return
+		}
+		f.up.SetReadDeadline(time.Now().Add(wait))
+		n, err := f.up.Read(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			return
+		}
+		now = m.clock()
+		f.recordIssuedCID(buf[:n])
+		if !f.validated.Load() && f.toClient.Load()+int64(n) > int64(m.cfg.Amplification)*f.fromClient.Load() {
+			m.stats.MasqBudgetDrop.Add(1)
+			continue
+		}
+		m.mu.Lock()
+		ok := m.toClient.take(float64(n), float64(m.cfg.Bandwidth), float64(m.cfg.Bandwidth), now)
+		m.mu.Unlock()
+		if !ok {
+			m.stats.MasqBudgetDrop.Add(1)
+			continue
+		}
+		if _, err := m.pc.WriteTo(buf[:n], client); err == nil {
+			f.toClient.Add(int64(n))
+			m.stats.MasqBytesToClient.Add(uint64(n))
+		}
+	}
+}
+
+// recordIssuedCID remembers the Source Connection IDs the target puts in
+// its long-header replies (RFC 8999's version-independent layout).
+func (f *fwdFlow) recordIssuedCID(d []byte) {
+	if len(d) < 7 || d[0]&0x80 == 0 {
+		return
+	}
+	dl := int(d[5])
+	if 6+dl >= len(d) {
+		return
+	}
+	sl := int(d[6+dl])
+	if sl == 0 || 7+dl+sl > len(d) {
+		return
+	}
+	scid := d[7+dl : 7+dl+sl]
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := 0; i < f.nscid; i++ {
+		if bytes.Equal(f.scids[i], scid) {
+			return
+		}
+	}
+	f.scids[f.nscid%len(f.scids)] = append([]byte(nil), scid...)
+	f.nscid = min(f.nscid+1, len(f.scids))
+}
+
+// matchesIssuedCID reports whether a client datagram is addressed to a
+// connection ID the target issued, which proves the client received the
+// relayed reply: a spoofer never sees it.
+func (f *fwdFlow) matchesIssuedCID(d []byte) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.nscid == 0 || len(d) < 2 {
+		return false
+	}
+	var dcid []byte
+	long := d[0]&0x80 != 0
+	if long {
+		if len(d) < 6 || 6+int(d[5]) > len(d) {
+			return false
+		}
+		dcid = d[6 : 6+int(d[5])]
+	}
+	for i := 0; i < f.nscid; i++ {
+		s := f.scids[i]
+		if long && bytes.Equal(dcid, s) {
+			return true
+		}
+		if !long && len(d) >= 1+len(s) && bytes.Equal(d[1:1+len(s)], s) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *masquerade) remove(f *fwdFlow) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.removeLocked(f)
+}
+
+func (m *masquerade) removeLocked(f *fwdFlow) {
+	if f == nil || m.flows[f.client] != f {
+		return
+	}
+	delete(m.flows, f.client)
+	if m.perSource[f.prefix]--; m.perSource[f.prefix] <= 0 {
+		delete(m.perSource, f.prefix)
+	}
+	f.up.Close()
+}
+
+func (m *masquerade) close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	m.closed = true
+	close(m.done)
+	for _, f := range m.flows {
+		m.removeLocked(f)
+	}
+}

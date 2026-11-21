@@ -5,9 +5,72 @@ versioned JSON spec, that injects datagrams, adds headers, applies a
 keystream, and pads or fragments packets, so a QUIC transport can look like
 something else on the wire.
 
-Status: design only, nothing built yet. See [DESIGN.md](DESIGN.md). Its
-"Handoff: starting the glamour work" section lists the decisions already
-made and where to start.
+The design is in [DESIGN.md](DESIGN.md). This module implements the engine
+(design phases 1–2, plus the server peer table and masquerade forwarder from
+phase 3). The lantern-box, lantern-cloud and radiance integrations live in
+those repos.
 
-The design was written alongside [warren](https://github.com/getlantern/warren),
-whose `utpshape` and `transport/hy2` packages are the first consumers.
+## Using it
+
+```go
+prog, err := glamour.CompileJSON(specJSON, glamour.CompileOptions{})
+// prog.Class(), prog.Level(), prog.MaxOverhead(), prog.Hash(), prog.QUICHints(df)
+
+// Client (lantern-box hysteria2x outbound): wrap each dialed UDP conn.
+conn, err := prog.WrapConn(udpConn, glamour.Env{Key: routeKey, Role: glamour.RoleClient})
+
+// Server (hysteria2x inbound): wrap the listener before Service.Start.
+pc, err := prog.WrapPacketConn(udpListener, glamour.Env{Key: routeKey, Role: glamour.RoleServer},
+	glamour.ServerLimits{Masquerade: &glamour.MasqueradeConfig{Server: "h3.example.net:443"}})
+
+// warren: set hy2.Options.Shaper.
+opts.Shaper = &glamour.Shaper{Program: prog}
+```
+
+If a spec fails to compile, the outbound should be built dead
+(`glamour.Dead{Err: err}`) rather than failing sing-box, and it must never
+dial unshaped (§5).
+
+Built-in specs (`glamour.Builtin(name)`, files in [`specs/`](specs)):
+
+| Spec | Class | What it is |
+|---|---|---|
+| `pre-initial-junk` | client_only | lantern-box `pre_initial_junk` (§4.1) |
+| `quicprelude-default` | client_only | outline-sdk quicprelude default (§4.2); warns, see below |
+| `salamander-compat` | stock_compatible | sing-quic Salamander (§4.3) |
+| `gecko-compat` | stock_compatible | sing-quic Gecko (§4.4) |
+| `utp-bt` | engine | warren utpshape (§4.5) |
+| `webrtc-dtls` | engine | STUN preludes + DTLS 1.2 framing (§4.6) |
+| `h3-tagged` | engine | short-header QUIC look, tagged, masquerade-eligible (§5.1) |
+
+The CLI prints what a spec compiles to:
+
+```
+go run ./cmd/glamour explain builtin:utp-bt
+go run ./cmd/glamour check my-spec.json
+```
+
+## Tests
+
+```
+go test ./...                       # unit, property, socket, masquerade tests
+go test -fuzz FuzzCompile -fuzztime 1m .
+go test -fuzz FuzzDecode -fuzztime 1m .
+cd interop && go test ./...         # against warren utpshape, sing-quic, hysteria2
+```
+
+`interop/` is a separate module so glamour depends only on the standard
+library, `x/crypto` and `x/sys`. It checks:
+
+- `utp-bt` against `utpshape` in both roles, including a lost SYN.
+- `salamander-compat` and `gecko-compat` against sing-quic's own conns.
+- Full hysteria2 through warren's `hy2.Options.Shaper` for every framing spec.
+- Stock Salamander and utpshape servers against glamour clients, and the
+  reverse.
+- Preludes against a stock hysteria2 server: junk draws no reply, and the
+  quicprelude default draws Version Negotiation, which is the §4.2 finding.
+
+`TestThroughput` there prints the §13 table. On an M-series laptop over
+loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its
+Salamander beats sing-quic's (≈121 vs ≈105 MB/s). Encode and decode are
+allocation-free for every spec except fragment reassembly.
