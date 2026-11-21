@@ -84,14 +84,8 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	}
 	// Defaults replace only zero values, so a negative one would survive and
 	// quietly disable forwarding or admission.
-	if c.Bandwidth < capWire {
-		// Bandwidth is also the burst of the bucket toward the target, so it
-		// must hold the largest client datagram the server reads (capWire),
-		// or that datagram could never be forwarded.
-		return c, fmt.Errorf("glamour: masquerade bandwidth must be at least %d bytes/s", capWire)
-	}
-	if c.Burst < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
-		return c, errors.New("glamour: masquerade burst, replay entries, new-flow rate, idle and lifetime must be positive")
+	if c.Bandwidth < 1 || c.Burst < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
+		return c, errors.New("glamour: masquerade bandwidth, burst, replay entries, new-flow rate, idle and lifetime must be positive")
 	}
 	if c.Resolve == nil {
 		c.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -131,6 +125,26 @@ type tokenBucket struct {
 	last   int64
 }
 
+// spend is the byte budget: a datagram of any size passes whenever the
+// bucket isn't in deficit, and may drive it negative; the debt is repaid at
+// rate. The long-run rate is exactly rate, a burst is at most one second's
+// worth plus one datagram, and no datagram is starved for being large.
+func (b *tokenBucket) spend(n, rate float64, now int64) bool {
+	if b.last == 0 {
+		b.tokens = rate
+	} else {
+		b.tokens = min(rate, b.tokens+float64(now-b.last)/1e9*rate)
+	}
+	b.last = now
+	if b.tokens < 0 {
+		return false
+	}
+	b.tokens -= n
+	return true
+}
+
+// take is the strict form for counting events (new flows): it never goes
+// into debt.
 func (b *tokenBucket) take(n, rate, burst float64, now int64) bool {
 	if b.last == 0 {
 		b.tokens = burst
@@ -253,13 +267,6 @@ func sourcePrefix(a netip.Addr) netip.Prefix {
 	return p
 }
 
-// replyBurst is the fixed burst of the bucket toward clients: large enough
-// for the biggest reply relay can read, so no reply is starved by a burst
-// smaller than itself however busy the other flows are.
-func (m *masquerade) replyBurst() float64 {
-	return float64(max(m.cfg.Bandwidth, relayBuf))
-}
-
 func (m *masquerade) forwarding(ap netip.AddrPort) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -338,7 +345,7 @@ func (m *masquerade) send(f *fwdFlow, d []byte, now int64) {
 		m.stats.MasqValidated.Add(1)
 	}
 	m.mu.Lock()
-	ok := m.toTarget.take(float64(len(d)), float64(m.cfg.Bandwidth), float64(m.cfg.Bandwidth), now)
+	ok := m.toTarget.spend(float64(len(d)), float64(m.cfg.Bandwidth), now)
 	m.mu.Unlock()
 	if !ok {
 		m.stats.MasqBudgetDrop.Add(1)
@@ -379,7 +386,7 @@ func (m *masquerade) relay(f *fwdFlow) {
 			continue
 		}
 		m.mu.Lock()
-		ok := m.toClient.take(float64(n), float64(m.cfg.Bandwidth), m.replyBurst(), now)
+		ok := m.toClient.spend(float64(n), float64(m.cfg.Bandwidth), now)
 		m.mu.Unlock()
 		if !ok {
 			m.stats.MasqBudgetDrop.Add(1)

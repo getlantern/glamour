@@ -1214,12 +1214,6 @@ func TestLongHeaderWarningCoversRandomContent(t *testing.T) {
 	}
 }
 
-func TestMasqueradeBandwidthFitsADatagram(t *testing.T) {
-	if _, err := (&MasqueradeConfig{Server: "x:443", Bandwidth: 1000}).withDefaults(); err == nil {
-		t.Fatal("a bandwidth smaller than one datagram was accepted")
-	}
-}
-
 func TestUnframedHintsIgnoreWireCap(t *testing.T) {
 	p, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_wire":1000},"prelude":[{"when":"flow_start","size":8,"content":{"random":{}}}]}`), CompileOptions{})
 	if err != nil {
@@ -1239,23 +1233,31 @@ func TestUnframedInitialOverrideIgnoresWireCap(t *testing.T) {
 	}
 }
 
-// TestLargeReplyNotStarved: the client-bound bucket's burst is fixed and
-// covers any reply relay reads, so small replies on other flows can't keep
-// a large one from ever passing.
+// TestLargeReplyNotStarved: under a byte budget oversubscribed by small
+// replies, a large reply still passes whenever the bucket is out of debt.
 func TestLargeReplyNotStarved(t *testing.T) {
-	m := &masquerade{cfg: MasqueradeConfig{Bandwidth: capWire}}
+	var bucket tokenBucket
+	const rate = 2048
 	now := int64(1)
-	for i := 0; i < 50; i++ { // a steady stream of small replies
-		m.toClient.take(1200, float64(m.cfg.Bandwidth), m.replyBurst(), now)
-		now += int64(600 * time.Millisecond)
-	}
 	passed := false
-	for i := 0; i < 60 && !passed; i++ {
-		now += int64(time.Second)
-		passed = m.toClient.take(4000, float64(m.cfg.Bandwidth), m.replyBurst(), now)
-		m.toClient.take(1200, float64(m.cfg.Bandwidth), m.replyBurst(), now)
+	for i := 0; i < 400 && !passed; i++ {
+		bucket.spend(1200, rate, now) // small replies at 2400 B/s, over the rate
+		now += int64(250 * time.Millisecond)
+		passed = bucket.spend(4000, rate, now)
+		now += int64(250 * time.Millisecond)
 	}
 	if !passed {
 		t.Fatal("a reply larger than the bandwidth never passed")
+	}
+	// The long-run rate still holds.
+	var b2 tokenBucket
+	sent := 0.0
+	for now := int64(1); now < int64(10*time.Second); now += int64(10 * time.Millisecond) {
+		if b2.spend(1500, rate, now) {
+			sent += 1500
+		}
+	}
+	if sent > rate*10+rate+1500 {
+		t.Fatalf("sent %v bytes in 10 s at %v B/s", sent, float64(rate))
 	}
 }
