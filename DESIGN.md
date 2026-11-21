@@ -803,7 +803,8 @@ matching exemption in `hy2`'s validation.
 
 - `InitialPacketSize` = clamp(1232 − O, 1200, 1452 − O). This generalizes the
   hard-coded 1200 in `transport/hy2/hy2.go`.
-- `DisablePathMTUDiscovery` = !DF. When the engine wraps a socket, it sets
+- `DisablePathMTUDiscovery` = !DF, or the wire cap less O can't carry
+  quic-go's 1452-byte probes (a probe would then fail fatally, not as loss). When the engine wraps a socket, it sets
   Don't-Fragment on the socket underneath, the way utpshape's `df_*.go` files
   do. On the client the socket comes from sing-box's dialer, so the engine finds
   the `*net.UDPConn` by unwrapping with `N.Upstream`/`common.Cast`.

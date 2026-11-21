@@ -81,8 +81,8 @@ func (pr *prelude) tagged() bool { return pr.content == cTemplate && pr.tmpl.tag
 
 // longHeaderAtLeast1200 reports whether the rule can emit a long-header
 // datagram of 1200 bytes or more, which a stock server answers.
-func (pr *prelude) longHeaderAtLeast1200() bool {
-	if pr.maxSize(capWire) < minInitialLength {
+func (pr *prelude) longHeaderAtLeast1200(wire int) bool {
+	if pr.maxSize(wire) < minInitialLength {
 		return false
 	}
 	// Which values can the first byte's top bit take before the edits?

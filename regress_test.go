@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -1121,7 +1122,10 @@ func TestGapWaitHonorsDeadlineAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, _ := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
+	c, err := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	c.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
 	start := time.Now()
 	if _, err := c.Write(shortHeader(50, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -1130,19 +1134,42 @@ func TestGapWaitHonorsDeadlineAndClose(t *testing.T) {
 	if el := time.Since(start); el > 100*time.Millisecond {
 		t.Fatalf("the gap wait ignored the 20 ms deadline (%v)", el)
 	}
-	c2, _ := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
+	c2, err := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	go func() { time.Sleep(20 * time.Millisecond); c2.Close() }()
 	start = time.Now()
-	c2.Write(shortHeader(50, 1))
+	if _, err := c2.Write(shortHeader(50, 1)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("write interrupted by Close returned %v", err)
+	}
 	if el := time.Since(start); el > 100*time.Millisecond {
 		t.Fatalf("Close didn't interrupt the gap wait (%v)", el)
+	}
+	// A deadline moved earlier during the wait takes effect at once.
+	c3, err := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(20 * time.Millisecond); c3.SetWriteDeadline(time.Now()) }()
+	start = time.Now()
+	if _, err := c3.Write(shortHeader(50, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("write aborted by a new deadline returned %v", err)
+	}
+	if el := time.Since(start); el > 100*time.Millisecond {
+		t.Fatalf("a deadline set during the wait was ignored (%v)", el)
 	}
 }
 
 func TestNormalClampsBeforeConverting(t *testing.T) {
-	d, _ := compileDist(&Dist{Normal: &NormalSpec{Mean: 1e20, SD: 0, Min: 2, Max: 8}}, "x", 1, false)
-	if v := d.sample(newPRNG([32]byte{}), 0); v != 8 {
-		t.Fatalf("huge mean sampled %d, want the max 8", v)
+	for _, max := range []int64{8, math.MaxInt64} {
+		d, err := compileDist(&Dist{Normal: &NormalSpec{Mean: 1e20, SD: 0, Min: 2, Max: max}}, "x", 1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v := d.sample(newPRNG([32]byte{}), 0); v != max {
+			t.Fatalf("huge mean sampled %d, want the max %d", v, max)
+		}
 	}
 }
 
@@ -1164,12 +1191,31 @@ func TestMasqueradeRejectsNegativeLimits(t *testing.T) {
 }
 
 func TestLongHeaderWarningCoversRandomContent(t *testing.T) {
-	big, _ := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}}}]}`), CompileOptions{})
+	big, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(big.Warnings()) == 0 {
 		t.Fatal("1250-byte random preludes can set the long-header bit, but no warning")
 	}
-	cleared, _ := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}},"set":[{"byte":0,"and":127}]}]}`), CompileOptions{})
+	cleared, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}},"set":[{"byte":0,"and":127}]}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(cleared.Warnings()) != 0 {
 		t.Fatalf("an edit clearing the bit still warned: %v", cleared.Warnings())
+	}
+	small, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_wire":1000},"prelude":[{"when":"client_hello","size":"match_next","size_fallback":900,"content":{"random":{}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(small.Warnings()) != 0 {
+		t.Fatalf("match_next under a 1000-byte wire cap can't reach 1200 bytes, yet warned: %v", small.Warnings())
+	}
+}
+
+func TestMasqueradeBandwidthFitsADatagram(t *testing.T) {
+	if _, err := (&MasqueradeConfig{Server: "x:443", Bandwidth: 1000}).withDefaults(); err == nil {
+		t.Fatal("a bandwidth smaller than one datagram was accepted")
 	}
 }

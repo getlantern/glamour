@@ -1440,7 +1440,7 @@ func (p *Program) warn() {
 		return
 	}
 	for i, pr := range p.preludes {
-		if pr.longHeaderAtLeast1200() {
+		if pr.longHeaderAtLeast1200(p.lim.wire) {
 			p.warnings = append(p.warnings, fmt.Sprintf(
 				"prelude[%d] emits a long-header datagram of 1200 bytes or more on a client_only spec; a stock hysteria2 server answers it with Version Negotiation (§4.2)", i))
 		}

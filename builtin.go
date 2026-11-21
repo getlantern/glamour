@@ -70,8 +70,12 @@ func (p *Program) Explain() string {
 	fmt.Fprintf(&b, "level:       glamour_v1.%d\n", p.level)
 	fmt.Fprintf(&b, "overhead:    %d bytes\n", p.overhead)
 	fmt.Fprintf(&b, "masquerade:  %v\n", p.masq)
-	h := p.QUICHints(false)
-	fmt.Fprintf(&b, "quic hints:  initial packet size %d, PMTUD off unless DF\n", h.InitialPacketSize)
+	h := p.QUICHints(true)
+	pmtud := "PMTUD off unless DF"
+	if h.DisablePathMTUDiscovery {
+		pmtud = "PMTUD off (the wire cap can't carry full-size probes)"
+	}
+	fmt.Fprintf(&b, "quic hints:  initial packet size %d, %s\n", h.InitialPacketSize, pmtud)
 	if tr := p.transport; tr != (Transport{}) {
 		fmt.Fprintf(&b, "transport:   %s\n", transportString(tr))
 	}

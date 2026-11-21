@@ -84,7 +84,12 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	}
 	// Defaults replace only zero values, so a negative one would survive and
 	// quietly disable forwarding or admission.
-	if c.Burst < 1 || c.Bandwidth < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
+	if c.Bandwidth < capWire {
+		// Bandwidth is also the token bucket's burst; under one datagram,
+		// nothing could ever be forwarded.
+		return c, fmt.Errorf("glamour: masquerade bandwidth must be at least %d bytes/s", capWire)
+	}
+	if c.Burst < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
 		return c, errors.New("glamour: masquerade burst, bandwidth, replay entries, new-flow rate, idle and lifetime must be positive")
 	}
 	if c.Resolve == nil {

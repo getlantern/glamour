@@ -241,7 +241,12 @@ func (d *dist) draw(s *src, uniformLo int64) int64 {
 		// Clamp in floating point first: converting an out-of-range float to
 		// int64 is undefined and can land on the wrong side of the bounds.
 		v := math.Round(d.mean + d.sd*z)
-		v = math.Min(math.Max(v, float64(d.lo)), float64(d.hi))
+		switch {
+		case !(v > float64(d.lo)): // also catches NaN
+			return d.lo
+		case v >= float64(d.hi):
+			return d.hi
+		}
 		return min(max(int64(v), d.lo), d.hi)
 	}
 	return 0

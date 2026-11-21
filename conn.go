@@ -32,6 +32,7 @@ type Conn struct {
 	closed atomic.Bool
 	done   chan struct{} // closed by Close; interrupts gap waits
 	wdl    atomic.Int64  // write deadline, Unix ns; 0 for none
+	wdlCh  chan struct{} // signalled when the write deadline changes
 }
 
 // WrapConn shapes a connected UDP socket for one peer, normally as
@@ -47,7 +48,7 @@ func (p *Program) WrapConn(c net.Conn, e Env) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{})}, nil
+	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{}), wdlCh: make(chan struct{}, 1)}, nil
 }
 
 // DontFragment reports whether the socket underneath drops oversized
@@ -97,24 +98,34 @@ func (c *Conn) send() (int, error) {
 
 // wait sleeps for a prelude gap, but no longer than the write deadline
 // allows, and returns at once if the connection is closed.
+// A deadline changed during the wait (the usual way to abort a blocked
+// write) takes effect at once.
 func (c *Conn) wait(d time.Duration) error {
-	err := error(nil)
-	if dl := c.wdl.Load(); dl != 0 {
-		left := time.Until(time.Unix(0, dl))
+	end := time.Now().Add(d)
+	for {
+		left, err := time.Until(end), error(nil)
+		if dl := c.wdl.Load(); dl != 0 {
+			untilDL := time.Until(time.Unix(0, dl))
+			if untilDL <= 0 {
+				return os.ErrDeadlineExceeded
+			}
+			if untilDL < left {
+				left, err = untilDL, os.ErrDeadlineExceeded
+			}
+		}
 		if left <= 0 {
-			return os.ErrDeadlineExceeded
+			return nil
 		}
-		if left < d {
-			d, err = left, os.ErrDeadlineExceeded
+		t := time.NewTimer(left)
+		select {
+		case <-t.C:
+			return err
+		case <-c.done:
+			t.Stop()
+			return net.ErrClosed
+		case <-c.wdlCh:
+			t.Stop() // re-check against the new deadline
 		}
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return err
-	case <-c.done:
-		return net.ErrClosed
 	}
 }
 
@@ -236,6 +247,10 @@ func (c *Conn) setWriteDeadline(t time.Time) {
 		c.wdl.Store(0)
 	} else {
 		c.wdl.Store(t.UnixNano())
+	}
+	select {
+	case c.wdlCh <- struct{}{}:
+	default: // a wake-up is already pending
 	}
 }
 func (c *Conn) SetReadDeadline(t time.Time) error { return c.c.SetReadDeadline(t) }
