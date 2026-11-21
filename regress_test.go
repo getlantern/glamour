@@ -1045,3 +1045,57 @@ func TestReplayCacheFailsClosed(t *testing.T) {
 		t.Fatal("admitted a new flow while an unrecorded opener could still be replayed")
 	}
 }
+
+// TestClientIDOverflowFailsClosed: flooding the relay with client IDs
+// can't evict the one the target will echo.
+func TestClientIDOverflowFailsClosed(t *testing.T) {
+	f := &fwdFlow{}
+	pkt := func(id byte) []byte { return []byte{0xc0, 0, 0, 0, 1, 1, id, 0, 0} }
+	f.recordClientIDs(pkt(7))
+	for id := byte(100); id < 120; id++ {
+		f.recordClientIDs(pkt(id))
+	}
+	f.recordIssuedCID([]byte{0xc0, 0, 0, 0, 1, 0, 1, 7, 0}) // target echoes ID 7
+	if f.matchesIssuedCID(pkt(7)) {
+		t.Fatal("an evicted client-chosen ID was echoed back and validated the flow")
+	}
+}
+
+// TestOpenerGoesFirst: a tagged non-opener rule listed before the opener
+// still goes out after it, and masquerade needs budget for the opener.
+func TestOpenerGoesFirst(t *testing.T) {
+	b, _ := BuiltinJSON("h3-tagged")
+	hello := `{ "when": "client_hello", "count": 1, "size": 30, "content": { "template": [
+		{ "name": "hform", "bits": 2, "kind": "const", "value": 2 }, { "name": "hrand", "bits": 6, "kind": "random" },
+		{ "name": "hts", "bytes": 4, "kind": "timestamp", "unit": "s", "epoch": "unix" }, { "name": "htag", "bytes": 8, "kind": "tag" } ] } },
+    { "when": "flow_start"`
+	js := strings.Replace(string(b), `{ "when": "flow_start"`, hello, 1)
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil || !p.Masquerade() {
+		t.Fatalf("spec: %v", err)
+	}
+	_, dgs := newPair(t, p).send(t, quicInitial(1200))
+	if len(dgs) < 3 || dgs[0].B[0]>>6 != 3 {
+		t.Fatalf("first datagram %x is not the opener", dgs[0].B[:1])
+	}
+	noBudget := strings.Replace(string(b), `"outer": "quic",`, `"outer": "quic", "limits": { "max_prelude_per_flow": 0 },`, 1)
+	if p, err := CompileJSON([]byte(noBudget), CompileOptions{}); err != nil || p.Masquerade() {
+		t.Fatalf("masquerade allowed with no budget for the opener (%v)", err)
+	}
+}
+
+func TestDefaultInitialRespectsMaxWire(t *testing.T) {
+	b, _ := BuiltinJSON("utp-bt")
+	js := strings.Replace(string(b), `"outer": "utp",`, `"outer": "utp", "limits": { "max_wire": 1225 },`, 1)
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.Transport(false).InitialPacketSize; int(got)+p.MaxOverhead() > 1225 {
+		t.Fatalf("default Initial %d plus overhead exceeds max_wire 1225", got)
+	}
+	tooSmall := strings.Replace(string(b), `"outer": "utp",`, `"outer": "utp", "limits": { "max_wire": 1210 },`, 1)
+	if _, err := CompileJSON([]byte(tooSmall), CompileOptions{}); err == nil {
+		t.Fatal("a wire cap too small for a 1200-byte Initial compiled")
+	}
+}

@@ -57,6 +57,26 @@ type prelude struct {
 	edits []edit
 }
 
+// maxSize is the largest datagram the rule can emit; wire bounds match_next.
+func (pr *prelude) maxSize(wire int) int {
+	switch pr.content {
+	case cHex:
+		return len(pr.hex)
+	case cDNS:
+		n := 0
+		for _, q := range pr.dnsNames {
+			n = max(n, 12+len(q)+4)
+		}
+		return n
+	case cSTUN, cUTPSyn:
+		return 20
+	}
+	if pr.size.kind == distMatchNext {
+		return wire
+	}
+	return int(pr.size.hi)
+}
+
 func (pr *prelude) tagged() bool { return pr.content == cTemplate && pr.tmpl.tagField >= 0 }
 
 // longHeaderAtLeast1200 reports whether the rule can emit a long-header
@@ -283,17 +303,7 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		return nil, errors.New("size: this content kind has a natural size, so size must be absent")
 	}
 	if natural {
-		n := 20 // STUN binding request, uTP SYN
-		switch pr.content {
-		case cHex:
-			n = len(pr.hex)
-		case cDNS:
-			n = 0
-			for _, q := range pr.dnsNames {
-				n = max(n, 12+len(q)+4)
-			}
-		}
-		if n > p.lim.wire {
+		if n := pr.maxSize(p.lim.wire); n > p.lim.wire {
 			return nil, fmt.Errorf("content: %d-byte datagrams exceed the %d-byte wire cap", n, p.lim.wire)
 		}
 	}

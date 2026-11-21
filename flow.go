@@ -100,7 +100,11 @@ func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 func (f *flow) encode(out *Batch, pkt []byte, now int64) error {
 	f.lastActive = now
 	if f.role == RoleClient {
-		for i, pr := range f.p.preludes {
+		// flow_start rules go first, so a masquerading server sees the
+		// opener before any other prelude, and no other rule can spend the
+		// budget the opener needs.
+		for _, i := range f.p.preludeOrder {
+			pr := f.p.preludes[i]
 			st := &f.pre[i]
 			fire := false
 			switch pr.trig {

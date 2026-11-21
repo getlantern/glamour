@@ -150,6 +150,10 @@ type fwdFlow struct {
 	// so seeing it proves nothing about receipt.
 	clientIDs [8][]byte
 	nclient   int
+	// overflow: the client used more IDs than clientIDs holds, so one it
+	// chose might have been forgotten. From then on no SCID is trusted and
+	// the flow stays under the amplification budget (fail closed).
+	overflow bool
 }
 
 func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock func() int64) (*masquerade, error) {
@@ -389,7 +393,10 @@ func (f *fwdFlow) recordIssuedCID(d []byte) {
 	scid := d[7+dl : 7+dl+sl]
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for i := 0; i < min(f.nclient, len(f.clientIDs)); i++ {
+	if f.overflow {
+		return
+	}
+	for i := 0; i < f.nclient; i++ {
 		if bytes.Equal(f.clientIDs[i], scid) {
 			return // the client chose it; the target only echoed it
 		}
@@ -421,12 +428,17 @@ func (f *fwdFlow) recordClientIDs(d []byte) {
 		if len(id) == 0 {
 			return
 		}
-		for i := 0; i < min(f.nclient, len(f.clientIDs)); i++ {
+		for i := 0; i < f.nclient; i++ {
 			if bytes.Equal(f.clientIDs[i], id) {
 				return
 			}
 		}
-		f.clientIDs[f.nclient%len(f.clientIDs)] = append([]byte(nil), id...)
+		if f.nclient == len(f.clientIDs) {
+			// Never evict: a forgotten ID could be echoed back and trusted.
+			f.overflow = true
+			return
+		}
+		f.clientIDs[f.nclient] = append([]byte(nil), id...)
 		f.nclient++
 	}
 	add(d[6 : 6+dl])

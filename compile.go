@@ -160,7 +160,8 @@ type Program struct {
 	kdf, info string
 	needsKey  bool
 
-	preludes []*prelude
+	preludes     []*prelude
+	preludeOrder []int // flow_start rules first, then the rest, each in spec order
 
 	frag   *fragCfg // when set, layers[0] is the fragment layer
 	layers []*layer // inner → outer; the last is the wire layer
@@ -381,6 +382,13 @@ func (p *Program) compile(s *Spec) error {
 	if err := p.checkPreludeBudget(); err != nil {
 		return err
 	}
+	for pass := 0; pass < 2; pass++ {
+		for i, pr := range p.preludes {
+			if (pr.trig == tFlowStart) == (pass == 0) {
+				p.preludeOrder = append(p.preludeOrder, i)
+			}
+		}
+	}
 
 	if s.Framing != nil {
 		if err := p.compileFraming(s.Framing, &nfields, names, nextID); err != nil {
@@ -414,7 +422,9 @@ func (p *Program) compile(s *Spec) error {
 		if !pr.tagged() || pr.tmpl.unixTS < 0 {
 			p.masq = false
 		}
-		if pr.trig == tFlowStart && pr.count.lo >= 1 {
+		// An opener only counts if the per-flow budget always lets it out:
+		// openers go first, so one opener's worth of budget is enough.
+		if pr.trig == tFlowStart && pr.count.lo >= 1 && p.lim.perFlow >= 1 && pr.maxSize(p.lim.wire) <= p.lim.bytesPerFlow {
 			opener = true
 		}
 	}
@@ -784,6 +794,9 @@ func (p *Program) compileFraming(fr *FramingSpec, nfields *int, names map[string
 	}
 	for _, l := range p.layers {
 		p.overhead += l.hdrLen
+	}
+	if p.lim.wire-p.overhead < minInitialLength {
+		return fmt.Errorf("framing: a %d-byte wire cap less %d bytes of overhead can't carry QUIC's %d-byte Initial", p.lim.wire, p.overhead, minInitialLength)
 	}
 	if p.overhead > p.lim.overhead {
 		return fmt.Errorf("framing: overhead is %d bytes, over the cap of %d (QUIC's 1200-byte Initials must fit the 1232-byte IPv6 minimum)", p.overhead, p.lim.overhead)
@@ -1482,7 +1495,7 @@ func (p *Program) HasFraming() bool { return len(p.layers) > 0 }
 // socket under the engine has Don't Fragment set.
 func (p *Program) QUICHints(df bool) QUICHints {
 	o := p.overhead
-	size := min(max(1232-o, 1200), 1452-o)
+	size := min(max(1232-o, 1200), 1452-o, p.lim.wire-o)
 	return QUICHints{InitialPacketSize: uint16(size), DisablePathMTUDiscovery: !df}
 }
 
