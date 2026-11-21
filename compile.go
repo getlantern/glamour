@@ -1496,7 +1496,10 @@ func (p *Program) HasFraming() bool { return len(p.layers) > 0 }
 func (p *Program) QUICHints(df bool) QUICHints {
 	o := p.overhead
 	size := min(max(1232-o, 1200), 1452-o, p.lim.wire-o)
-	return QUICHints{InitialPacketSize: uint16(size), DisablePathMTUDiscovery: !df}
+	// quic-go probes up to 1452 bytes; a wire cap that can't carry that
+	// plus the overhead would make a probe fail with a fatal error rather
+	// than look like loss, so discovery stays off.
+	return QUICHints{InitialPacketSize: uint16(size), DisablePathMTUDiscovery: !df || p.lim.wire-o < 1452}
 }
 
 // parseHexVersion reads a "0x…" QUIC version.

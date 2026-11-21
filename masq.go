@@ -82,6 +82,11 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	if c.MaxFlows < 1 || c.MaxFlows > 65536 || c.MaxFlowsPerSource < 1 {
 		return c, errors.New("glamour: masquerade flow limits out of range")
 	}
+	// Defaults replace only zero values, so a negative one would survive and
+	// quietly disable forwarding or admission.
+	if c.Burst < 1 || c.Bandwidth < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
+		return c, errors.New("glamour: masquerade burst, bandwidth, replay entries, new-flow rate, idle and lifetime must be positive")
+	}
 	if c.Resolve == nil {
 		c.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)

@@ -3,6 +3,7 @@ package glamour
 import (
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +30,8 @@ type Conn struct {
 	rbuf []byte
 
 	closed atomic.Bool
+	done   chan struct{} // closed by Close; interrupts gap waits
+	wdl    atomic.Int64  // write deadline, Unix ns; 0 for none
 }
 
 // WrapConn shapes a connected UDP socket for one peer, normally as
@@ -44,7 +47,7 @@ func (p *Program) WrapConn(c net.Conn, e Env) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17)}, nil
+	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{})}, nil
 }
 
 // DontFragment reports whether the socket underneath drops oversized
@@ -81,13 +84,38 @@ func (c *Conn) Write(b []byte) (int, error) {
 func (c *Conn) send() (int, error) {
 	for i, d := range c.batch.d {
 		if d.Delay > 0 {
-			time.Sleep(d.Delay)
+			if err := c.wait(d.Delay); err != nil {
+				return i, err
+			}
 		}
 		if _, err := c.c.Write(d.B); err != nil {
 			return i, err
 		}
 	}
 	return len(c.batch.d), nil
+}
+
+// wait sleeps for a prelude gap, but no longer than the write deadline
+// allows, and returns at once if the connection is closed.
+func (c *Conn) wait(d time.Duration) error {
+	err := error(nil)
+	if dl := c.wdl.Load(); dl != 0 {
+		left := time.Until(time.Unix(0, dl))
+		if left <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		if left < d {
+			d, err = left, os.ErrDeadlineExceeded
+		}
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return err
+	case <-c.done:
+		return net.ErrClosed
+	}
 }
 
 // arm schedules the periodic-injection timer if one is due and none is
@@ -110,19 +138,20 @@ func (c *Conn) arm() {
 }
 
 func (c *Conn) tick() {
+	// c.timer stays set until this callback has sent its batch, so arm()
+	// calls from reads meanwhile don't schedule the same deadline again.
+	if !c.closed.Load() {
+		c.wmu.Lock()
+		c.mu.Lock()
+		c.batch.Reset()
+		c.f.Tick(&c.batch, c.clock())
+		c.mu.Unlock()
+		_, _ = c.send()
+		c.wmu.Unlock()
+	}
 	c.tmu.Lock()
 	c.timer = nil
 	c.tmu.Unlock()
-	if c.closed.Load() {
-		return
-	}
-	c.wmu.Lock()
-	c.mu.Lock()
-	c.batch.Reset()
-	c.f.Tick(&c.batch, c.clock())
-	c.mu.Unlock()
-	_, _ = c.send()
-	c.wmu.Unlock()
 	c.arm()
 }
 
@@ -182,7 +211,9 @@ func (c *Conn) Read(b []byte) (int, error) {
 func (c *Conn) Close() error {
 	// Close the socket before taking the write lock: a write blocked under
 	// backpressure holds it, and only closing the socket unblocks it.
-	c.closed.Store(true)
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.done)
+	}
 	err := c.c.Close()
 	c.tmu.Lock()
 	if c.timer != nil {
@@ -193,11 +224,25 @@ func (c *Conn) Close() error {
 	return err
 }
 
-func (c *Conn) LocalAddr() net.Addr                { return c.c.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr               { return c.c.RemoteAddr() }
-func (c *Conn) SetDeadline(t time.Time) error      { return c.c.SetDeadline(t) }
-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.c.SetReadDeadline(t) }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.c.SetWriteDeadline(t) }
+func (c *Conn) LocalAddr() net.Addr  { return c.c.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.c.RemoteAddr() }
+func (c *Conn) SetDeadline(t time.Time) error {
+	c.setWriteDeadline(t)
+	return c.c.SetDeadline(t)
+}
+
+func (c *Conn) setWriteDeadline(t time.Time) {
+	if t.IsZero() {
+		c.wdl.Store(0)
+	} else {
+		c.wdl.Store(t.UnixNano())
+	}
+}
+func (c *Conn) SetReadDeadline(t time.Time) error { return c.c.SetReadDeadline(t) }
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	c.setWriteDeadline(t)
+	return c.c.SetWriteDeadline(t)
+}
 
 // findUDPConn unwraps c to the *net.UDPConn underneath, following the
 // Upstream() convention sing-box wrappers use.

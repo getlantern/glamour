@@ -82,18 +82,41 @@ func (pr *prelude) tagged() bool { return pr.content == cTemplate && pr.tmpl.tag
 // longHeaderAtLeast1200 reports whether the rule can emit a long-header
 // datagram of 1200 bytes or more, which a stock server answers.
 func (pr *prelude) longHeaderAtLeast1200() bool {
-	big := pr.size != nil && (pr.size.kind == distMatchNext || pr.size.hi >= minInitialLength)
+	if pr.maxSize(capWire) < minInitialLength {
+		return false
+	}
+	// Which values can the first byte's top bit take before the edits?
+	var can [2]bool
 	switch pr.content {
 	case cInvalidInitial:
-		return big
-	case cRandom:
+		can[1] = true
+	case cHex:
+		can[pr.hex[0]>>7] = true
+	case cTemplate:
+		if v, ok := constBit(pr.tmpl, 0); ok {
+			can[map[bool]int{false: 0, true: 1}[v]] = true
+		} else {
+			can = [2]bool{true, true}
+		}
+	case cSTUN, cUTPSyn:
+		can[0] = true
+	default: // random content, a DNS transaction ID
+		can = [2]bool{true, true}
+	}
+	// Then apply every edit to byte 0, in order, to each possible bit.
+	for bit := byte(0); bit < 2; bit++ {
+		if !can[bit] {
+			continue
+		}
+		b := bit << 7
 		for _, e := range pr.edits {
-			if e.at == 0 && e.or&0x80 != 0 {
-				return big
+			if e.at == 0 {
+				b = (b&e.and | e.or) ^ e.xor
 			}
 		}
-	case cHex:
-		return len(pr.hex) >= minInitialLength && pr.hex[0]&0x80 != 0
+		if b&0x80 != 0 {
+			return true
+		}
 	}
 	return false
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -1097,5 +1098,78 @@ func TestDefaultInitialRespectsMaxWire(t *testing.T) {
 	tooSmall := strings.Replace(string(b), `"outer": "utp",`, `"outer": "utp", "limits": { "max_wire": 1210 },`, 1)
 	if _, err := CompileJSON([]byte(tooSmall), CompileOptions{}); err == nil {
 		t.Fatal("a wire cap too small for a 1200-byte Initial compiled")
+	}
+}
+
+func TestTightWireDisablesPMTUD(t *testing.T) {
+	b, _ := BuiltinJSON("utp-bt")
+	js := strings.Replace(string(b), `"outer": "utp",`, `"outer": "utp", "limits": { "max_wire": 1232 },`, 1)
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Transport(true).DisablePathMTUDiscovery {
+		t.Fatal("PMTUD enabled although probes can't fit the 1232-byte wire cap")
+	}
+	if mustBuiltin(t, "utp-bt").Transport(true).DisablePathMTUDiscovery {
+		t.Fatal("PMTUD disabled for the default wire cap with Don't Fragment")
+	}
+}
+
+func TestGapWaitHonorsDeadlineAndClose(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","count":1,"gap_ms":150,"size":8,"content":{"random":{}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
+	c.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+	start := time.Now()
+	if _, err := c.Write(shortHeader(50, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("write past its deadline returned %v", err)
+	}
+	if el := time.Since(start); el > 100*time.Millisecond {
+		t.Fatalf("the gap wait ignored the 20 ms deadline (%v)", el)
+	}
+	c2, _ := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
+	go func() { time.Sleep(20 * time.Millisecond); c2.Close() }()
+	start = time.Now()
+	c2.Write(shortHeader(50, 1))
+	if el := time.Since(start); el > 100*time.Millisecond {
+		t.Fatalf("Close didn't interrupt the gap wait (%v)", el)
+	}
+}
+
+func TestNormalClampsBeforeConverting(t *testing.T) {
+	d, _ := compileDist(&Dist{Normal: &NormalSpec{Mean: 1e20, SD: 0, Min: 2, Max: 8}}, "x", 1, false)
+	if v := d.sample(newPRNG([32]byte{}), 0); v != 8 {
+		t.Fatalf("huge mean sampled %d, want the max 8", v)
+	}
+}
+
+func TestMasqueradeRejectsNegativeLimits(t *testing.T) {
+	for _, mut := range []func(*MasqueradeConfig){
+		func(c *MasqueradeConfig) { c.MaxReplayEntries = -1 },
+		func(c *MasqueradeConfig) { c.Bandwidth = -1 },
+		func(c *MasqueradeConfig) { c.Burst = -1 },
+		func(c *MasqueradeConfig) { c.NewFlowsPerSource = -1 },
+		func(c *MasqueradeConfig) { c.Idle = -time.Second },
+		func(c *MasqueradeConfig) { c.Lifetime = -time.Second },
+	} {
+		cfg := &MasqueradeConfig{Server: "x:443"}
+		mut(cfg)
+		if _, err := cfg.withDefaults(); err == nil {
+			t.Errorf("accepted %+v", cfg)
+		}
+	}
+}
+
+func TestLongHeaderWarningCoversRandomContent(t *testing.T) {
+	big, _ := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}}}]}`), CompileOptions{})
+	if len(big.Warnings()) == 0 {
+		t.Fatal("1250-byte random preludes can set the long-header bit, but no warning")
+	}
+	cleared, _ := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}},"set":[{"byte":0,"and":127}]}]}`), CompileOptions{})
+	if len(cleared.Warnings()) != 0 {
+		t.Fatalf("an edit clearing the bit still warned: %v", cleared.Warnings())
 	}
 }
