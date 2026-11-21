@@ -102,10 +102,12 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	return c, nil
 }
 
-// relayBuf reads one byte past the wire cap, so an oversized target reply
-// (no real HTTP/3 site sends one over UDP) is seen and dropped rather than
-// truncated. Bounding replies also bounds the debt one reply can create.
-const relayBuf = capWire + 1
+// relayBuf holds any UDP datagram, so an oversized target reply is read
+// whole and then dropped (no real HTTP/3 site sends one over UDP). A buffer
+// smaller than the datagram would make Windows fail the read with
+// WSAEMSGSIZE and end the flow. Dropping replies over capWire bounds the
+// debt one reply can create.
+const relayBuf = 65535
 
 // minMasqBandwidth keeps the pause after one capWire datagram short
 // (about 0.12 s).
@@ -143,11 +145,15 @@ type tokenBucket struct {
 // clock that steps backwards adds nothing rather than removing tokens.
 func (b *tokenBucket) refill(rate, burst float64, now int64) {
 	if !b.init {
-		b.tokens, b.init = burst, true
-	} else if dt := now - b.last; dt > 0 {
+		b.tokens, b.last, b.init = burst, now, true
+		return
+	}
+	if dt := now - b.last; dt > 0 {
 		b.tokens = min(burst, b.tokens+float64(dt)/1e9*rate)
 	}
-	b.last = max(b.last, now)
+	// Re-baseline even after a backwards step, so the bucket resumes
+	// refilling from the new time instead of stalling until it catches up.
+	b.last = now
 }
 
 // spend is the byte budget: a datagram of any size passes whenever the
@@ -395,7 +401,7 @@ func (m *masquerade) relay(f *fwdFlow) {
 			return
 		}
 		if n > capWire {
-			m.stats.MasqBudgetDrop.Add(1)
+			m.stats.MasqOversizeDrop.Add(1)
 			continue
 		}
 		now = m.clock()

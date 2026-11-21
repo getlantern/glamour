@@ -1251,11 +1251,27 @@ func TestLargeReplyNotStarved(t *testing.T) {
 	for i := 0; i < 40 && !passed; i++ {
 		bucket.spend(1200, rate, now)
 		now += int64(50 * time.Millisecond)
+		bucket.refill(rate, rate, now) // so the spend below charges without refilling
+		before := bucket.tokens
 		passed = bucket.spend(2000, rate, now)
+		if passed && bucket.tokens != before-2000 {
+			t.Fatal("a large datagram passed without being charged in full")
+		}
 		now += int64(50 * time.Millisecond)
 	}
 	if !passed {
 		t.Fatal("a large reply starved behind small ones")
+	}
+	// Oversubscribed for 10 s, the admitted bytes stay within the budget.
+	var over tokenBucket
+	admitted := 0.0
+	for t0 := int64(1); t0 < int64(10*time.Second); t0 += int64(20 * time.Millisecond) {
+		if over.spend(capWire, rate, t0) {
+			admitted += capWire
+		}
+	}
+	if admitted > rate*10+rate+capWire {
+		t.Fatalf("admitted %v bytes in 10 s under a %v B/s budget", admitted, float64(rate))
 	}
 	var b2 tokenBucket
 	sent := 0.0
@@ -1282,5 +1298,14 @@ func TestBucketClock(t *testing.T) {
 	c.take(0, 1000, 1000, 0) // the clock steps back
 	if c.tokens < before {
 		t.Fatal("a backwards clock step removed tokens")
+	}
+	c.spend(2000, 1000, int64(time.Millisecond)) // into debt
+	if !c.spend(1, 1000, int64(2*time.Second)) {
+		t.Fatal("the bucket stalled after a backwards clock step instead of resuming")
+	}
+	var d tokenBucket
+	d.spend(2000, 1000, -int64(10*time.Second)) // a clock that starts negative
+	if !d.spend(1, 1000, -int64(8*time.Second)) {
+		t.Fatal("a bucket started at a negative time never refilled")
 	}
 }

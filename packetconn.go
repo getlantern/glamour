@@ -34,6 +34,9 @@ type Stats struct {
 
 	MasqFlowOpen, MasqEvicted, MasqBudgetDrop, MasqRateDrop, MasqValidated atomic.Uint64
 	MasqBytesToTarget, MasqBytesToClient                                   atomic.Uint64
+	// MasqOversizeDrop counts target replies over the wire cap, dropped
+	// regardless of budget.
+	MasqOversizeDrop atomic.Uint64
 }
 
 const nShards = 16
