@@ -204,6 +204,10 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	defer c.rmu.Unlock()
 	for {
 		n, addr, err := c.pc.ReadFrom(c.rbuf)
+		if isOversize(err) {
+			c.stats.Malformed.Add(1) // one oversized datagram must not end the read loop
+			continue
+		}
 		if err != nil {
 			return 0, nil, err
 		}

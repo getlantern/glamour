@@ -1299,13 +1299,60 @@ func TestBucketClock(t *testing.T) {
 	if c.tokens < before {
 		t.Fatal("a backwards clock step removed tokens")
 	}
-	c.spend(2000, 1000, int64(time.Millisecond)) // into debt
-	if !c.spend(1, 1000, int64(2*time.Second)) {
-		t.Fatal("the bucket stalled after a backwards clock step instead of resuming")
+	// Out-of-order stamps (callers read the clock before the lock) must
+	// not credit the same interval twice.
+	var e tokenBucket
+	e.spend(1000, 1000, int64(time.Second)) // empties it
+	e.spend(0, 1000, int64(1100*time.Millisecond))
+	e.spend(0, 1000, int64(1000*time.Millisecond)) // an older stamp
+	e.refill(1000, 1000, int64(1100*time.Millisecond))
+	if e.tokens > 100+1 {
+		t.Fatalf("out-of-order stamps over-credited the bucket: %v tokens after 100 ms at 1000/s", e.tokens)
 	}
 	var d tokenBucket
 	d.spend(2000, 1000, -int64(10*time.Second)) // a clock that starts negative
 	if !d.spend(1, 1000, -int64(8*time.Second)) {
 		t.Fatal("a bucket started at a negative time never refilled")
+	}
+}
+
+// TestMasqueradeDropsOversizeReplies: a target reply over the wire cap is
+// dropped and counted, and the flow survives to relay the next reply.
+func TestMasqueradeDropsOversizeReplies(t *testing.T) {
+	p := mustBuiltin(t, "h3-tagged")
+	n := 0
+	target := echoTarget(t, func(d []byte) []byte {
+		n++
+		if n == 1 {
+			return bytes.Repeat([]byte{1}, 3000)
+		}
+		return []byte("site")
+	})
+	raw := listen(t)
+	srv, err := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{Masquerade: masqConfig(target.LocalAddr())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	probe := dial(t, raw.LocalAddr())
+	probe.Write(bytes.Repeat([]byte{9}, 1500)) // budget for the relayed replies
+	time.Sleep(100 * time.Millisecond)
+	probe.Write([]byte("again"))
+	probe.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4096)
+	k, err := probe.Read(buf)
+	if err != nil || string(buf[:k]) != "site" {
+		t.Fatalf("after an oversized reply the flow didn't relay the next one (%q, %v)", buf[:k], err)
+	}
+	if srv.Stats().MasqOversizeDrop.Load() != 1 {
+		t.Fatalf("oversize drops %d, want 1", srv.Stats().MasqOversizeDrop.Load())
 	}
 }

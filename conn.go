@@ -198,6 +198,9 @@ func (c *Conn) Read(b []byte) (int, error) {
 	defer c.rmu.Unlock()
 	for {
 		n, err := c.c.Read(c.rbuf)
+		if isOversize(err) {
+			continue // drop it, as a datagram over the wire cap
+		}
 		if err != nil {
 			return 0, err
 		}

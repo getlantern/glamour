@@ -102,12 +102,13 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	return c, nil
 }
 
-// relayBuf holds any UDP datagram, so an oversized target reply is read
-// whole and then dropped (no real HTTP/3 site sends one over UDP). A buffer
-// smaller than the datagram would make Windows fail the read with
-// WSAEMSGSIZE and end the flow. Dropping replies over capWire bounds the
-// debt one reply can create.
-const relayBuf = 65535
+// relayBuf reads one byte past the wire cap, so an oversized target reply
+// (no real HTTP/3 site sends one over UDP) is seen and dropped: on Unix by
+// its truncated length, on Windows by WSAEMSGSIZE (isOversize). It stays
+// small because unauthenticated senders decide how many flows, and so how
+// many buffers, exist. Dropping replies over capWire also bounds the debt
+// one reply can create.
+const relayBuf = capWire + 1
 
 // minMasqBandwidth keeps the pause after one capWire datagram short
 // (about 0.12 s).
@@ -151,9 +152,10 @@ func (b *tokenBucket) refill(rate, burst float64, now int64) {
 	if dt := now - b.last; dt > 0 {
 		b.tokens = min(burst, b.tokens+float64(dt)/1e9*rate)
 	}
-	// Re-baseline even after a backwards step, so the bucket resumes
-	// refilling from the new time instead of stalling until it catches up.
-	b.last = now
+	// Never move last backwards. Callers read the clock before taking the
+	// lock, so stamps can arrive out of order; re-baselining on an older one
+	// would credit the same interval twice.
+	b.last = max(b.last, now)
 }
 
 // spend is the byte budget: a datagram of any size passes whenever the
@@ -393,6 +395,10 @@ func (m *masquerade) relay(f *fwdFlow) {
 		}
 		f.up.SetReadDeadline(time.Now().Add(wait))
 		n, err := f.up.Read(buf)
+		if isOversize(err) {
+			m.stats.MasqOversizeDrop.Add(1)
+			continue
+		}
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
