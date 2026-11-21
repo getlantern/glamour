@@ -455,8 +455,8 @@ from the server, not the prelude itself.
 }
 ```
 
-The output is byte-identical to `SalamanderPacketConn`, and a golden test
-checks this. There is one deliberate difference. Salamander passes datagrams
+The wire format is Salamander's, and `interop/` checks both directions
+against `SalamanderPacketConn`. There is one deliberate difference. Salamander passes datagrams
 of 8 bytes or fewer up to QUIC untouched (`salamander.go`, `n <= saltLen`),
 while glamour drops them. In production, stock-compatible tracks should keep
 using sing-quic's native `obfs`, because it already has a vectorised write
@@ -530,9 +530,10 @@ stages, exactly as in `GeckoPacketConn.WriteTo`. The bandit can now vary
 }
 ```
 
-With a fixed seed and clock, this must produce bytes identical to
-`utpshape.Conn`. It must also pass `TestBEP29Conversation`,
-`TestSurvivesLostSyn` and `TestWiresharkSeesUTP` unchanged. `adopt_on: data`
+`interop/` checks that it interoperates with `utpshape.Conn` in both roles,
+including after a lost SYN, and `TestUTPHeaderSemantics` checks the fields'
+meaning across a conversation. utpshape draws its IDs and clock internally,
+so byte-identical vectors aren't possible. `adopt_on: data`
 is utpshape's recovery path when a SYN is lost.
 
 This spec has no `tag`, so any structurally valid SYN draws a STATE: fine for

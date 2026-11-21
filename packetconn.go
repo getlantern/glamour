@@ -222,19 +222,28 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		known := ps != nil && now-max(ps.lastSeen, ps.lastSend) <= c.idleNS
 		if reason != dropNone {
 			s.mu.Unlock()
-			if pr := c.matchPrelude(c.originalOf(d, n)); !known && pr != nil {
-				c.stats.Preludes.Add(1)
-				if c.masq != nil {
-					// A fresh tagged prelude authenticates its flow; a stale or
-					// replayed one is a probe.
-					if !c.masq.replay.fresh(&c.codec, c.obuf[:n], pr.tmpl, now) {
-						c.masq.open(ap, c.obuf[:n], now)
-						continue
-					}
-					s.mu.Lock()
-					c.peerLocked(s, ap, now)
-					s.mu.Unlock()
+			if pr := c.matchPrelude(c.originalOf(d, n)); pr != nil {
+				if !known {
+					c.stats.Preludes.Add(1)
 				}
+				if c.masq == nil {
+					continue
+				}
+				// Every tagged prelude goes through the replay cache, including
+				// later ones on a served flow, so none of them can be replayed
+				// to open another flow. A fresh one opens a new flow; a stale or
+				// replayed one is a probe.
+				fresh := c.masq.replay.fresh(&c.codec, c.obuf[:n], pr.tmpl, now)
+				if known {
+					continue
+				}
+				if !fresh {
+					c.masq.open(ap, c.obuf[:n], now)
+					continue
+				}
+				s.mu.Lock()
+				c.peerLocked(s, ap, now)
+				s.mu.Unlock()
 				continue
 			}
 			if !known && c.masq != nil {
@@ -257,6 +266,7 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			continue
 		}
 		ps = c.peerLocked(s, ap, now)
+		ps.lastSeen = now
 		rep, ok := c.codec.update(&dec, ps, c.role, p.wireTagged(), now)
 		var reply [capWire]byte
 		m := 0

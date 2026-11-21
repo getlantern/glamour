@@ -753,8 +753,13 @@ func (r *reassembler) add(peer netip.AddrPort, dec *decoded, now int64, out []by
 		// max_per_peer messages behind this one belongs to a message that
 		// will never complete; left in place, it would absorb fragments of
 		// a later message that reuses its ID.
+		// Serial-number arithmetic: an entry is behind this message only if
+		// the forward distance is under half the ID space, so a delayed
+		// fragment of an older message never evicts a newer one.
+		half := (r.idMask + 1) / 2
 		for k, x := range r.entries {
-			if k.peer == peer && (dec.msgID-k.msgID)&r.idMask > uint64(r.maxPerPeer) {
+			d := (dec.msgID - k.msgID) & r.idMask
+			if k.peer == peer && d > uint64(r.maxPerPeer) && d < half {
 				r.drop(k, x)
 			}
 		}

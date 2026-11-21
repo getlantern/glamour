@@ -548,7 +548,7 @@ func TestKeyRequired(t *testing.T) {
 		t.Fatal(err)
 	}
 	// aes-256-ctr with a raw kdf needs exactly 32 bytes.
-	js := `{"shaping":1,"key":{"kdf":"raw"},"framing":{"stages":[{"header":[{"name":"n","bytes":8,"kind":"counter"}]},{"cipher":"aes-256-ctr","iv":{"header_bytes":[0,8],"block_counter":4}}]}}`
+	js := `{"shaping":1,"key":{"kdf":"raw"},"framing":{"stages":[{"header":[{"name":"n","bytes":8,"kind":"counter","start":"random"}]},{"cipher":"aes-256-ctr","iv":{"header_bytes":[0,8],"block_counter":4}}]}}`
 	p, err := CompileJSON([]byte(js), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)

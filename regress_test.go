@@ -88,6 +88,7 @@ func TestNonceMustVary(t *testing.T) {
 		"step zero":       spec(`{"name":"n","bytes":4,"kind":"counter","step":0}`, `[0,4]`),
 		"high bytes only": spec(`{"name":"n","bytes":8,"kind":"counter"}`, `[0,4]`),
 		"even step":       spec(`{"name":"n","bytes":4,"kind":"counter","step":256}`, `[0,4]`),
+		"same every flow": spec(`{"name":"n","bytes":8,"kind":"counter"}`, `[0,8]`),
 	}
 	for name, js := range bad {
 		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
@@ -95,8 +96,8 @@ func TestNonceMustVary(t *testing.T) {
 		}
 	}
 	good := map[string]string{
-		"low bytes":     spec(`{"name":"n","bytes":8,"kind":"counter"}`, `[4,8]`),
-		"little endian": spec(`{"name":"n","bytes":8,"kind":"counter","le":true}`, `[0,4]`),
+		"low bytes":     spec(`{"name":"n","bytes":8,"kind":"counter","start":"random"}`, `[4,8]`),
+		"little endian": spec(`{"name":"n","bytes":8,"kind":"counter","start":"random","le":true}`, `[0,4]`),
 	}
 	for name, js := range good {
 		if _, err := CompileJSON([]byte(js), CompileOptions{}); err != nil {
@@ -428,11 +429,118 @@ func TestStaleFragmentsDropped(t *testing.T) {
 	}
 	frag(5, 0, 'a') // never completes
 	for id := uint64(6); id < 6+20; id++ {
-		frag(id, 0, 'x')
-		frag(id, 1, 'y')
+		frag(id&0xff, 0, 'x')
+		frag(id&0xff, 1, 'y')
 	}
-	frag(5+256, 0, 'b') // the ID wraps around to 5
-	if n := frag(5+256, 1, 'c'); n != 2 || string(out[:2]) != "bc" {
+	frag(5, 0, 'b') // the 8-bit wire ID wraps around to 5
+	if n := frag(5, 1, 'c'); n != 2 || string(out[:2]) != "bc" {
 		t.Fatalf("reassembled %q, want \"bc\" (stale fragment mixed in)", out[:max(n, 0)])
+	}
+}
+
+// TestMasqueradeRecordsEveryPrelude: with two flow-start preludes, the
+// second (sent on a flow that is already served) is recorded too, so
+// replaying it from elsewhere is forwarded.
+func TestMasqueradeRecordsEveryPrelude(t *testing.T) {
+	b, _ := BuiltinJSON("h3-tagged")
+	js := strings.Replace(string(b), `"when": "flow_start", "count": 1`, `"when": "flow_start", "count": 2`, 1)
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil || !p.Masquerade() {
+		t.Fatalf("spec: %v", err)
+	}
+	target := echoTarget(t, func([]byte) []byte { return []byte("site") })
+	raw := listen(t)
+	srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{Masquerade: masqConfig(target.LocalAddr())})
+	defer srv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	f, _ := p.NewFlow(Env{Key: testKey, Role: RoleClient})
+	var batch Batch
+	f.Encode(&batch, shortHeader(100, 1), 0)
+	legit := dial(t, raw.LocalAddr())
+	for _, d := range batch.d {
+		legit.Write(d.B)
+	}
+	time.Sleep(100 * time.Millisecond)
+	prober := dial(t, raw.LocalAddr())
+	prober.Write(batch.d[1].B) // the second prelude
+	prober.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := prober.Read(make([]byte, 16)); err != nil || n != 4 {
+		t.Fatalf("replayed second prelude was not forwarded (%v)", err)
+	}
+}
+
+// TestReorderedFragmentsSurvive: a delayed fragment of an older message
+// must not evict a newer partial message.
+func TestReorderedFragmentsSurvive(t *testing.T) {
+	r := newReassembler(mustBuiltin(t, "gecko-compat").frag, 0xff, capReassemblyClient)
+	var out [capWire]byte
+	add := func(id uint64, idx int, b byte) int {
+		return r.add(netip.AddrPort{}, &decoded{msgID: id, fragIdx: idx, fragCnt: 2, payload: []byte{b}}, 1, out[:])
+	}
+	for _, base := range []uint64{2, 255} { // ordinary and across the wrap
+		next := (base + 1) & 0xff
+		add(next, 0, 'n')
+		add(base, 0, 'o') // the older message's fragment arrives late
+		if n := add(next, 1, 'm'); n != 2 || string(out[:2]) != "nm" {
+			t.Fatalf("base %d: newer message lost to a reordered older fragment", base)
+		}
+		if n := add(base, 1, 'p'); n != 2 || string(out[:2]) != "op" {
+			t.Fatalf("base %d: older message did not complete", base)
+		}
+	}
+}
+
+// TestReceiveOnlyPeerStaysServed: a peer that only sends to us stays known
+// past PeerIdle, rather than being reclassified (and, under masquerade,
+// forwarded).
+func TestReceiveOnlyPeerStaysServed(t *testing.T) {
+	p := mustBuiltin(t, "h3-tagged")
+	target := echoTarget(t, func([]byte) []byte { return []byte("site") })
+	raw := listen(t)
+	srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{PeerIdle: 300 * time.Millisecond, Masquerade: masqConfig(target.LocalAddr())})
+	defer srv.Close()
+	served := make(chan struct{}, 64)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+			served <- struct{}{}
+		}
+	}()
+	cl, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{Key: testKey})
+	const n = 10
+	for i := 0; i < n; i++ {
+		cl.Write(shortHeader(100, byte(i)))
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := len(served); got != n {
+		t.Fatalf("served %d of %d datagrams from a receive-only peer", got, n)
+	}
+	if srv.Stats().MasqFlowOpen.Load() != 0 {
+		t.Fatal("an active served flow was forwarded")
+	}
+}
+
+// TestFailedFirstWriteResendsPreludes: the flow_start preludes go out
+// again when the first write fails.
+func TestFailedFirstWriteResendsPreludes(t *testing.T) {
+	fc := &failOnce{Conn: dial(t, listen(t).LocalAddr())}
+	c, _ := mustBuiltin(t, "pre-initial-junk").WrapConn(fc, Env{})
+	c.Write(quicInitial(1200))
+	if _, err := c.Write(quicInitial(1200)); err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.sent) != 2 || len(fc.sent[0]) > 64 {
+		t.Fatalf("retry sent %d datagrams; the junk prelude was not resent", len(fc.sent))
 	}
 }

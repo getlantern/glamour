@@ -41,6 +41,7 @@ type flow struct {
 	replyBuf   [capWire]byte
 	sc         scratch
 	opened     bool
+	firstBatch bool
 }
 
 // NewFlow returns a sans-IO flow for one peer. Most callers want WrapConn
@@ -104,6 +105,7 @@ func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 			}
 		}
 	}
+	f.firstBatch = !f.started
 	f.started = true
 	f.peer.lastSend = now
 	var err error
@@ -117,6 +119,10 @@ func (f *flow) unsent() {
 	if f.opened {
 		unopen(&f.peer)
 		f.opened = false
+	}
+	if f.firstBatch {
+		// The flow_start preludes never left either; send them again.
+		f.started, f.firstBatch = false, false
 	}
 }
 

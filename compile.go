@@ -1193,6 +1193,18 @@ func checkNonceEntropy(w *layer, ranges [][2]int) error {
 	if entropy < 32 {
 		return fmt.Errorf("covers %d bits of counter, timestamp or random fields; at least 32 are required", entropy)
 	}
+	// Per-flow randomness keeps two flows under one key from walking the
+	// same nonce sequence: random fields, randomly started counters and
+	// connection IDs differ between flows.
+	perFlow := 0
+	for _, f := range w.fields {
+		if f.kind == fRandom || f.kind == fConnID || (f.kind == fCounter && f.ctrStart == 1) {
+			perFlow += coveredBits(&f, ranges)
+		}
+	}
+	if perFlow < 32 {
+		return fmt.Errorf("covers %d bits that differ between flows (random fields, randomly started counters, connection IDs); at least 32 are required, or flows sharing a key repeat each other's keystream", perFlow)
+	}
 	return nil
 }
 
