@@ -671,9 +671,9 @@ completes a handshake with the real site and gets its certificate.
 
 **Classification.** The server keeps a flow table keyed by the client's
 address and port. A new flow is pinned to **serve** only by a fresh tagged
-prelude: its `const` fields, length and `tag` check out, its timestamp is
-within the replay window, and its tag hasn't been seen (see the rules
-below). Anything else from an unknown address, including a framed
+`flow_start` prelude (an opener): its `const` fields, length and `tag` check
+out, its timestamp is within the replay window, and its tag hasn't been seen
+(see the rules below). Anything else from an unknown address, including a framed
 datagram that decodes, pins the flow to **forward**, because it could be a
 replay of a packet some client sent. A flow is classified
 once. A forwarded flow is never promoted to served when a valid datagram later
@@ -702,12 +702,19 @@ sound:
   pins its flow to forward. The timestamp must take at least a century to
   wrap (seconds with 32 bits, milliseconds with 42), or a captured opener
   would look fresh again once the cache had forgotten it.
-- Under masquerade, only a fresh tagged prelude opens a flow. A framed
-  datagram from an unknown address is forwarded, because it could be a
-  replay of any packet a client sent, whose tag was never recorded. Every
-  tagged prelude's tag is recorded, whichever flow it arrives on, so none
-  can be replayed to open another flow. The spec must send a tagged
-  `flow_start` prelude, so every flow has an opener.
+- Under masquerade, only a fresh opener opens a flow. A framed datagram or
+  a non-opener prelude from an unknown address is forwarded, because it
+  could be a replay of a packet some client sent, whose tag was never
+  recorded. Every opener's tag is recorded, including extra openers on a
+  served flow, so none can be replayed. Non-opener preludes never admit a
+  flow, so they need no record and can't crowd openers out of the cache.
+  The spec must send an opener at every flow start, and every opener
+  template must differ from every non-opener template in some `const` bit,
+  so the server can tell them apart.
+- A served client evicted from a full peer table, or idle past `PeerIdle`,
+  is served again on its next authenticated datagram rather than forwarded.
+  Re-admission is by address, which is safe: a prober spoofing that address
+  sends any replies to the real client, not to itself.
 - Residual risk: an attacker on the path who captures a client's prelude,
   drops it before it reaches the server, and replays it from its own
   address is served, since the server never saw the original. Only binding

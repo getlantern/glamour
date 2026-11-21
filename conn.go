@@ -56,6 +56,9 @@ func (c *Conn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	c.batch.Reset()
 	err := c.f.Encode(&c.batch, b, c.clock())
+	if err != nil {
+		c.f.unsent() // nothing was sent
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return 0, err

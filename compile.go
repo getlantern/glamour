@@ -12,6 +12,38 @@ import (
 	"strings"
 )
 
+// openersDistinct reports whether every flow_start template differs from
+// every other template in some const bit, so the server can tell an opener
+// from a non-opener: only openers admit a flow under masquerade.
+func (p *Program) openersDistinct() bool {
+	for _, a := range p.preludes {
+		if a.trig != tFlowStart || a.tmpl == nil {
+			continue
+		}
+		for _, b := range p.preludes {
+			if b.trig == tFlowStart || b.tmpl == nil {
+				continue
+			}
+			if !constsDiffer(a.tmpl, b.tmpl) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func constsDiffer(a, b *layer) bool {
+	n := min(a.hdrLen, b.hdrLen) * 8
+	for pos := 0; pos < n; pos++ {
+		va, oka := constBit(a, pos)
+		vb, okb := constBit(b, pos)
+		if oka && okb && va != vb {
+			return true
+		}
+	}
+	return false
+}
+
 // wrapsAfterCentury reports whether a timestamp of the given width and unit
 // takes at least a century to wrap.
 func wrapsAfterCentury(width int, unitNS int64) bool {
@@ -380,7 +412,7 @@ func (p *Program) compile(s *Spec) error {
 			opener = true
 		}
 	}
-	p.masq = p.masq && opener
+	p.masq = p.masq && opener && p.openersDistinct()
 	p.warn()
 
 	if s.Expect != nil {

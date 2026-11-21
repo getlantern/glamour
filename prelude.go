@@ -325,6 +325,19 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		}
 		pr.edits = append(pr.edits, ed)
 	}
+	if pr.content == cTemplate {
+		// A length field must hold every size the rule can produce, or the
+		// value written is truncated and the server can't match it.
+		maxSize := int64(p.lim.wire)
+		if pr.size.kind != distMatchNext {
+			maxSize = pr.size.hi
+		}
+		for _, f := range pr.tmpl.fields {
+			if f.kind == fLength && uint64(maxSize+f.adjust) > f.mask() {
+				return nil, fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
+			}
+		}
+	}
 	return pr, nil
 }
 
@@ -478,7 +491,7 @@ func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 				return false
 			}
 		case fLength:
-			if int64(getField(d, fl)) != int64(len(d))+fl.adjust {
+			if getField(d, fl) != uint64(int64(len(d))+fl.adjust)&fl.mask() {
 				return false
 			}
 		}

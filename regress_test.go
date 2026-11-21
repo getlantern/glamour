@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -731,4 +732,161 @@ func (f *failNthPC) WriteTo(b []byte, a net.Addr) (int, error) {
 	}
 	f.sent = append(f.sent, bytes.Clone(b))
 	return len(b), nil
+}
+
+func TestTemplateLengthWidth(t *testing.T) {
+	js := `{"shaping":1,"key":{"kdf":"hkdf-sha256"},"prelude":[{"when":"flow_start","size":{"uniform":[24,600]},
+		"content":{"template":[{"bytes":1,"kind":"length","of":"datagram"},{"bytes":8,"kind":"tag"}]}}]}`
+	if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "too narrow") {
+		t.Fatalf("a 1-byte length field for 600-byte preludes compiled (%v)", err)
+	}
+	ok := strings.Replace(js, `"bytes":1,"kind":"length"`, `"bytes":2,"kind":"length"`, 1)
+	p, err := CompileJSON([]byte(ok), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _ := p.NewFlow(Env{Key: testKey, Role: RoleClient})
+	var b Batch
+	f.Encode(&b, shortHeader(50, 1), 0)
+	k, _ := p.deriveKeys(testKey)
+	if !p.preludes[0].matchTemplate(b.d[0].B, k) {
+		t.Fatal("the server did not recognise a valid template prelude")
+	}
+}
+
+// TestOnlyOpenersAdmit: a fresh tagged prelude from a non-opening rule
+// never opens a flow, and templates that can't be told apart on the wire
+// rule out masquerade.
+func TestOnlyOpenersAdmit(t *testing.T) {
+	b, _ := BuiltinJSON("h3-tagged")
+	periodic := func(form int) string {
+		return fmt.Sprintf(`{ "when": { "periodic_ms": 1000, "while_active_ms": 60000 }, "count": 1, "content": { "template": [
+		{ "name": "qform", "bits": 2, "kind": "const", "value": %d }, { "name": "qrand", "bits": 6, "kind": "random" },
+		{ "name": "qts", "bytes": 4, "kind": "timestamp", "unit": "s", "epoch": "unix" }, { "name": "qtag", "bytes": 8, "kind": "tag" } ] } },
+    { "when": "flow_start"`, form)
+	}
+	ambiguous := strings.Replace(string(b), `{ "when": "flow_start"`, periodic(1), 1)
+	if p, err := CompileJSON([]byte(ambiguous), CompileOptions{}); err != nil || p.Masquerade() {
+		t.Fatalf("an opener indistinguishable from a periodic prelude allowed masquerade (%v)", err)
+	}
+	js := strings.Replace(string(b), `{ "when": "flow_start"`, periodic(2), 1)
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil || !p.Masquerade() {
+		t.Fatalf("spec: %v", err)
+	}
+	target := echoTarget(t, func([]byte) []byte { return []byte("site") })
+	raw := listen(t)
+	srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{Masquerade: masqConfig(target.LocalAddr())})
+	defer srv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	f, _ := p.NewFlow(Env{Key: testKey, Role: RoleClient, Clock: func() int64 { return 0 }, WallStart: time.Now().UnixNano()})
+	var batch Batch
+	f.Encode(&batch, shortHeader(50, 1), 0)
+	batch.Reset()
+	f.Tick(&batch, f.NextTimer())
+	if batch.Len() != 1 {
+		t.Fatalf("periodic tick sent %d", batch.Len())
+	}
+	prober := dial(t, raw.LocalAddr())
+	prober.Write(batch.d[0].B) // fresh, correctly tagged, but not an opener
+	prober.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := prober.Read(make([]byte, 16)); err != nil || n != 4 {
+		t.Fatalf("a fresh periodic prelude opened a flow (%v)", err)
+	}
+}
+
+// TestEvictedPeerServedAgain: under masquerade, a served client evicted from
+// a full shard is served again on its next authenticated datagram, not
+// forwarded.
+func TestEvictedPeerServedAgain(t *testing.T) {
+	p := mustBuiltin(t, "h3-tagged")
+	target := echoTarget(t, func([]byte) []byte { return []byte("site") })
+	raw := listen(t)
+	srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{MaxPeers: 16, Masquerade: masqConfig(target.LocalAddr())})
+	defer srv.Close()
+	served := make(chan string, 1024)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_, from, err := srv.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			served <- from.String()
+		}
+	}()
+	a := dial(t, raw.LocalAddr())
+	ca, _ := p.WrapConn(a, Env{Key: testKey})
+	ca.Write(shortHeader(50, 1))
+	for i := 0; i < 200; i++ { // enough clients that a's shard is all but certain to evict it
+		c, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{Key: testKey})
+		c.Write(shortHeader(50, 2))
+	}
+	time.Sleep(200 * time.Millisecond)
+	if srv.Stats().Evicted.Load() == 0 {
+		t.Fatal("no evictions")
+	}
+	for len(served) > 0 {
+		<-served
+	}
+	ca.Write(shortHeader(50, 3))
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case from := <-served:
+			if from == a.LocalAddr().String() {
+				if srv.Stats().MasqFlowOpen.Load() != 0 {
+					t.Fatal("a served client was forwarded")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("the evicted client's next datagram was not served")
+		}
+	}
+}
+
+// TestEncodeErrorRestoresState: a write that fails to encode sends nothing,
+// so the next write still carries the opener prelude (client) or the
+// handshake (server).
+func TestEncodeErrorRestoresState(t *testing.T) {
+	fc := &failAt{Conn: dial(t, listen(t).LocalAddr()), fail: map[int]bool{}}
+	c, _ := mustBuiltin(t, "h3-tagged").WrapConn(fc, Env{Key: testKey})
+	if _, err := c.Write(make([]byte, capWire)); err == nil {
+		t.Fatal("an oversized write encoded")
+	}
+	c.Write(shortHeader(50, 1))
+	if len(fc.sent) != 2 || len(fc.sent[0]) > 48 {
+		t.Fatalf("after an encode error the opener prelude was not sent (%d datagrams)", len(fc.sent))
+	}
+	fp := &failNthPC{PacketConn: listen(t), fail: -1}
+	srv, _ := mustBuiltin(t, "utp-bt").WrapPacketConn(fp, Env{Key: testKey, Role: RolePeer}, ServerLimits{})
+	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+	if _, err := srv.WriteTo(make([]byte, capWire), to); err == nil {
+		t.Fatal("an oversized write encoded")
+	}
+	srv.WriteTo(shortHeader(50, 1), to)
+	if len(fp.sent) != 2 || fp.sent[0][0] != 0x41 {
+		t.Fatal("after an encode error the SYN was not sent")
+	}
+}
+
+func TestSCIDRingKeepsRecent(t *testing.T) {
+	f := &fwdFlow{}
+	pkt := func(id byte) []byte { return []byte{0xc0, 0, 0, 0, 1, 1, 0, 1, id, 0} }
+	for id := byte(1); id <= 6; id++ {
+		f.recordIssuedCID(pkt(id))
+	}
+	for id := byte(3); id <= 6; id++ {
+		if !f.matchesIssuedCID([]byte{0xc0, 0, 0, 0, 1, 1, id, 0}) {
+			t.Fatalf("recent SCID %d forgotten", id)
+		}
+	}
 }

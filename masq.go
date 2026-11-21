@@ -92,7 +92,7 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 
 type masquerade struct {
 	cfg    MasqueradeConfig
-	replay *replayGuard
+	replay *replayCaches
 	pc     net.PacketConn
 	stats  *Stats
 	clock  func() int64
@@ -143,7 +143,8 @@ type fwdFlow struct {
 
 	mu    sync.Mutex
 	scids [4][]byte
-	nscid int
+	nscid int // filled slots
+	next  int // next slot to overwrite once full
 }
 
 func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock func() int64) (*masquerade, error) {
@@ -168,7 +169,7 @@ func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock 
 		flows: map[netip.AddrPort]*fwdFlow{}, perSource: map[netip.Prefix]int{},
 		done: make(chan struct{}),
 	}
-	m.replay = newReplayGuard(int64(c.ReplayWindow), c.MaxReplayEntries)
+	m.replay = newReplayCaches(int64(c.ReplayWindow), c.MaxReplayEntries)
 	if err := m.resolve(); err != nil {
 		return nil, err
 	}
@@ -253,18 +254,11 @@ func (m *masquerade) open(ap netip.AddrPort, d []byte, now int64) {
 		m.stats.MasqRateDrop.Add(1)
 		return
 	}
-	if len(m.flows) >= m.cfg.MaxFlows {
-		var oldest *fwdFlow
-		for _, f := range m.flows {
-			if oldest == nil || f.lastActive.Load() < oldest.lastActive.Load() {
-				oldest = f
-			}
-		}
-		m.removeLocked(oldest)
-		m.stats.MasqEvicted.Add(1)
-	}
 	m.mu.Unlock()
 
+	// Dial before evicting, so a failed dial (EMFILE, say) costs no working
+	// flow. The rate token stays spent: it limits dial attempts, which cost
+	// a syscall either way.
 	up, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(*target))
 	if err != nil {
 		return
@@ -276,6 +270,16 @@ func (m *masquerade) open(ap netip.AddrPort, d []byte, now int64) {
 		m.mu.Unlock()
 		up.Close()
 		return
+	}
+	if len(m.flows) >= m.cfg.MaxFlows {
+		var oldest *fwdFlow
+		for _, x := range m.flows {
+			if oldest == nil || x.lastActive.Load() < oldest.lastActive.Load() {
+				oldest = x
+			}
+		}
+		m.removeLocked(oldest)
+		m.stats.MasqEvicted.Add(1)
 	}
 	m.flows[ap] = f
 	m.perSource[pfx]++
@@ -384,7 +388,8 @@ func (f *fwdFlow) recordIssuedCID(d []byte) {
 			return
 		}
 	}
-	f.scids[f.nscid%len(f.scids)] = append([]byte(nil), scid...)
+	f.scids[f.next] = append([]byte(nil), scid...)
+	f.next = (f.next + 1) % len(f.scids)
 	f.nscid = min(f.nscid+1, len(f.scids))
 }
 

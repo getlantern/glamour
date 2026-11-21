@@ -44,6 +44,9 @@ type shard struct {
 	rng   *prng
 	max   int
 	sc    scratch
+	// gone holds recently evicted peers' addresses, so an authenticated
+	// datagram from one is served again rather than forwarded (§5.1).
+	gone map[netip.AddrPort]int64
 }
 
 // PacketConn is a shaped server or P2P socket serving many peers. Like Conn
@@ -113,7 +116,7 @@ func (p *Program) WrapPacketConn(pc net.PacketConn, e Env, l ServerLimits) (*Pac
 	c.codec.df = c.df
 	root := newPRNG(seedFrom(e.Seed))
 	for i := range c.shards {
-		c.shards[i] = shard{peers: map[netip.AddrPort]*peerState{}, rng: root.child(), max: maxPeers / nShards}
+		c.shards[i] = shard{peers: map[netip.AddrPort]*peerState{}, rng: root.child(), max: maxPeers / nShards, gone: map[netip.AddrPort]int64{}}
 	}
 	if p.frag != nil {
 		c.reasm = newReassembler(p.frag, p.layers[0].fields[p.frag.msgIDField].mask(), capReassemblyServer)
@@ -173,6 +176,7 @@ func (c *PacketConn) peerLocked(s *shard, ap netip.AddrPort, now int64) *peerSta
 				}
 			}
 			delete(s.peers, oldest)
+			c.rememberGone(s, oldest, now)
 			c.dropReassembly(oldest)
 			c.stats.Evicted.Add(1)
 			c.stats.PeersActive.Add(-1)
@@ -229,15 +233,22 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 				if c.masq == nil {
 					continue
 				}
-				// Every tagged prelude goes through the replay cache, including
-				// later ones on a served flow, so none of them can be replayed
-				// to open another flow. A fresh one opens a new flow; a stale or
-				// replayed one is a probe.
-				fresh := c.masq.replay.fresh(&c.codec, c.obuf[:n], pr.tmpl, now)
-				if known {
+				// Only a flow_start prelude (an opener) can open a flow, and the
+				// compiler guarantees openers can't be mistaken for other
+				// preludes on the wire. Every opener is recorded, including
+				// extra ones on a served flow, so none can be replayed; other
+				// preludes never admit a flow and need no record.
+				if pr.trig != tFlowStart {
+					if !known {
+						c.masq.open(ap, c.obuf[:n], now)
+					}
 					continue
 				}
-				if !fresh {
+				if known {
+					c.masq.replay.record(&c.codec, c.obuf[:n], pr.tmpl, now)
+					continue
+				}
+				if !c.masq.replay.admit(&c.codec, c.obuf[:n], pr.tmpl, now) {
 					c.masq.open(ap, c.obuf[:n], now)
 					continue
 				}
@@ -257,7 +268,7 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			}
 			continue
 		}
-		if !known && c.masq != nil {
+		if !known && c.masq != nil && !c.servedBefore(s, ap, ps, now) {
 			// Under masquerade only a fresh opener prelude opens a flow. A
 			// framed datagram from an unknown address could be a replay of
 			// any packet a client sent, whose tag was never recorded.
@@ -394,6 +405,7 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	ps.lastSend = now
 	opened, err := c.codec.encodeData(batch, b, ps, s.rng, now, &s.sc)
 	if err != nil {
+		*ps = saved // nothing was sent
 		s.mu.Unlock()
 		return 0, err
 	}
@@ -427,6 +439,35 @@ func (c *PacketConn) send(batch *Batch, addr net.Addr) (int, error) {
 		}
 	}
 	return len(batch.d), nil
+}
+
+// servedBefore reports whether ap was served recently: its peer entry went
+// stale, or it was evicted from a full shard. An authenticated datagram from
+// such an address is served again. That cannot help a prober, since one
+// spoofing ap's address sends any replies to the real client, not itself.
+// The shard lock is held.
+func (c *PacketConn) servedBefore(s *shard, ap netip.AddrPort, ps *peerState, now int64) bool {
+	if ps != nil {
+		return true
+	}
+	at, ok := s.gone[ap]
+	if ok {
+		delete(s.gone, ap)
+	}
+	return ok && now-at <= c.idleNS
+}
+
+func (c *PacketConn) rememberGone(s *shard, ap netip.AddrPort, now int64) {
+	if c.masq == nil {
+		return
+	}
+	if len(s.gone) >= max(4*s.max, 64) {
+		for a := range s.gone {
+			delete(s.gone, a)
+			break
+		}
+	}
+	s.gone[ap] = now
 }
 
 func (c *PacketConn) dropReassembly(ap netip.AddrPort) {
