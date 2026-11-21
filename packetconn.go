@@ -218,10 +218,15 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		known := ps != nil && now-max(ps.lastSeen, ps.lastSend) <= c.idleNS
 		if reason != dropNone {
 			s.mu.Unlock()
-			if !known && c.isPrelude(c.originalOf(d, n)) {
+			if pr := c.matchPrelude(c.originalOf(d, n)); !known && pr != nil {
 				c.stats.Preludes.Add(1)
 				if c.masq != nil {
-					// A tagged prelude authenticates its flow.
+					// A fresh tagged prelude authenticates its flow; a stale or
+					// replayed one is a probe.
+					if !c.masq.replay.fresh(&c.codec, c.obuf[:n], pr.tmpl, now) {
+						c.masq.open(ap, c.obuf[:n], now)
+						continue
+					}
 					s.mu.Lock()
 					c.peerLocked(s, ap, now)
 					s.mu.Unlock()
@@ -237,6 +242,11 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			} else {
 				c.stats.Malformed.Add(1)
 			}
+			continue
+		}
+		if !known && c.masq != nil && !c.masq.replay.fresh(&c.codec, c.obuf[:n], p.wire(), now) {
+			s.mu.Unlock()
+			c.masq.open(ap, c.obuf[:n], now)
 			continue
 		}
 		ps = c.peerLocked(s, ap, now)
@@ -295,14 +305,14 @@ func (c *PacketConn) originalOf(d []byte, n int) []byte {
 	return d
 }
 
-// isPrelude reports whether d is a tagged prelude this spec's clients send.
-func (c *PacketConn) isPrelude(d []byte) bool {
+// matchPrelude returns the tagged prelude rule d came from, if any.
+func (c *PacketConn) matchPrelude(d []byte) *prelude {
 	for _, pr := range c.codec.p.preludes {
 		if pr.tagged() && pr.matchTemplate(d, c.codec.k) {
-			return true
+			return pr
 		}
 	}
-	return false
+	return nil
 }
 
 // readPassthrough serves client_only specs: datagrams go to QUIC untouched,

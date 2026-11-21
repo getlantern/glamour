@@ -127,9 +127,10 @@ type Program struct {
 	ctrSlots  int
 	recvSlots int
 
-	lim   caps
-	masq  bool
-	stock *StockObfs
+	lim       caps
+	transport Transport
+	masq      bool
+	stock     *StockObfs
 }
 
 type caps struct {
@@ -218,6 +219,7 @@ type layer struct {
 	msgField int // -1 if none
 	tagField int
 	connF    int
+	unixTS   int // a unix-epoch timestamp field (s or ms), or -1
 }
 
 type padCfg struct {
@@ -346,13 +348,18 @@ func (p *Program) compile(s *Spec) error {
 		p.warnings = append(p.warnings, "key is declared but no op uses it")
 	}
 
+	if err := p.compileTransport(s.Transport); err != nil {
+		return fmt.Errorf("transport: %w", err)
+	}
 	if err := p.compileOuter(s.Outer); err != nil {
 		return err
 	}
 	p.classify()
-	p.masq = p.class == Engine && p.outer == OuterQUIC && len(p.layers) > 0 && p.wire().tagField >= 0
+	// Masquerade needs every datagram that can open a flow to be tagged and
+	// to carry a unix timestamp, so the server can refuse replays (§5.1).
+	p.masq = p.class == Engine && p.outer == OuterQUIC && len(p.layers) > 0 && p.wire().tagField >= 0 && p.wire().unixTS >= 0
 	for _, pr := range p.preludes {
-		if !pr.tagged() {
+		if !pr.tagged() || pr.tmpl.unixTS < 0 {
 			p.masq = false
 		}
 	}
@@ -407,7 +414,7 @@ func (p *Program) wire() *layer { return p.layers[len(p.layers)-1] }
 
 // compileFields compiles a header field list into a layer.
 func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer, error) {
-	l := &layer{padField: -1, msgField: -1, tagField: -1, connF: -1}
+	l := &layer{padField: -1, msgField: -1, tagField: -1, connF: -1, unixTS: -1}
 	if len(fs) == 0 {
 		return nil, errors.New("header has no fields")
 	}
@@ -520,6 +527,9 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 			case "", "engine_start":
 			case "unix":
 				f.unix = true
+				if f.unitNS >= 1e6 && f.bits >= 32 && l.unixTS < 0 {
+					l.unixTS = i
+				}
 			default:
 				return nil, fmt.Errorf("field %q: epoch must be engine_start or unix", fsp.Name)
 			}
@@ -891,6 +901,9 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 		}
 	}
 	if w.connF >= 0 {
+		if w.msgField < 0 {
+			return errors.New("a conn_id field needs a message field, which says which ID a datagram carries")
+		}
 		if ws.ConnID == nil {
 			return errors.New("a conn_id field needs conn_id rules")
 		}
@@ -967,6 +980,27 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 				return fmt.Errorf("handshake.adopt_on: %w", err)
 			}
 			p.adoptOn = i
+		}
+	}
+	if p.connID != nil {
+		// A responder learns the initiator's ID from an opening message it
+		// answers, or adopts it from a data message; without either, no
+		// datagram could ever be accepted.
+		opens := p.adoptOn >= 0
+		for _, m := range p.hsInit {
+			if _, ok := p.hsReply[m]; ok {
+				opens = true
+			}
+		}
+		// With send = recv+1, an opener must carry the sender's receive ID
+		// (uTP's SYN), or the responder adopts an ID off by one.
+		for on := range p.hsReply {
+			if p.connID.plusOne && !p.msgs[on].carryRecv {
+				return fmt.Errorf("message %q opens a connection under send recv+1, so it needs conn_id recv", p.msgs[on].name)
+			}
+		}
+		if !opens {
+			return errors.New("conn_id needs a handshake opening message the responder answers, or adopt_on")
 		}
 	}
 	switch ws.UnauthenticatedReplies {

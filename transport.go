@@ -1,0 +1,192 @@
+package glamour
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// TransportSpec carries every knob hysteria2 and its QUIC stack expose, so a
+// track can tune them through the spec, mutate them as bandit arms, and
+// reach clients without new code (§3.3). Every field is optional: an unset
+// field leaves the deployment's own value in place.
+type TransportSpec struct {
+	QUIC *QUICSpec `json:"quic,omitempty"`
+	// UpMbps and DownMbps select Brutal congestion control at these rates;
+	// absent leaves BBR.
+	UpMbps   *int `json:"up_mbps,omitempty"`
+	DownMbps *int `json:"down_mbps,omitempty"`
+	// BBRProfile is "standard", "conservative" or "aggressive".
+	BBRProfile string `json:"bbr_profile,omitempty"`
+	// HopIntervalMS and HopIntervalMaxMS set the port-hopping interval: a
+	// fixed interval, or a random one in [min, max]. The ports themselves are
+	// deployment config, not part of the spec.
+	HopIntervalMS    *int `json:"hop_interval_ms,omitempty"`
+	HopIntervalMaxMS *int `json:"hop_interval_max_ms,omitempty"`
+	// ChromeParrot makes the client's QUIC transport parameters mimic
+	// Chrome's.
+	ChromeParrot *bool `json:"chrome_parrot,omitempty"`
+	// Server holds knobs only the inbound applies.
+	Server *ServerTransportSpec `json:"server,omitempty"`
+}
+
+// QUICSpec mirrors sing-quic's QUICOptions.
+type QUICSpec struct {
+	InitialPacketSize       *int    `json:"initial_packet_size,omitempty"`
+	DisablePathMTUDiscovery *bool   `json:"disable_path_mtu_discovery,omitempty"`
+	IdleTimeoutMS           *int    `json:"idle_timeout_ms,omitempty"`
+	KeepAlivePeriodMS       *int    `json:"keep_alive_period_ms,omitempty"`
+	StreamReceiveWindow     *uint64 `json:"stream_receive_window,omitempty"`
+	ConnectionReceiveWindow *uint64 `json:"connection_receive_window,omitempty"`
+	MaxConcurrentStreams    *int    `json:"max_concurrent_streams,omitempty"`
+}
+
+// ServerTransportSpec holds inbound-only knobs.
+type ServerTransportSpec struct {
+	IgnoreClientBandwidth *bool `json:"ignore_client_bandwidth,omitempty"`
+	UDPTimeoutMS          *int  `json:"udp_timeout_ms,omitempty"`
+}
+
+// Transport is the effective hysteria2 and QUIC configuration a spec asks
+// for. Zero durations and sizes, empty strings and nil bools mean "not set
+// by the spec": keep the deployment's value. The client applies it over its
+// hysteria2 ClientOptions (and the inbound over ServiceOptions), so spec
+// values win over the sing-box JSON.
+type Transport struct {
+	InitialPacketSize       int
+	DisablePathMTUDiscovery bool
+	IdleTimeout             time.Duration
+	KeepAlivePeriod         time.Duration
+	StreamReceiveWindow     uint64
+	ConnectionReceiveWindow uint64
+	MaxConcurrentStreams    int
+	// SendBPS and ReceiveBPS are bytes per second, as sing-quic takes them.
+	// BrutalSet reports whether the spec set them (zero then means BBR).
+	SendBPS, ReceiveBPS uint64
+	BrutalSet           bool
+	BBRProfile          string
+	HopInterval         time.Duration
+	HopIntervalMax      time.Duration
+	ChromeParrot        *bool
+
+	IgnoreClientBandwidth *bool
+	UDPTimeout            time.Duration
+}
+
+// Bounds on transport knobs. They keep a spec from exhausting a phone's
+// memory or battery: the receive-window caps are hysteria2's own defaults,
+// which an iOS network extension can only just afford, and clients may
+// clamp further.
+const (
+	minPacketSize        = 1200
+	maxPacketSize        = 1452
+	minIdleTimeoutMS     = 4000
+	maxIdleTimeoutMS     = 600000
+	minKeepAliveMS       = 1000
+	maxStreamWindow      = 8 << 20
+	maxConnWindow        = 20 << 20
+	minStreamWindow      = 16 << 10
+	maxConcurrentStreams = 1024
+	maxMbps              = 10000
+	minHopIntervalMS     = 5000
+	maxHopIntervalMS     = 3600000
+	maxUDPTimeoutMS      = 3600000
+	bytesPerMbps         = 125000
+)
+
+func (p *Program) compileTransport(t *TransportSpec) error {
+	if t == nil {
+		return nil
+	}
+	out := &p.transport
+	inRange := func(name string, v *int, lo, hi int) (int, error) {
+		if v == nil {
+			return 0, nil
+		}
+		if *v < lo || *v > hi {
+			return 0, fmt.Errorf("%s: %d is outside %d–%d", name, *v, lo, hi)
+		}
+		return *v, nil
+	}
+	ms := func(v int) time.Duration { return time.Duration(v) * time.Millisecond }
+	var errs []error
+	try := func(name string, v *int, lo, hi int) int {
+		n, err := inRange(name, v, lo, hi)
+		errs = append(errs, err)
+		return n
+	}
+	if q := t.QUIC; q != nil {
+		// The Initial must still fit the path once the framing overhead is
+		// added; above 1232 it relies on the path's real MTU.
+		out.InitialPacketSize = try("quic.initial_packet_size", q.InitialPacketSize, minPacketSize, maxPacketSize-p.overhead)
+		if q.InitialPacketSize != nil && *q.InitialPacketSize+p.overhead > capPaddedNoDF {
+			p.warnings = append(p.warnings, fmt.Sprintf(
+				"transport.quic.initial_packet_size %d plus %d bytes of overhead exceeds the 1232-byte IPv6 minimum; paths with a smaller MTU will drop the Initial",
+				*q.InitialPacketSize, p.overhead))
+		}
+		if q.DisablePathMTUDiscovery != nil {
+			out.DisablePathMTUDiscovery = *q.DisablePathMTUDiscovery
+		}
+		out.IdleTimeout = ms(try("quic.idle_timeout_ms", q.IdleTimeoutMS, minIdleTimeoutMS, maxIdleTimeoutMS))
+		out.KeepAlivePeriod = ms(try("quic.keep_alive_period_ms", q.KeepAlivePeriodMS, minKeepAliveMS, maxIdleTimeoutMS))
+		if out.IdleTimeout > 0 && out.KeepAlivePeriod >= out.IdleTimeout {
+			errs = append(errs, errors.New("quic.keep_alive_period_ms must be shorter than idle_timeout_ms"))
+		}
+		if v := q.StreamReceiveWindow; v != nil {
+			if *v < minStreamWindow || *v > maxStreamWindow {
+				errs = append(errs, fmt.Errorf("quic.stream_receive_window: %d is outside %d–%d", *v, minStreamWindow, maxStreamWindow))
+			}
+			out.StreamReceiveWindow = *v
+		}
+		if v := q.ConnectionReceiveWindow; v != nil {
+			if *v < minStreamWindow || *v > maxConnWindow {
+				errs = append(errs, fmt.Errorf("quic.connection_receive_window: %d is outside %d–%d", *v, minStreamWindow, maxConnWindow))
+			}
+			out.ConnectionReceiveWindow = *v
+		}
+		if out.StreamReceiveWindow > 0 && out.ConnectionReceiveWindow > 0 && out.StreamReceiveWindow > out.ConnectionReceiveWindow {
+			errs = append(errs, errors.New("quic.stream_receive_window exceeds connection_receive_window"))
+		}
+		out.MaxConcurrentStreams = try("quic.max_concurrent_streams", q.MaxConcurrentStreams, 1, maxConcurrentStreams)
+	}
+	if t.UpMbps != nil || t.DownMbps != nil {
+		out.BrutalSet = true
+		out.SendBPS = uint64(try("up_mbps", t.UpMbps, 0, maxMbps)) * bytesPerMbps
+		out.ReceiveBPS = uint64(try("down_mbps", t.DownMbps, 0, maxMbps)) * bytesPerMbps
+	}
+	switch t.BBRProfile {
+	case "", "standard", "conservative", "aggressive":
+		out.BBRProfile = t.BBRProfile
+	default:
+		errs = append(errs, fmt.Errorf("bbr_profile must be standard, conservative or aggressive, not %q", t.BBRProfile))
+	}
+	out.HopInterval = ms(try("hop_interval_ms", t.HopIntervalMS, minHopIntervalMS, maxHopIntervalMS))
+	out.HopIntervalMax = ms(try("hop_interval_max_ms", t.HopIntervalMaxMS, minHopIntervalMS, maxHopIntervalMS))
+	if out.HopIntervalMax > 0 && out.HopIntervalMax < out.HopInterval {
+		errs = append(errs, errors.New("hop_interval_max_ms is below hop_interval_ms"))
+	}
+	if out.HopIntervalMax > 0 && out.HopInterval == 0 {
+		errs = append(errs, errors.New("hop_interval_max_ms needs hop_interval_ms"))
+	}
+	out.ChromeParrot = t.ChromeParrot
+	if s := t.Server; s != nil {
+		out.IgnoreClientBandwidth = s.IgnoreClientBandwidth
+		out.UDPTimeout = ms(try("server.udp_timeout_ms", s.UDPTimeoutMS, 1000, maxUDPTimeoutMS))
+	}
+	return errors.Join(errs...)
+}
+
+// Transport returns the hysteria2 and QUIC configuration for this spec. df
+// reports whether the socket under the engine has Don't Fragment set. The
+// initial packet size and PMTUD setting are always filled in: from the spec
+// when it sets them, otherwise from the overhead (§6). Path MTU discovery is
+// never enabled without Don't Fragment, whatever the spec says.
+func (p *Program) Transport(df bool) Transport {
+	t := p.transport
+	h := p.QUICHints(df)
+	if t.InitialPacketSize == 0 {
+		t.InitialPacketSize = int(h.InitialPacketSize)
+	}
+	t.DisablePathMTUDiscovery = t.DisablePathMTUDiscovery || h.DisablePathMTUDiscovery
+	return t
+}

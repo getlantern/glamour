@@ -60,13 +60,15 @@ func shortHeader(n int, b byte) []byte {
 
 func TestParseStrict(t *testing.T) {
 	cases := map[string]string{
-		"unknown field":   `{"shaping":1,"bogus":1}`,
-		"duplicate key":   `{"shaping":1,"name":"a","name":"b"}`,
-		"trailing data":   `{"shaping":1} {}`,
-		"version 2":       `{"shaping":2}`,
-		"missing version": `{"name":"x"}`,
-		"nested unknown":  `{"shaping":1,"prelude":[{"when":"flow_start","size":8,"content":{"random":{}},"extra":1}]}`,
-		"bad dist":        `{"shaping":1,"prelude":[{"when":"flow_start","size":{"uniform":[1,2],"choice":[[1,1]]},"content":{"random":{}}}]}`,
+		"unknown field":      `{"shaping":1,"bogus":1}`,
+		"duplicate key":      `{"shaping":1,"name":"a","name":"b"}`,
+		"trailing data":      `{"shaping":1} {}`,
+		"version 2":          `{"shaping":2}`,
+		"missing version":    `{"name":"x"}`,
+		"nested unknown":     `{"shaping":1,"prelude":[{"when":"flow_start","size":8,"content":{"random":{}},"extra":1}]}`,
+		"case-folded key":    `{"Shaping":1}`,
+		"case-folded nested": `{"shaping":1,"prelude":[{"When":"flow_start","size":8,"content":{"random":{}}}]}`,
+		"bad dist":           `{"shaping":1,"prelude":[{"when":"flow_start","size":{"uniform":[1,2],"choice":[[1,1]]},"content":{"random":{}}}]}`,
 	}
 	for name, js := range cases {
 		if _, err := Parse([]byte(js)); err == nil {
@@ -127,6 +129,9 @@ func TestCompileRejects(t *testing.T) {
 		{"two payload messages", hdr(`{"name":"t","bytes":1,"kind":"message"}`, `,"messages":{"d":{"value":0,"payload":true},"e":{"value":1,"payload":true}}`), "exactly one"},
 		{"outer quic without fixed bit", `{"shaping":1,"outer":"quic","framing":{"stages":[{"header":[{"bytes":2,"kind":"random"}]}]}}`, "fixed"},
 		{"pad without length field", `{"shaping":1,"framing":{"stages":[{"pad":{"wire_size":100},"header":[{"bytes":2,"kind":"random"}]}]}}`, "length field of padding"},
+		{"conn_id without message field", hdr(`{"name":"c","bytes":2,"kind":"conn_id"}`, `,"conn_id":{"initiator_recv":"random","send":"recv"}`), "needs a message field"},
+		{"conn_id no way to learn it", hdr(`{"name":"t","bytes":1,"kind":"message"},{"name":"c","bytes":2,"kind":"conn_id"}`, `,"messages":{"d":{"value":0,"payload":true}},"conn_id":{"initiator_recv":"random","send":"recv"}`), "adopt_on"},
+		{"opener without recv", hdr(`{"name":"t","bytes":1,"kind":"message"},{"name":"c","bytes":2,"kind":"conn_id"}`, `,"messages":{"d":{"value":0,"payload":true},"syn":{"value":4},"st":{"value":2}},"conn_id":{"initiator_recv":"random","send":"recv+1"},"handshake":{"initiator":[{"send":"syn","before":"first_data"}],"responder":[{"on":"syn","reply":"st"}]}`), "conn_id recv"},
 		{"echo of unknown field", hdr(`{"name":"a","bytes":2,"kind":"echo","of":"zz"}`, ""), "not a field"},
 		{"fragment not innermost", `{"shaping":1,"framing":{"stages":[{"header":[{"bytes":1,"kind":"random"}]},{"fragment":{"select":{"byte":0,"mask":128,"equals":128},"count":2,"header":[{"bytes":1,"kind":"const","value":128}],"reassembly":{"ttl_ms":1,"max_per_peer":1,"max_total":1}}}]}}`, "innermost"},
 	}

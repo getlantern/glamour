@@ -340,3 +340,71 @@ func TestMasqueradeRefused(t *testing.T) {
 		t.Fatal("loopback target accepted")
 	}
 }
+
+// TestMasqueradeRefusesReplay: a captured opening datagram replayed from
+// another address, or one with a stale timestamp, is forwarded to the
+// target, not served (§5.1, §15 q2).
+func TestMasqueradeRefusesReplay(t *testing.T) {
+	p := mustBuiltin(t, "h3-tagged")
+	target := echoTarget(t, func(d []byte) []byte { return []byte("site") })
+	raw := listen(t)
+	srv, err := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{Masquerade: masqConfig(target.LocalAddr())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	opening := func(e Env) []byte {
+		f, err := p.NewFlow(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b Batch
+		f.Encode(&b, shortHeader(100, 1), 0)
+		return append([]byte(nil), b.d[0].B...) // the tagged prelude
+	}
+	forwarded := func(d []byte) bool {
+		c := dial(t, raw.LocalAddr())
+		c.Write(d)
+		c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		n, err := c.Read(make([]byte, 64))
+		return err == nil && n == 4
+	}
+	fresh := opening(Env{Key: testKey, Role: RoleClient})
+	if forwarded(fresh) {
+		t.Fatal("a fresh opening datagram was forwarded")
+	}
+	if !forwarded(fresh) {
+		t.Fatal("a replayed opening datagram was served")
+	}
+	stale := opening(Env{Key: testKey, Role: RoleClient, Clock: func() int64 { return 0 }, WallStart: time.Now().Add(-time.Hour).UnixNano()})
+	if !forwarded(stale) {
+		t.Fatal("an hour-old opening datagram was served")
+	}
+}
+
+// TestVersionNegotiationDoesNotValidate: a Version Negotiation packet
+// echoes the client's chosen ID, so it must not count as a target-issued
+// connection ID.
+func TestVersionNegotiationDoesNotValidate(t *testing.T) {
+	f := &fwdFlow{}
+	vn := []byte{0x80, 0, 0, 0, 0, 4, 1, 2, 3, 4, 4, 9, 9, 9, 9, 0, 0, 0, 1}
+	f.recordIssuedCID(vn)
+	probe := []byte{0xc0, 0, 0, 0, 1, 4, 9, 9, 9, 9, 0}
+	if f.matchesIssuedCID(probe) {
+		t.Fatal("an ID echoed by Version Negotiation validated the flow")
+	}
+	v1 := append([]byte(nil), vn...)
+	v1[4] = 1
+	f.recordIssuedCID(v1)
+	if !f.matchesIssuedCID(probe) {
+		t.Fatal("an ID the target issued in a v1 packet did not validate")
+	}
+}

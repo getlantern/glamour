@@ -73,6 +73,11 @@ it:
 - **Preludes** run only for `RoleClient`. `RolePeer` takes initiator or
   responder from who writes first, as utpshape does. A simultaneous open
   keeps the lower `conn_id`.
+- **Transport knobs** (§3.3) are validated and returned by
+  `Program.Transport`; applying them is the outbound's and inbound's job.
+- **Replay protection** for masquerade (§5.1): fresh timestamps and a replay
+  cache. Version Negotiation packets never count as the target issuing a
+  connection ID, since VN echoes the client's own ID.
 - **Not here:** the lantern-box inbound and outbound, lantern-cloud and
   radiance changes (§8), the sing-quic VN option, SO_REUSEPORT sharding, the
   quic-go hook (§9.3), and the tshark harness (tshark is not installed on the
@@ -191,6 +196,7 @@ A spec is one JSON object. Top-level keys:
   "prelude": [ /* injection rules, §3.1 */ ],
   "framing": { "stages": [ /* inner → outer, §3.2 */ ] },
   "limits":  { /* optional, may only tighten the built-in caps in §5 */ },
+  "transport": { /* optional hysteria2 and QUIC knobs, §3.3 */ },
   "expect":  { "overhead": 20, "class": "engine" }   // optional, checked by the compiler
 }
 ```
@@ -342,6 +348,46 @@ define the control datagrams and a tiny state machine with no loops. The
 `initiator` list says what to send before the first data packet. The
 `responder` list maps a received message to at most one reply. That rule is the
 basis of the no-amplification guarantee in §5.
+
+### 3.3 Transport knobs
+
+`transport` carries every knob hysteria2 and its QUIC stack expose (sing-quic
+`ClientOptions`, `ServiceOptions` and `QUICOptions`). They belong in the spec
+for three reasons:
+
+- They become part of the arm hash, so the bandit can mutate them with the
+  same JSON-pointer edits it uses for shaping.
+- They reach clients through the flat `shaping` key with no client code.
+- Anything added after clients ship would need a capability-level bump, and
+  so new client code. Level 1 covers all of them.
+
+```jsonc
+"transport": {
+  "quic": {
+    "initial_packet_size": 1220,           // 1200 to 1452 − overhead; warns above 1232 − overhead
+    "disable_path_mtu_discovery": false,   // PMTUD still stays off without Don't Fragment (§6)
+    "idle_timeout_ms": 30000,              // 4 s to 10 min
+    "keep_alive_period_ms": 10000,         // ≥ 1 s (battery), shorter than the idle timeout
+    "stream_receive_window": 1048576,      // 16 KiB to 8 MiB
+    "connection_receive_window": 2621440,  // 16 KiB to 20 MiB, ≥ the stream window
+    "max_concurrent_streams": 64           // 1 to 1024
+  },
+  "up_mbps": 20, "down_mbps": 100,         // Brutal at these rates; absent means BBR
+  "bbr_profile": "conservative",           // standard | conservative | aggressive
+  "hop_interval_ms": 30000,                // port hopping, fixed or random in [min, max];
+  "hop_interval_max_ms": 60000,            //   the ports themselves are deployment config
+  "chrome_parrot": true,                   // QUIC transport parameters mimic Chrome's
+  "server": { "ignore_client_bandwidth": true, "udp_timeout_ms": 60000 }  // inbound only
+}
+```
+
+Every field is optional. An unset field leaves the deployment's value (the
+sing-box JSON in `clientOpts`/`serverOpts`) alone; a set field overrides it,
+because the spec is the arm's identity. `Program.Transport(df)` returns the
+effective values, with the initial packet size and PMTUD setting always
+filled in from §6. The receive-window caps are hysteria2's own defaults,
+which an iOS network extension can only just afford (§10); a client may
+clamp further.
 
 ## 4. The five existing mechanisms as specs
 
@@ -640,6 +686,15 @@ sound:
   random-content prelude can't be told from a probe, and as the first datagram
   it would pin the client's own flow to forward. Specs with untagged preludes
   can't be used with masquerade.
+- Every datagram that can open a flow (the outermost header, and each tagged
+  prelude) must carry a unix-epoch `timestamp` (s or ms, at least 32 bits).
+  Otherwise a prober could capture a client's opening datagram, replay it
+  from its own address, be served, and so tell the server from the site it
+  imitates. A new flow's first datagram is served only if its timestamp is
+  within `replay_window` (default 2 min) of the server's clock and its tag is
+  not in a replay cache. The cache keeps two generations of 2 × window and is
+  capped (65,536 tags by default). A replayed, stale or over-cap datagram
+  pins its flow to forward.
 
 **Data path.** Each forwarded flow gets its own connected UDP socket to the
 target, from an ephemeral port. The kernel demuxes the target's replies per
@@ -825,9 +880,12 @@ Shaping *ShapingOptions `json:"shaping,omitempty"` // {"spec": {...}, "key": "<b
 ```
 
 `pre_initial_junk: true` becomes sugar for the §4.1 spec, so existing configs
-keep working. `NewOutbound` compiles the spec, applies `QUICHints` to
-`ClientOptions.QUICOptions`, and wraps the dialer the way `junkDialer` does
-today. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
+keep working. `NewOutbound` compiles the spec, applies `Program.Transport(df)`
+over `ClientOptions` (QUIC options, Brutal rates, BBR profile, hop interval,
+Chrome parrot), and wraps the dialer the way `junkDialer` does today. The
+outbound should also pass through every sing-box hysteria2 option it ignores
+today: `NewOutbound` drops `QUICOptions`, `HopIntervalMax`, `BBRProfile` and
+`DisableChromeParrot`, even though sing-box 1.14 parses them. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
 unchanged, because sing-quic calls the dialer once per hop.
 
 ### 8.2 Server: new lantern-box `hysteria2x` inbound

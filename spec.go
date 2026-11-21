@@ -21,15 +21,17 @@ import (
 
 // Spec is a parsed but not yet validated shaping spec. Compile validates it.
 type Spec struct {
-	Shaping int             `json:"shaping"`
-	Name    string          `json:"name,omitempty"`
-	Key     *KeySpec        `json:"key,omitempty"`
-	Outer   string          `json:"outer,omitempty"`
-	Prelude []PreludeRule   `json:"prelude,omitempty"`
-	Framing *FramingSpec    `json:"framing,omitempty"`
-	Limits  *LimitsSpec     `json:"limits,omitempty"`
-	Expect  *ExpectSpec     `json:"expect,omitempty"`
-	Test    json.RawMessage `json:"test,omitempty"`
+	Shaping int           `json:"shaping"`
+	Name    string        `json:"name,omitempty"`
+	Key     *KeySpec      `json:"key,omitempty"`
+	Outer   string        `json:"outer,omitempty"`
+	Prelude []PreludeRule `json:"prelude,omitempty"`
+	Framing *FramingSpec  `json:"framing,omitempty"`
+	Limits  *LimitsSpec   `json:"limits,omitempty"`
+	// Transport carries the hysteria2 and QUIC knobs (§3.3).
+	Transport *TransportSpec  `json:"transport,omitempty"`
+	Expect    *ExpectSpec     `json:"expect,omitempty"`
+	Test      json.RawMessage `json:"test,omitempty"`
 
 	raw []byte
 }
@@ -322,13 +324,16 @@ func strictUnmarshal(b []byte, v any) error {
 	return nil
 }
 
-// checkDuplicateKeys rejects objects that repeat a key. encoding/json keeps
-// the last value silently, which would let two readers of one spec disagree.
+// checkDuplicateKeys rejects objects that repeat a key, and keys that are
+// not lowercase snake_case. encoding/json keeps the last of two values and
+// matches field names case-insensitively, so "name" and "Name" would
+// collapse silently and two readers of one spec could disagree. Message
+// names, which the spec author chooses, are exempt from the case rule.
 func checkDuplicateKeys(b []byte) error {
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
-	var walk func(depth int) error
-	walk = func(depth int) error {
+	var walk func(depth int, parent string) error
+	walk = func(depth int, parent string) error {
 		if depth > 32 {
 			return errors.New("spec nests too deeply")
 		}
@@ -352,14 +357,17 @@ func checkDuplicateKeys(b []byte) error {
 				if seen[key] {
 					return fmt.Errorf("duplicate key %q", key)
 				}
+				if parent != "messages" && !snakeCase(key) {
+					return fmt.Errorf("key %q: keys are lowercase snake_case", key)
+				}
 				seen[key] = true
-				if err := walk(depth + 1); err != nil {
+				if err := walk(depth+1, key); err != nil {
 					return err
 				}
 			}
 		case '[':
 			for d.More() {
-				if err := walk(depth + 1); err != nil {
+				if err := walk(depth+1, ""); err != nil {
 					return err
 				}
 			}
@@ -367,5 +375,17 @@ func checkDuplicateKeys(b []byte) error {
 		_, err = d.Token() // closing delimiter
 		return err
 	}
-	return walk(0)
+	return walk(0, "")
+}
+
+func snakeCase(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	return true
 }

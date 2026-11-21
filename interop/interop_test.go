@@ -288,3 +288,40 @@ func TestPreludesAgainstStockServer(t *testing.T) {
 		t.Fatal("stock server stayed silent for a full-size reserved-version Initial; §4.2 expects Version Negotiation")
 	}
 }
+
+// TestTransportKnobs applies a spec's transport section to hysteria2 the way
+// an outbound would (here through warren's options): receive windows and
+// Brutal rates chosen by the spec, not by client code.
+func TestTransportKnobs(t *testing.T) {
+	p, err := glamour.CompileJSON([]byte(`{
+		"shaping": 1, "name": "utp-tuned",
+		"key": { "kdf": "sha256-prefix", "info": "warren/utpshape/v1 " },
+		"outer": "utp",
+		"framing": { "stages": [
+			{ "header": [
+				{ "name": "type", "bits": 4, "kind": "message" }, { "name": "ver", "bits": 4, "kind": "const", "value": 1 },
+				{ "name": "ext", "bytes": 1, "kind": "const", "value": 0 }, { "name": "conn_id", "bytes": 2, "kind": "conn_id" },
+				{ "name": "ts", "bytes": 4, "kind": "timestamp", "unit": "us" }, { "name": "ts_diff", "bytes": 4, "kind": "echo_delta", "of": "ts" },
+				{ "name": "wnd", "bytes": 4, "kind": "const", "value": 1048576 },
+				{ "name": "seq", "bytes": 2, "kind": "counter", "start": "random" }, { "name": "ack", "bytes": 2, "kind": "echo", "of": "seq" } ],
+			  "messages": { "data": { "value": 0, "payload": true }, "state": { "value": 2 }, "syn": { "value": 4, "conn_id": "recv" } },
+			  "conn_id": { "initiator_recv": "random", "send": "recv+1" },
+			  "handshake": { "initiator": [{ "send": "syn", "before": "first_data" }], "responder": [{ "on": "syn", "reply": "state" }], "adopt_on": "data" } },
+			{ "cipher": "aes-256-ctr", "iv": { "header_bytes": [[2, 12], [16, 18]], "block_counter": 4 } } ] },
+		"transport": { "quic": { "stream_receive_window": 524288, "connection_receive_window": 1048576 },
+		               "up_mbps": 200, "down_mbps": 200 }
+	}`), glamour.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := p.Transport(false)
+	if !tr.BrutalSet || tr.StreamReceiveWindow != 512<<10 {
+		t.Fatalf("transport %+v", tr)
+	}
+	o := hy2.Options{
+		Shaper: &glamour.Shaper{Program: p}, ObfsKey: secret,
+		StreamWindow: tr.StreamReceiveWindow, ConnWindow: tr.ConnectionReceiveWindow,
+		SendBPS: tr.SendBPS, ReceiveBPS: tr.ReceiveBPS,
+	}
+	hy2Echo(t, o, o)
+}

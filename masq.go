@@ -37,6 +37,10 @@ type MasqueradeConfig struct {
 	// Amplification is k: until a flow proves it can receive at its
 	// address, the relay sends it at most k times the bytes it sent (3).
 	Amplification int
+	// ReplayWindow is how far a new flow's timestamp may be from the
+	// server's clock (2m). MaxReplayEntries bounds the replay cache (65536).
+	ReplayWindow     time.Duration
+	MaxReplayEntries int
 	// AllowPrivate permits targets on loopback or private addresses. Tests
 	// only.
 	AllowPrivate bool
@@ -56,6 +60,13 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	def(&c.Burst, 8)
 	def(&c.Bandwidth, 4_000_000/8)
 	def(&c.Amplification, 3)
+	def(&c.MaxReplayEntries, 65536)
+	if c.ReplayWindow == 0 {
+		c.ReplayWindow = 2 * time.Minute
+	}
+	if c.ReplayWindow < time.Second || c.ReplayWindow > time.Hour {
+		return c, errors.New("glamour: masquerade replay window must be 1s–1h")
+	}
 	if c.Idle == 0 {
 		c.Idle = 30 * time.Second
 	}
@@ -80,13 +91,14 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 }
 
 type masquerade struct {
-	cfg   MasqueradeConfig
-	pc    net.PacketConn
-	stats *Stats
-	clock func() int64
-	seed  maphash.Seed
-	host  string
-	port  uint16
+	cfg    MasqueradeConfig
+	replay *replayGuard
+	pc     net.PacketConn
+	stats  *Stats
+	clock  func() int64
+	seed   maphash.Seed
+	host   string
+	port   uint16
 
 	target atomic.Pointer[netip.AddrPort]
 
@@ -156,6 +168,7 @@ func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock 
 		flows: map[netip.AddrPort]*fwdFlow{}, perSource: map[netip.Prefix]int{},
 		done: make(chan struct{}),
 	}
+	m.replay = newReplayGuard(int64(c.ReplayWindow), c.MaxReplayEntries)
 	if err := m.resolve(); err != nil {
 		return nil, err
 	}
@@ -346,8 +359,13 @@ func (m *masquerade) relay(f *fwdFlow) {
 
 // recordIssuedCID remembers the Source Connection IDs the target puts in
 // its long-header replies (RFC 8999's version-independent layout).
+//
+// Only QUIC v1 and v2 packets count. A Version Negotiation packet (version 0)
+// echoes the client's own Destination Connection ID as its Source
+// Connection ID, so recording it would let a spoofer pick the ID it later
+// "proves" it received.
 func (f *fwdFlow) recordIssuedCID(d []byte) {
-	if len(d) < 7 || d[0]&0x80 == 0 {
+	if v, ok := longHeaderVersion(d); !ok || (v != quicVersion1 && v != quicVersion2) || len(d) < 7 {
 		return
 	}
 	dl := int(d[5])

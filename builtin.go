@@ -72,6 +72,9 @@ func (p *Program) Explain() string {
 	fmt.Fprintf(&b, "masquerade:  %v\n", p.masq)
 	h := p.QUICHints(false)
 	fmt.Fprintf(&b, "quic hints:  initial packet size %d, PMTUD off unless DF\n", h.InitialPacketSize)
+	if tr := p.transport; tr != (Transport{}) {
+		fmt.Fprintf(&b, "transport:   %s\n", transportString(tr))
+	}
 	for _, w := range p.warnings {
 		fmt.Fprintf(&b, "warning:     %s\n", w)
 	}
@@ -170,4 +173,52 @@ func distString(d *dist) string {
 		return "match_next"
 	}
 	return "?"
+}
+
+func transportString(t Transport) string {
+	var parts []string
+	add := func(format string, args ...any) { parts = append(parts, fmt.Sprintf(format, args...)) }
+	if t.InitialPacketSize != 0 {
+		add("initial_packet_size=%d", t.InitialPacketSize)
+	}
+	if t.DisablePathMTUDiscovery {
+		add("pmtud=off")
+	}
+	if t.IdleTimeout != 0 {
+		add("idle=%s", t.IdleTimeout)
+	}
+	if t.KeepAlivePeriod != 0 {
+		add("keepalive=%s", t.KeepAlivePeriod)
+	}
+	if t.StreamReceiveWindow != 0 {
+		add("stream_window=%d", t.StreamReceiveWindow)
+	}
+	if t.ConnectionReceiveWindow != 0 {
+		add("conn_window=%d", t.ConnectionReceiveWindow)
+	}
+	if t.MaxConcurrentStreams != 0 {
+		add("max_streams=%d", t.MaxConcurrentStreams)
+	}
+	if t.BrutalSet {
+		add("brutal up=%dMbps down=%dMbps", t.SendBPS/bytesPerMbps, t.ReceiveBPS/bytesPerMbps)
+	}
+	if t.BBRProfile != "" {
+		add("bbr=%s", t.BBRProfile)
+	}
+	if t.HopInterval != 0 {
+		add("hop=%s", t.HopInterval)
+		if t.HopIntervalMax != 0 {
+			parts[len(parts)-1] += "–" + t.HopIntervalMax.String()
+		}
+	}
+	if t.ChromeParrot != nil {
+		add("chrome_parrot=%v", *t.ChromeParrot)
+	}
+	if t.IgnoreClientBandwidth != nil {
+		add("server.ignore_client_bandwidth=%v", *t.IgnoreClientBandwidth)
+	}
+	if t.UDPTimeout != 0 {
+		add("server.udp_timeout=%s", t.UDPTimeout)
+	}
+	return strings.Join(parts, ", ")
 }

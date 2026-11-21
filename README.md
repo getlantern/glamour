@@ -27,6 +27,12 @@ pc, err := prog.WrapPacketConn(udpListener, glamour.Env{Key: routeKey, Role: gla
 opts.Shaper = &glamour.Shaper{Program: prog}
 ```
 
+Specs can also carry every hysteria2 and QUIC knob (windows, idle timeout,
+keepalive, initial packet size, Brutal rates, BBR profile, hop interval,
+Chrome parrot) in a `transport` section (§3.3), so tuning a track needs no
+client release. `prog.Transport(df)` returns the values to apply over
+hysteria2's `ClientOptions`/`ServiceOptions`.
+
 If a spec fails to compile, the outbound should be built dead
 (`glamour.Dead{Err: err}`) rather than failing sing-box, and it must never
 dial unshaped (§5).
