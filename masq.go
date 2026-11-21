@@ -90,7 +90,7 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 		return c, fmt.Errorf("glamour: masquerade bandwidth must be at least %d bytes/s", capWire)
 	}
 	if c.Burst < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
-		return c, errors.New("glamour: masquerade burst, bandwidth, replay entries, new-flow rate, idle and lifetime must be positive")
+		return c, errors.New("glamour: masquerade burst, replay entries, new-flow rate, idle and lifetime must be positive")
 	}
 	if c.Resolve == nil {
 		c.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -368,7 +368,7 @@ func (m *masquerade) relay(f *fwdFlow) {
 			continue
 		}
 		m.mu.Lock()
-		ok := m.toClient.take(float64(n), float64(m.cfg.Bandwidth), float64(m.cfg.Bandwidth), now)
+		ok := m.toClient.take(float64(n), float64(m.cfg.Bandwidth), float64(max(m.cfg.Bandwidth, n)), now) // a reply larger than the burst must still pass eventually
 		m.mu.Unlock()
 		if !ok {
 			m.stats.MasqBudgetDrop.Add(1)

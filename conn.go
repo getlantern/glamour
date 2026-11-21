@@ -119,6 +119,12 @@ func (c *Conn) wait(d time.Duration) error {
 		t := time.NewTimer(left)
 		select {
 		case <-t.C:
+			if err != nil {
+				// The deadline may have moved later as the timer fired.
+				if dl := c.wdl.Load(); dl == 0 || time.Until(time.Unix(0, dl)) > 0 {
+					continue
+				}
+			}
 			return err
 		case <-c.done:
 			t.Stop()

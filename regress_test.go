@@ -1118,7 +1118,7 @@ func TestTightWireDisablesPMTUD(t *testing.T) {
 }
 
 func TestGapWaitHonorsDeadlineAndClose(t *testing.T) {
-	p, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","count":1,"gap_ms":150,"size":8,"content":{"random":{}}}]}`), CompileOptions{})
+	p, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","count":1,"gap_ms":200,"size":8,"content":{"random":{}}}]}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1131,7 +1131,7 @@ func TestGapWaitHonorsDeadlineAndClose(t *testing.T) {
 	if _, err := c.Write(shortHeader(50, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("write past its deadline returned %v", err)
 	}
-	if el := time.Since(start); el > 100*time.Millisecond {
+	if el := time.Since(start); el > 150*time.Millisecond {
 		t.Fatalf("the gap wait ignored the 20 ms deadline (%v)", el)
 	}
 	c2, err := p.WrapConn(dial(t, listen(t).LocalAddr()), Env{})
@@ -1143,7 +1143,7 @@ func TestGapWaitHonorsDeadlineAndClose(t *testing.T) {
 	if _, err := c2.Write(shortHeader(50, 1)); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("write interrupted by Close returned %v", err)
 	}
-	if el := time.Since(start); el > 100*time.Millisecond {
+	if el := time.Since(start); el > 150*time.Millisecond {
 		t.Fatalf("Close didn't interrupt the gap wait (%v)", el)
 	}
 	// A deadline moved earlier during the wait takes effect at once.
@@ -1156,7 +1156,7 @@ func TestGapWaitHonorsDeadlineAndClose(t *testing.T) {
 	if _, err := c3.Write(shortHeader(50, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("write aborted by a new deadline returned %v", err)
 	}
-	if el := time.Since(start); el > 100*time.Millisecond {
+	if el := time.Since(start); el > 150*time.Millisecond {
 		t.Fatalf("a deadline set during the wait was ignored (%v)", el)
 	}
 }
@@ -1217,5 +1217,16 @@ func TestLongHeaderWarningCoversRandomContent(t *testing.T) {
 func TestMasqueradeBandwidthFitsADatagram(t *testing.T) {
 	if _, err := (&MasqueradeConfig{Server: "x:443", Bandwidth: 1000}).withDefaults(); err == nil {
 		t.Fatal("a bandwidth smaller than one datagram was accepted")
+	}
+}
+
+func TestUnframedHintsIgnoreWireCap(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_wire":1000},"prelude":[{"when":"flow_start","size":8,"content":{"random":{}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := p.QUICHints(true)
+	if h.InitialPacketSize < 1200 || h.DisablePathMTUDiscovery {
+		t.Fatalf("an unframed spec's QUIC hints followed the prelude-only wire cap: %+v", h)
 	}
 }
