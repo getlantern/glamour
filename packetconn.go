@@ -446,9 +446,13 @@ func (c *PacketConn) send(batch *Batch, addr net.Addr) (int, error) {
 // such an address is served again. That cannot help a prober, since one
 // spoofing ap's address sends any replies to the real client, not itself.
 // The shard lock is held.
+//
+// Both cases are time-limited: an address is re-admitted only within one
+// more idle period, so a tuple a NAT has long since handed to someone else
+// is not trusted.
 func (c *PacketConn) servedBefore(s *shard, ap netip.AddrPort, ps *peerState, now int64) bool {
 	if ps != nil {
-		return true
+		return now-max(ps.lastSeen, ps.lastSend) <= 2*c.idleNS
 	}
 	at, ok := s.gone[ap]
 	if ok {

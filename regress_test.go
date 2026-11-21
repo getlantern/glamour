@@ -890,3 +890,18 @@ func TestSCIDRingKeepsRecent(t *testing.T) {
 		}
 	}
 }
+
+// TestStaleReadmissionIsBounded: a long-stale peer entry does not re-admit
+// its address; someone else may hold that tuple by now.
+func TestStaleReadmissionIsBounded(t *testing.T) {
+	srv, _ := mustBuiltin(t, "h3-tagged").WrapPacketConn(listen(t), Env{Key: testKey}, ServerLimits{PeerIdle: time.Minute})
+	s := &srv.shards[0]
+	ap := netip.MustParseAddrPort("192.0.2.1:4000")
+	ps := &peerState{lastSeen: 1}
+	if !srv.servedBefore(s, ap, ps, 1+int64(90*time.Second)) {
+		t.Fatal("a peer idle just past PeerIdle was not re-admitted")
+	}
+	if srv.servedBefore(s, ap, ps, 1+int64(3*time.Minute)) {
+		t.Fatal("a long-stale peer entry re-admitted its address")
+	}
+}
