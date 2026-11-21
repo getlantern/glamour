@@ -670,10 +670,12 @@ the datagram layer: glamour forwards before QUIC sees anything, so the prober
 completes a handshake with the real site and gets its certificate.
 
 **Classification.** The server keeps a flow table keyed by the client's
-address and port. The first datagram of an unknown flow goes through the
-compiled spec's decode path: `const` fields, lengths, message dispatch and the
-`tag`. If it decodes, the flow is pinned to **serve** and handed to the peer
-table. If it doesn't, the flow is pinned to **forward**. A flow is classified
+address and port. A new flow is pinned to **serve** only by a fresh tagged
+`flow_start` prelude: its `const` fields, length and `tag` check out, its
+timestamp is within the replay window, and its tag hasn't been seen (see the
+rules below). Anything else from an unknown address, including a framed
+datagram that decodes, pins the flow to **forward**, because it could be a
+replay of a packet some client sent. A flow is classified
 once. A forwarded flow is never promoted to served when a valid datagram later
 arrives on it, and a served flow is never demoted; it is dropped and
 re-classified only after its idle timeout. Switching mid-flow would let a

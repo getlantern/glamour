@@ -390,6 +390,7 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	s := c.shard(ap)
 	s.mu.Lock()
 	ps := c.peerLocked(s, ap, now)
+	saved := *ps
 	ps.lastSend = now
 	opened, err := c.codec.encodeData(batch, b, ps, s.rng, now, &s.sc)
 	if err != nil {
@@ -402,7 +403,7 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		// and a handshake the socket refused is sent again next time.
 		defer s.mu.Unlock()
 		if err := c.send(batch, addr); err != nil {
-			unopen(ps)
+			*ps = saved // the lock was held throughout, so nothing else changed it
 			return 0, err
 		}
 		return len(b), nil

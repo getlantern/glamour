@@ -544,3 +544,39 @@ func TestFailedFirstWriteResendsPreludes(t *testing.T) {
 		t.Fatalf("retry sent %d datagrams; the junk prelude was not resent", len(fc.sent))
 	}
 }
+
+// TestFailedFirstWriteRefundsBudget: with a one-prelude budget, a prelude
+// the socket refused is still sent on retry.
+func TestFailedFirstWriteRefundsBudget(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_prelude_per_flow":1},
+		"prelude":[{"when":"flow_start","size":20,"content":{"random":{}}}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &failOnce{Conn: dial(t, listen(t).LocalAddr())}
+	c, _ := p.WrapConn(fc, Env{})
+	c.Write(shortHeader(100, 1))
+	if _, err := c.Write(shortHeader(100, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.sent) != 2 || len(fc.sent[0]) != 20 {
+		t.Fatalf("retry sent %d datagrams; the budgeted prelude was not resent", len(fc.sent))
+	}
+}
+
+// TestStaleEvictionWith64BitIDs: the serial-number half range must not
+// overflow for a 64-bit message ID.
+func TestStaleEvictionWith64BitIDs(t *testing.T) {
+	r := newReassembler(mustBuiltin(t, "gecko-compat").frag, ^uint64(0), capReassemblyClient)
+	var out [capWire]byte
+	add := func(id uint64, idx int) int {
+		return r.add(netip.AddrPort{}, &decoded{msgID: id, fragIdx: idx, fragCnt: 2, payload: []byte{1}}, 1, out[:])
+	}
+	for id := uint64(0); id < 8; id++ {
+		add(id, 0) // fill max_per_peer with messages that never complete
+	}
+	add(100, 0)
+	if n := add(100, 1); n != 2 {
+		t.Fatal("stale entries were never evicted with a 64-bit ID, so a new message was dropped")
+	}
+}

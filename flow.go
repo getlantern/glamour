@@ -40,8 +40,22 @@ type flow struct {
 	reasmOut   [capWire]byte
 	replyBuf   [capWire]byte
 	sc         scratch
-	opened     bool
-	firstBatch bool
+	snap       flowSnapshot
+	decodes    uint64 // Decode calls, to tell whether the peer moved on since snap
+}
+
+// flowSnapshot is the flow state an Encode changes, saved so a batch the
+// socket refused can be undone as a whole: handshake flags, counters,
+// prelude triggers and budgets. It is fixed-size, so saving it allocates
+// nothing.
+type flowSnapshot struct {
+	peer     peerState
+	started  bool
+	injected int
+	injBytes int
+	pre      [capPreludeRules]preState
+	decodes  uint64
+	opened   bool
 }
 
 // NewFlow returns a sans-IO flow for one peer. Most callers want WrapConn
@@ -71,6 +85,7 @@ func (p *Program) newFlow(e Env, clk clock, df bool) (*flow, error) {
 }
 
 func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
+	f.save()
 	f.lastActive = now
 	if f.role == RoleClient {
 		for i, pr := range f.p.preludes {
@@ -105,25 +120,30 @@ func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 			}
 		}
 	}
-	f.firstBatch = !f.started
 	f.started = true
 	f.peer.lastSend = now
 	var err error
-	f.opened, err = f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
+	f.snap.opened, err = f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
 	return err
 }
 
 // unsent tells the flow its last batch was not sent, so a handshake it
 // opened is sent again on the next write.
 func (f *flow) unsent() {
-	if f.opened {
+	s := &f.snap
+	f.started, f.injected, f.injBytes = s.started, s.injected, s.injBytes
+	copy(f.pre, s.pre[:])
+	if f.decodes == s.decodes {
+		f.peer = s.peer
+	} else if s.opened {
+		// A datagram from the peer arrived meanwhile; keep what it taught us.
 		unopen(&f.peer)
-		f.opened = false
 	}
-	if f.firstBatch {
-		// The flow_start preludes never left either; send them again.
-		f.started, f.firstBatch = false, false
-	}
+}
+
+func (f *flow) save() {
+	f.snap = flowSnapshot{peer: f.peer, started: f.started, injected: f.injected, injBytes: f.injBytes, decodes: f.decodes}
+	copy(f.snap.pre[:], f.pre)
 }
 
 // inject appends one trigger's prelude datagrams, within the per-flow
@@ -184,6 +204,7 @@ func (f *flow) Decode(d []byte, now int64) ([]byte, []byte, bool) {
 	if f.parse(d, &dec, &f.sc) != dropNone {
 		return nil, nil, false
 	}
+	f.decodes++
 	f.lastActive = now
 	f.peer.lastSeen = now
 	rep, ok := f.update(&dec, &f.peer, f.role, f.p.wireTagged(), now)

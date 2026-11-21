@@ -369,9 +369,8 @@ func (c *codec) encodeControl(buf []byte, msg int, ps *peerState, r *prng, now i
 // encodeData appends the wire datagrams for one QUIC datagram: any
 // handshake messages the initiator owes, then the framed datagram or its
 // fragments.
-// It reports whether this call opened the connection: if the caller fails
-// to send the batch, it must undo that with unopen so the next write sends
-// the handshake again.
+// It reports whether this call opened the connection, so a caller that
+// fails to send the batch knows to restore the peer's state.
 func (c *codec) encodeData(out *Batch, pkt []byte, ps *peerState, r *prng, now int64, sc *scratch) (opened bool, err error) {
 	p := c.p
 	if len(p.layers) == 0 {
@@ -418,8 +417,8 @@ func (c *codec) encodeData(out *Batch, pkt []byte, ps *peerState, r *prng, now i
 	return opened, nil
 }
 
-// unopen undoes an opening whose batch was never sent, unless the peer has
-// established the connection since.
+// unopen undoes an opening whose batch was never sent, keeping anything
+// the peer has told us since: used when a decode may have run in between.
 func unopen(ps *peerState) {
 	if ps.flags&pEstablished == 0 {
 		ps.flags &^= pInitiated
@@ -756,7 +755,7 @@ func (r *reassembler) add(peer netip.AddrPort, dec *decoded, now int64, out []by
 		// Serial-number arithmetic: an entry is behind this message only if
 		// the forward distance is under half the ID space, so a delayed
 		// fragment of an older message never evicts a newer one.
-		half := (r.idMask + 1) / 2
+		half := r.idMask>>1 + 1 // no overflow for a 64-bit ID
 		for k, x := range r.entries {
 			d := (dec.msgID - k.msgID) & r.idMask
 			if k.peer == peer && d > uint64(r.maxPerPeer) && d < half {
