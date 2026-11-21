@@ -237,7 +237,9 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 				if known {
 					continue
 				}
-				if !fresh {
+				// Only a flow_start prelude opens a flow; others (periodic,
+				// idle) are recorded above but never admit one.
+				if !fresh || pr.trig != tFlowStart {
 					c.masq.open(ap, c.obuf[:n], now)
 					continue
 				}
@@ -402,26 +404,31 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		// a concurrent write to the same peer cannot overtake the handshake,
 		// and a handshake the socket refused is sent again next time.
 		defer s.mu.Unlock()
-		if err := c.send(batch, addr); err != nil {
-			*ps = saved // the lock was held throughout, so nothing else changed it
+		if sent, err := c.send(batch, addr); err != nil {
+			// The lock was held throughout, so nothing else changed the peer.
+			// Restore it only if nothing left: sent datagrams spent their
+			// counters, and rewinding them would reuse a nonce.
+			if sent == 0 {
+				*ps = saved
+			}
 			return 0, err
 		}
 		return len(b), nil
 	}
 	s.mu.Unlock()
-	if err := c.send(batch, addr); err != nil {
+	if _, err := c.send(batch, addr); err != nil {
 		return 0, err
 	}
 	return len(b), nil
 }
 
-func (c *PacketConn) send(batch *Batch, addr net.Addr) error {
-	for _, d := range batch.d {
+func (c *PacketConn) send(batch *Batch, addr net.Addr) (int, error) {
+	for i, d := range batch.d {
 		if _, err := c.pc.WriteTo(d.B, addr); err != nil {
-			return err
+			return i, err
 		}
 	}
-	return nil
+	return len(batch.d), nil
 }
 
 func (c *PacketConn) dropReassembly(ap netip.AddrPort) {

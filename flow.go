@@ -127,8 +127,10 @@ func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 	return err
 }
 
-// unsent tells the flow its last batch was not sent, so a handshake it
-// opened is sent again on the next write.
+// unsent tells the flow none of its last batch was sent, so everything that
+// Encode did (handshake, preludes, budgets, counters) is undone and repeated
+// on the next write. Call it only when no datagram left: sent datagrams
+// spend their counters for good.
 func (f *flow) unsent() {
 	s := &f.snap
 	f.started, f.injected, f.injBytes = s.started, s.injected, s.injBytes

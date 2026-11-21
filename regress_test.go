@@ -580,3 +580,153 @@ func TestStaleEvictionWith64BitIDs(t *testing.T) {
 		t.Fatal("stale entries were never evicted with a 64-bit ID, so a new message was dropped")
 	}
 }
+
+// failAt is a net.Conn whose writes with the given indices fail.
+type failAt struct {
+	net.Conn
+	n    int
+	fail map[int]bool
+	sent [][]byte
+}
+
+func (f *failAt) Write(b []byte) (int, error) {
+	i := f.n
+	f.n++
+	if f.fail[i] {
+		return 0, errors.New("ENOBUFS")
+	}
+	f.sent = append(f.sent, bytes.Clone(b))
+	return len(b), nil
+}
+
+// TestPartialSendKeepsCounters: when some fragments of a datagram left
+// before the socket refused one, the message ID they used stays spent, so
+// the next datagram reassembles on its own.
+func TestPartialSendKeepsCounters(t *testing.T) {
+	p := mustBuiltin(t, "gecko-compat")
+	fc := &failAt{Conn: dial(t, listen(t).LocalAddr()), fail: map[int]bool{1: true}}
+	c, _ := p.WrapConn(fc, Env{Key: testKey, Seed: seed(4)})
+	c.Write(quicInitial(1200)) // fragment 0 leaves, fragment 1 is refused
+	next := quicInitial(1252)
+	if _, err := c.Write(next); err != nil {
+		t.Fatal(err)
+	}
+	clk := &fakeClock{t: 1}
+	_, cc := (&Env{Clock: clk.now}).clock()
+	srv, _ := p.newFlow(Env{Key: testKey, Role: RoleServer}, cc, true)
+	var got []byte
+	for _, d := range fc.sent {
+		if payload, _, ok := srv.Decode(bytes.Clone(d), 1); ok {
+			got = bytes.Clone(payload)
+		}
+	}
+	if !bytes.Equal(got, next) {
+		t.Fatal("the datagram after a partial send did not reassemble: its message ID was reused")
+	}
+}
+
+// TestRefusedIdlePreludeIsResent: an after_idle prelude the socket refused
+// is sent with the retry.
+func TestRefusedIdlePreludeIsResent(t *testing.T) {
+	p, _ := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":{"after_idle_ms":1000},"content":{"utp_syn":{}}}]}`), CompileOptions{})
+	clk := &fakeClock{t: 1e9}
+	fc := &failAt{Conn: dial(t, listen(t).LocalAddr()), fail: map[int]bool{1: true}}
+	c, _ := p.WrapConn(fc, Env{Clock: clk.now})
+	c.Write(shortHeader(50, 1)) // write 0
+	clk.advance(2e9)
+	c.Write(shortHeader(50, 2)) // the idle prelude, write 1, is refused
+	c.Write(shortHeader(50, 3))
+	if len(fc.sent) != 3 || len(fc.sent[1]) != 20 {
+		t.Fatalf("sent %d datagrams; the refused idle prelude was not resent", len(fc.sent))
+	}
+}
+
+// failPC is a PacketConn whose first WriteTo fails.
+type failPC struct {
+	net.PacketConn
+	failed bool
+	sent   [][]byte
+}
+
+func (f *failPC) WriteTo(b []byte, a net.Addr) (int, error) {
+	if !f.failed {
+		f.failed = true
+		return 0, errors.New("ENOBUFS")
+	}
+	f.sent = append(f.sent, bytes.Clone(b))
+	return len(b), nil
+}
+
+func TestPacketConnRefusedOpenIsResent(t *testing.T) {
+	fp := &failPC{PacketConn: listen(t)}
+	srv, _ := mustBuiltin(t, "utp-bt").WrapPacketConn(fp, Env{Key: testKey, Role: RolePeer}, ServerLimits{})
+	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+	if _, err := srv.WriteTo(shortHeader(50, 1), to); err == nil {
+		t.Fatal("first write should fail")
+	}
+	srv.WriteTo(shortHeader(50, 2), to)
+	if len(fp.sent) != 2 || len(fp.sent[0]) != 20 || fp.sent[0][0] != 0x41 {
+		t.Fatal("the refused SYN was not resent")
+	}
+}
+
+// TestRollbackKeepsWhatThePeerTaughtUs: if the peer's reply arrived between
+// Encode and the failed send, undoing the batch keeps the established state.
+func TestRollbackKeepsWhatThePeerTaughtUs(t *testing.T) {
+	p := mustBuiltin(t, "utp-bt")
+	pr := newPair(t, p)
+	// A mimicking peer answers the untagged SYN; a silent server would not.
+	peer, _ := p.newFlow(Env{Key: testKey, Seed: seed(7), Role: RolePeer}, pr.c.clk, true)
+	var out Batch
+	pr.c.Encode(&out, shortHeader(50, 1), pr.clk.now())
+	_, reply, _ := peer.Decode(bytes.Clone(out.d[0].B), pr.clk.now()) // SYN → STATE
+	if reply == nil {
+		t.Fatal("no STATE reply")
+	}
+	pr.c.Decode(bytes.Clone(reply), pr.clk.now())
+	pr.c.unsent()
+	if pr.c.peer.flags&pEstablished == 0 {
+		t.Fatal("rollback discarded the state the peer's reply established")
+	}
+}
+
+// TestOnlyFlowStartPreludesOpen: a fresh tagged prelude from a non-opening
+// rule never admits a flow.
+func TestOnlyFlowStartPreludesOpen(t *testing.T) {
+	b, _ := BuiltinJSON("h3-tagged")
+	periodic := `{ "when": { "periodic_ms": 1000, "while_active_ms": 60000 }, "count": 1, "content": { "template": [
+		{ "name": "qform", "bits": 2, "kind": "const", "value": 2 }, { "name": "qrand", "bits": 6, "kind": "random" },
+		{ "name": "qts", "bytes": 4, "kind": "timestamp", "unit": "s", "epoch": "unix" }, { "name": "qtag", "bytes": 8, "kind": "tag" } ] } },
+    { "when": "flow_start"`
+	js := strings.Replace(string(b), `{ "when": "flow_start"`, periodic, 1)
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil || !p.Masquerade() {
+		t.Fatalf("spec: %v", err)
+	}
+	target := echoTarget(t, func([]byte) []byte { return []byte("site") })
+	raw := listen(t)
+	srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{Masquerade: masqConfig(target.LocalAddr())})
+	defer srv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	f, _ := p.NewFlow(Env{Key: testKey, Role: RoleClient, Clock: func() int64 { return 0 }})
+	var batch Batch
+	f.Encode(&batch, shortHeader(50, 1), 0)
+	batch.Reset()
+	f.Tick(&batch, f.NextTimer())
+	if batch.Len() != 1 {
+		t.Fatalf("periodic tick sent %d", batch.Len())
+	}
+	prober := dial(t, raw.LocalAddr())
+	prober.Write(batch.d[0].B)
+	prober.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := prober.Read(make([]byte, 16)); err != nil || n != 4 {
+		t.Fatalf("a periodic prelude opened a flow (%v)", err)
+	}
+}

@@ -60,26 +60,33 @@ func (c *Conn) Write(b []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := c.send(); err != nil {
-		c.mu.Lock()
-		c.f.unsent()
-		c.mu.Unlock()
+	if sent, err := c.send(); err != nil {
+		// Undo the encode only if nothing left: once a datagram is on the
+		// wire, its counters and message IDs are spent, and rewinding them
+		// would reuse a nonce.
+		if sent == 0 {
+			c.mu.Lock()
+			c.f.unsent()
+			c.mu.Unlock()
+		}
 		return 0, err
 	}
 	c.armLocked()
 	return len(b), nil
 }
 
-func (c *Conn) send() error {
-	for _, d := range c.batch.d {
+// send writes the batch and reports how many datagrams left before any
+// error.
+func (c *Conn) send() (int, error) {
+	for i, d := range c.batch.d {
 		if d.Delay > 0 {
 			time.Sleep(d.Delay)
 		}
 		if _, err := c.c.Write(d.B); err != nil {
-			return err
+			return i, err
 		}
 	}
-	return nil
+	return len(c.batch.d), nil
 }
 
 // armLocked schedules the periodic-injection timer. It runs on runtime
@@ -106,7 +113,7 @@ func (c *Conn) tick() {
 	c.batch.Reset()
 	c.f.Tick(&c.batch, c.clock())
 	c.mu.Unlock()
-	_ = c.send()
+	_, _ = c.send()
 	c.armLocked()
 }
 
