@@ -26,8 +26,9 @@ type Conn struct {
 	tmu   sync.Mutex // the periodic timer
 	timer *time.Timer
 
-	rmu  sync.Mutex // reads and rbuf
-	rbuf []byte
+	rmu      sync.Mutex // reads and rbuf
+	oversize func(error) bool
+	rbuf     []byte
 
 	closed atomic.Bool
 	done   chan struct{} // closed by Close; interrupts gap waits
@@ -49,7 +50,7 @@ func (p *Program) WrapConn(c net.Conn, e Env) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{}), wdlCh: make(chan struct{}, 1)}, nil
+	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{}), wdlCh: make(chan struct{}, 1), oversize: isOversize}, nil
 }
 
 // DontFragment reports whether the socket underneath drops oversized
@@ -188,22 +189,19 @@ func (c *Conn) received() {
 
 func (c *Conn) Read(b []byte) (int, error) {
 	if !c.f.p.HasFraming() {
-		for {
-			n, err := c.c.Read(b)
-			if isOversize(err) {
-				continue // dropped, as Unix would truncate it, not an error
-			}
-			if err == nil {
-				c.received()
-			}
-			return n, err
+		// Passthrough returns exactly what the socket does: the caller's
+		// buffer, not the wire cap, bounds the datagram.
+		n, err := c.c.Read(b)
+		if err == nil {
+			c.received()
 		}
+		return n, err
 	}
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 	for {
 		n, err := c.c.Read(c.rbuf)
-		if isOversize(err) {
+		if c.oversize(err) {
 			continue // drop it, as a datagram over the wire cap
 		}
 		if err != nil {

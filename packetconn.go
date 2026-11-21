@@ -76,8 +76,11 @@ type PacketConn struct {
 
 	replies replyLimiter
 	batches sync.Pool
-	masq    *masquerade
-	stats   Stats
+	// Read-error classifiers, copied at construction (tests swap the
+	// package defaults).
+	oversize, connReset func(error) bool
+	masq                *masquerade
+	stats               Stats
 }
 
 // WrapPacketConn shapes a socket that serves many peers: a server
@@ -108,10 +111,11 @@ func (p *Program) WrapPacketConn(pc net.PacketConn, e Env, l ServerLimits) (*Pac
 	clockFn, clk := e.clock()
 	c := &PacketConn{
 		pc: pc, clock: clockFn, role: e.Role, idleNS: int64(idle),
-		codec: codec{p: p, k: k, clk: clk, mimic: p.mimic && (e.Role == RolePeer || l.Mimic)},
-		seed:  maphash.MakeSeed(),
-		rbuf:  make([]byte, capWire+1, capWire+17), // room for the CTR fast path's scratch tag
-		obuf:  make([]byte, capWire),
+		codec:    codec{p: p, k: k, clk: clk, mimic: p.mimic && (e.Role == RolePeer || l.Mimic)},
+		seed:     maphash.MakeSeed(),
+		rbuf:     make([]byte, capWire+1, capWire+17), // room for the CTR fast path's scratch tag
+		oversize: isOversize, connReset: isConnReset,
+		obuf: make([]byte, capWire),
 	}
 	if uc, ok := pc.(*net.UDPConn); ok && p.HasFraming() {
 		c.df = SetDontFragment(uc)
@@ -126,7 +130,7 @@ func (p *Program) WrapPacketConn(pc net.PacketConn, e Env, l ServerLimits) (*Pac
 	}
 	c.batches.New = func() any { return new(Batch) }
 	if l.Masquerade != nil {
-		m, err := newMasquerade(*l.Masquerade, pc, &c.stats, clockFn)
+		m, err := newMasquerade(*l.Masquerade, pc, &c.stats, clockFn, isOversize)
 		if err != nil {
 			return nil, err
 		}
@@ -204,8 +208,15 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	defer c.rmu.Unlock()
 	for {
 		n, addr, err := c.pc.ReadFrom(c.rbuf)
-		if isOversize(err) {
+		if c.oversize(err) {
 			c.stats.Malformed.Add(1) // one oversized datagram must not end the read loop
+			continue
+		}
+		if c.connReset(err) {
+			// Windows reports an ICMP port-unreachable for an earlier send on
+			// this unconnected socket as a read error. It says nothing about
+			// this socket, and anyone can trigger it, so it must not end the
+			// read loop.
 			continue
 		}
 		if err != nil {
@@ -361,9 +372,8 @@ func (c *PacketConn) readPassthrough(b []byte) (int, net.Addr, error) {
 	var err error
 	for {
 		n, addr, err = c.pc.ReadFrom(b)
-		if isOversize(err) {
-			c.stats.Malformed.Add(1) // as Unix would truncate it, not end the loop
-			continue
+		if c.connReset(err) {
+			continue // see ReadFrom
 		}
 		if err != nil {
 			return n, addr, err

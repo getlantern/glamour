@@ -1356,3 +1356,57 @@ func TestMasqueradeDropsOversizeReplies(t *testing.T) {
 		t.Fatalf("oversize drops %d, want 1", srv.Stats().MasqOversizeDrop.Load())
 	}
 }
+
+// errOnce is a PacketConn and Conn whose first read fails with err.
+type errOnce struct {
+	net.PacketConn
+	err  error
+	done bool
+}
+
+func (e *errOnce) ReadFrom(b []byte) (int, net.Addr, error) {
+	if !e.done {
+		e.done = true
+		return 0, nil, e.err
+	}
+	return e.PacketConn.ReadFrom(b)
+}
+
+// TestWindowsReadErrorsDontEndTheLoop exercises the Windows-only read
+// paths by standing in for their errors: an oversized datagram and an ICMP
+// connection reset are skipped, and the next datagram is delivered.
+func TestWindowsReadErrorsDontEndTheLoop(t *testing.T) {
+	oversize, reset := errors.New("WSAEMSGSIZE"), errors.New("WSAECONNRESET")
+	oldO, oldR := isOversize, isConnReset
+	isOversize = func(err error) bool { return errors.Is(err, oversize) }
+	isConnReset = func(err error) bool { return errors.Is(err, reset) }
+	defer func() { isOversize, isConnReset = oldO, oldR }()
+	for _, injected := range []error{oversize, reset} {
+		for _, name := range []string{"salamander-compat", "pre-initial-junk"} { // framed and passthrough
+			p := mustBuiltin(t, name)
+			raw := listen(t)
+			srv, _ := p.WrapPacketConn(&errOnce{PacketConn: raw, err: injected}, Env{Key: testKey}, ServerLimits{})
+			cli, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{Key: testKey})
+			pkt := shortHeader(100, 1)
+			cli.Write(pkt)
+			srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 2048)
+			for {
+				n, _, err := srv.ReadFrom(buf)
+				if injected == oversize && name == "pre-initial-junk" {
+					// Passthrough returns what the socket returns.
+					if !errors.Is(err, oversize) {
+						t.Fatalf("passthrough hid the socket's own error: %v", err)
+					}
+					break
+				}
+				if err != nil {
+					t.Fatalf("%s: %v ended the read loop: %v", name, injected, err)
+				}
+				if bytes.Equal(buf[:n], pkt) {
+					break
+				}
+			}
+		}
+	}
+}

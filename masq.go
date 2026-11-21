@@ -115,14 +115,15 @@ const relayBuf = capWire + 1
 const minMasqBandwidth = 16 << 10
 
 type masquerade struct {
-	cfg    MasqueradeConfig
-	replay *replayCaches
-	pc     net.PacketConn
-	stats  *Stats
-	clock  func() int64
-	seed   maphash.Seed
-	host   string
-	port   uint16
+	cfg      MasqueradeConfig
+	replay   *replayCaches
+	oversize func(error) bool
+	pc       net.PacketConn
+	stats    *Stats
+	clock    func() int64
+	seed     maphash.Seed
+	host     string
+	port     uint16
 
 	target atomic.Pointer[netip.AddrPort]
 
@@ -209,7 +210,7 @@ type fwdFlow struct {
 	overflow bool
 }
 
-func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock func() int64) (*masquerade, error) {
+func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock func() int64, oversize func(error) bool) (*masquerade, error) {
 	c, err := cfg.withDefaults()
 	if err != nil {
 		return nil, err
@@ -231,6 +232,7 @@ func newMasquerade(cfg MasqueradeConfig, pc net.PacketConn, stats *Stats, clock 
 		flows: map[netip.AddrPort]*fwdFlow{}, perSource: map[netip.Prefix]int{},
 		done: make(chan struct{}),
 	}
+	m.oversize = oversize
 	m.replay = newReplayCaches(int64(c.ReplayWindow), c.MaxReplayEntries)
 	if err := m.resolve(); err != nil {
 		return nil, err
@@ -397,7 +399,7 @@ func (m *masquerade) relay(f *fwdFlow) {
 		}
 		f.up.SetReadDeadline(time.Now().Add(wait))
 		n, err := f.up.Read(buf)
-		if isOversize(err) {
+		if m.oversize(err) {
 			m.stats.MasqOversizeDrop.Add(1)
 			continue
 		}

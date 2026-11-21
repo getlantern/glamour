@@ -14,7 +14,9 @@ type Shaper struct {
 	// Role defaults to RolePeer: warren's punched sockets are symmetric.
 	Role   Role
 	Limits ServerLimits
-	// Seed and Clock pin randomness and time in tests.
+	// Seed and Clock pin randomness and time in tests. Clock must be
+	// monotonic (see Env.Clock): a clock that steps back pauses rate
+	// limiters until it passes its previous high.
 	Seed  *[32]byte
 	Clock func() int64
 }
