@@ -1177,6 +1177,7 @@ func TestMasqueradeRejectsNegativeLimits(t *testing.T) {
 	for _, mut := range []func(*MasqueradeConfig){
 		func(c *MasqueradeConfig) { c.MaxReplayEntries = -1 },
 		func(c *MasqueradeConfig) { c.Bandwidth = -1 },
+		func(c *MasqueradeConfig) { c.Bandwidth = 1000 },
 		func(c *MasqueradeConfig) { c.Burst = -1 },
 		func(c *MasqueradeConfig) { c.NewFlowsPerSource = -1 },
 		func(c *MasqueradeConfig) { c.Idle = -time.Second },
@@ -1233,23 +1234,29 @@ func TestUnframedInitialOverrideIgnoresWireCap(t *testing.T) {
 	}
 }
 
-// TestLargeReplyNotStarved: under a byte budget oversubscribed by small
-// replies, a large reply still passes whenever the bucket is out of debt.
+// TestLargeReplyNotStarved: once small replies hold the byte budget in
+// steady debt, a large reply still passes whenever the debt clears.
 func TestLargeReplyNotStarved(t *testing.T) {
 	var bucket tokenBucket
-	const rate = 2048
+	const rate = 1 << 14
 	now := int64(1)
+	for i := 0; i < 200; i++ { // oversubscribe: 1200 B every 50 ms is 24 KB/s
+		bucket.spend(1200, rate, now)
+		now += int64(50 * time.Millisecond)
+	}
+	if bucket.tokens >= 1200 {
+		t.Fatalf("setup: the bucket isn't in steady debt (%v tokens)", bucket.tokens)
+	}
 	passed := false
-	for i := 0; i < 400 && !passed; i++ {
-		bucket.spend(1200, rate, now) // small replies at 2400 B/s, over the rate
-		now += int64(250 * time.Millisecond)
-		passed = bucket.spend(4000, rate, now)
-		now += int64(250 * time.Millisecond)
+	for i := 0; i < 40 && !passed; i++ {
+		bucket.spend(1200, rate, now)
+		now += int64(50 * time.Millisecond)
+		passed = bucket.spend(2000, rate, now)
+		now += int64(50 * time.Millisecond)
 	}
 	if !passed {
-		t.Fatal("a reply larger than the bandwidth never passed")
+		t.Fatal("a large reply starved behind small ones")
 	}
-	// The long-run rate still holds.
 	var b2 tokenBucket
 	sent := 0.0
 	for now := int64(1); now < int64(10*time.Second); now += int64(10 * time.Millisecond) {
@@ -1259,5 +1266,21 @@ func TestLargeReplyNotStarved(t *testing.T) {
 	}
 	if sent > rate*10+rate+1500 {
 		t.Fatalf("sent %v bytes in 10 s at %v B/s", sent, float64(rate))
+	}
+}
+
+func TestBucketClock(t *testing.T) {
+	var b tokenBucket
+	b.spend(100, 1000, 0) // a clock that starts at 0
+	b.spend(950, 1000, 0) // in debt now
+	if b.spend(1, 1000, int64(10*time.Millisecond)) {
+		t.Fatal("debt was wiped because the clock started at 0")
+	}
+	var c tokenBucket
+	c.spend(10, 1000, int64(time.Second))
+	before := c.tokens
+	c.take(0, 1000, 1000, 0) // the clock steps back
+	if c.tokens < before {
+		t.Fatal("a backwards clock step removed tokens")
 	}
 }

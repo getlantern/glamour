@@ -737,7 +737,7 @@ them:
 | Forwarded flows per source /24 (v4) or /56 (v6) | 8 | one prober can't take the table |
 | Idle timeout / hard lifetime | 30 s / 5 min | matches typical HTTP/3 idle timeouts |
 | New forwarded flows per source | 2/s, burst 8 | rate-limits scanning |
-| Forwarded bytes, all flows | 4 Mbit/s each way | masquerade never eats proxy capacity |
+| Forwarded bytes, all flows | 4 Mbit/s each way (deficit budget, at least 16 KiB/s; replies over 2048 bytes dropped) | masquerade never eats proxy capacity |
 
 The inbound checks at startup that `RLIMIT_NOFILE` covers the cap. A full
 table evicts the least recently active forwarded flow, never a served one.

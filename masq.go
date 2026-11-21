@@ -31,8 +31,12 @@ type MasqueradeConfig struct {
 	// prefix (2/s, burst 8).
 	NewFlowsPerSource float64
 	Burst             int
-	// Bandwidth caps forwarded bytes per second in each direction, over all
-	// flows (4 Mbit/s).
+	// Bandwidth is the forwarded bytes per second in each direction, over
+	// all flows (4 Mbit/s; at least 16 KiB/s). It is a deficit budget: a
+	// datagram passes whenever the direction isn't in debt and may push it
+	// into debt, so the long-run rate is exact, a burst is at most one
+	// second's worth plus one datagram, and after a large datagram the
+	// direction pauses for at most capWire/Bandwidth.
 	Bandwidth int
 	// Amplification is k: until a flow proves it can receive at its
 	// address, the relay sends it at most k times the bytes it sent (3).
@@ -84,8 +88,11 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	}
 	// Defaults replace only zero values, so a negative one would survive and
 	// quietly disable forwarding or admission.
-	if c.Bandwidth < 1 || c.Burst < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
-		return c, errors.New("glamour: masquerade bandwidth, burst, replay entries, new-flow rate, idle and lifetime must be positive")
+	if c.Bandwidth < minMasqBandwidth {
+		return c, fmt.Errorf("glamour: masquerade bandwidth must be at least %d bytes/s", minMasqBandwidth)
+	}
+	if c.Burst < 1 || c.MaxReplayEntries < 1 || !(c.NewFlowsPerSource > 0) || c.Idle <= 0 || c.Lifetime <= 0 {
+		return c, errors.New("glamour: masquerade burst, replay entries, new-flow rate, idle and lifetime must be positive")
 	}
 	if c.Resolve == nil {
 		c.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -95,8 +102,14 @@ func (m *MasqueradeConfig) withDefaults() (MasqueradeConfig, error) {
 	return c, nil
 }
 
-// relayBuf is the largest target reply the relay reads.
-const relayBuf = 65535
+// relayBuf reads one byte past the wire cap, so an oversized target reply
+// (no real HTTP/3 site sends one over UDP) is seen and dropped rather than
+// truncated. Bounding replies also bounds the debt one reply can create.
+const relayBuf = capWire + 1
+
+// minMasqBandwidth keeps the pause after one capWire datagram short
+// (about 0.12 s).
+const minMasqBandwidth = 16 << 10
 
 type masquerade struct {
 	cfg    MasqueradeConfig
@@ -123,6 +136,18 @@ type masquerade struct {
 type tokenBucket struct {
 	tokens float64
 	last   int64
+	init   bool
+}
+
+// refill adds what has accrued since the last call, capped at burst. A
+// clock that steps backwards adds nothing rather than removing tokens.
+func (b *tokenBucket) refill(rate, burst float64, now int64) {
+	if !b.init {
+		b.tokens, b.init = burst, true
+	} else if dt := now - b.last; dt > 0 {
+		b.tokens = min(burst, b.tokens+float64(dt)/1e9*rate)
+	}
+	b.last = max(b.last, now)
 }
 
 // spend is the byte budget: a datagram of any size passes whenever the
@@ -130,12 +155,7 @@ type tokenBucket struct {
 // rate. The long-run rate is exactly rate, a burst is at most one second's
 // worth plus one datagram, and no datagram is starved for being large.
 func (b *tokenBucket) spend(n, rate float64, now int64) bool {
-	if b.last == 0 {
-		b.tokens = rate
-	} else {
-		b.tokens = min(rate, b.tokens+float64(now-b.last)/1e9*rate)
-	}
-	b.last = now
+	b.refill(rate, rate, now)
 	if b.tokens < 0 {
 		return false
 	}
@@ -146,12 +166,7 @@ func (b *tokenBucket) spend(n, rate float64, now int64) bool {
 // take is the strict form for counting events (new flows): it never goes
 // into debt.
 func (b *tokenBucket) take(n, rate, burst float64, now int64) bool {
-	if b.last == 0 {
-		b.tokens = burst
-	} else {
-		b.tokens = min(burst, b.tokens+float64(now-b.last)/1e9*rate)
-	}
-	b.last = now
+	b.refill(rate, burst, now)
 	if b.tokens < n {
 		return false
 	}
@@ -378,6 +393,10 @@ func (m *masquerade) relay(f *fwdFlow) {
 				continue
 			}
 			return
+		}
+		if n > capWire {
+			m.stats.MasqBudgetDrop.Add(1)
+			continue
 		}
 		now = m.clock()
 		f.recordIssuedCID(buf[:n])
