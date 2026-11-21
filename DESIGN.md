@@ -707,7 +707,12 @@ sound:
   replay of any packet a client sent, whose tag was never recorded. Every
   tagged prelude's tag is recorded, whichever flow it arrives on, so none
   can be replayed to open another flow. The spec must send a tagged
-  `flow_start` prelude, so every flow has an opener. A client whose
+  `flow_start` prelude, so every flow has an opener.
+- Residual risk: an attacker on the path who captures a client's prelude,
+  drops it before it reaches the server, and replays it from its own
+  address is served, since the server never saw the original. Only binding
+  the tag to the sender's address would stop this, and a client behind NAT
+  doesn't know its public address (§15 q2). A client whose
   opening prelude is lost is forwarded on that socket, and recovers on its
   next one (sing-quic opens a new socket per port hop).
 
@@ -1244,7 +1249,9 @@ secondary metrics and help with diagnosis.
    with random SNI, version negotiation, malformed packets, replays of a
    captured client datagram) against a masquerading VPS and against the target
    directly, and compare reply sizes, timing and close behaviour. The byte
-   budget and the relay's own drops must not show.
+   budget and the relay's own drops must not show. Replay protection
+   (§5.1) covers captured datagrams the server has already seen, but not
+   one an on-path attacker captured and dropped before it arrived.
 3. **Relay latency.** The relay adds the VPS→target RTT to every probe's
    handshake. A prober comparing handshake RTT with ICMP or TCP RTT to the VPS
    can see it. How close must targets be (same provider, same region), and is
