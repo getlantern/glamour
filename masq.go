@@ -143,7 +143,9 @@ type tokenBucket struct {
 }
 
 // refill adds what has accrued since the last call, capped at burst. A
-// clock that steps backwards adds nothing rather than removing tokens.
+// clock that steps backwards adds nothing and refilling pauses until it
+// passes its previous high again, which is safe because Env.Clock is
+// required to be monotonic (the system clock always is).
 func (b *tokenBucket) refill(rate, burst float64, now int64) {
 	if !b.init {
 		b.tokens, b.last, b.init = burst, now, true

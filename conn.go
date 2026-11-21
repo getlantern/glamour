@@ -188,11 +188,16 @@ func (c *Conn) received() {
 
 func (c *Conn) Read(b []byte) (int, error) {
 	if !c.f.p.HasFraming() {
-		n, err := c.c.Read(b)
-		if err == nil {
-			c.received()
+		for {
+			n, err := c.c.Read(b)
+			if isOversize(err) {
+				continue // dropped, as Unix would truncate it, not an error
+			}
+			if err == nil {
+				c.received()
+			}
+			return n, err
 		}
-		return n, err
 	}
 	c.rmu.Lock()
 	defer c.rmu.Unlock()

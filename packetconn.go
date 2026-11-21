@@ -361,6 +361,10 @@ func (c *PacketConn) readPassthrough(b []byte) (int, net.Addr, error) {
 	var err error
 	for {
 		n, addr, err = c.pc.ReadFrom(b)
+		if isOversize(err) {
+			c.stats.Malformed.Add(1) // as Unix would truncate it, not end the loop
+			continue
+		}
 		if err != nil {
 			return n, addr, err
 		}
