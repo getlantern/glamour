@@ -76,7 +76,7 @@ func (p *Program) Explain() string {
 		pmtud = "PMTUD off even with DF"
 	}
 	fmt.Fprintf(&b, "quic:        initial packet size %d, %s\n", h.InitialPacketSize, pmtud)
-	if tr := p.transport; transportString(tr) != "" {
+	if tr := p.transport; tr != (Transport{}) {
 		fmt.Fprintf(&b, "transport:   %s\n", transportString(tr))
 	}
 	for _, n := range p.notes {
@@ -221,10 +221,12 @@ func transportString(t Transport) string {
 			parts[len(parts)-1] += "–" + t.HopIntervalMax.String()
 		}
 	}
-	if len(t.QUICVersions) > 0 {
+	if t.QUICVersions[0] != 0 {
 		var vs []string
 		for _, v := range t.QUICVersions {
-			vs = append(vs, map[uint32]string{quicVersion1: "v1", quicVersion2: "v2"}[v])
+			if v != 0 {
+				vs = append(vs, map[uint32]string{quicVersion1: "v1", quicVersion2: "v2"}[v])
+			}
 		}
 		add("versions=%s", strings.Join(vs, ","))
 	}

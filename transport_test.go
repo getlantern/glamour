@@ -97,15 +97,18 @@ func TestQUICVersionsAndClientPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := p.Transport(false)
-	if !reflect.DeepEqual(tr.QUICVersions, []uint32{quicVersion2, quicVersion1}) || tr.ClientPortMin != 1024 || tr.ClientPortMax != 20000 {
+	if tr.QUICVersions != [2]uint32{quicVersion2, quicVersion1} || tr.ClientPortMin != 1024 || tr.ClientPortMax != 20000 {
 		t.Fatalf("got versions %x, ports %d–%d", tr.QUICVersions, tr.ClientPortMin, tr.ClientPortMax)
 	}
-	tr.QUICVersions[0] = 0
-	if p.Transport(false).QUICVersions[0] != quicVersion2 {
-		t.Fatal("Transport returned the program's own slice")
+	if mustBuiltin(t, "utp-bt").Transport(false).QUICVersions != [2]uint32{} {
+		t.Fatal("an unset versions list should stay zero (keep the deployment's)")
 	}
-	if mustBuiltin(t, "utp-bt").Transport(false).QUICVersions != nil {
-		t.Fatal("an unset versions list should stay nil (keep the deployment's)")
+	if a, b := p.Transport(false), p.Transport(false); a != b {
+		t.Fatal("Transport is no longer comparable or stable")
+	}
+	v1first, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":["v1","v2"]}}}`), CompileOptions{})
+	if len(v1first.Notes()) == 0 || len(p.Notes()) != 0 {
+		t.Fatalf("v1-first should note that censors see v1: %v / %v", v1first.Notes(), p.Notes())
 	}
 	for name, tr := range map[string]string{
 		"unknown version":   `{"quic":{"versions":["v3"]}}`,
@@ -114,6 +117,8 @@ func TestQUICVersionsAndClientPorts(t *testing.T) {
 		"privileged port":   `{"client_ports":[80,2000]}`,
 		"reversed range":    `{"client_ports":[30000,2000]}`,
 		"port too high":     `{"client_ports":[2000,70000]}`,
+		"three ports":       `{"client_ports":[1024,2000,99999]}`,
+		"one port":          `{"client_ports":[1024]}`,
 	} {
 		if _, err := CompileJSON([]byte(`{"shaping":1,"transport":`+tr+`}`), CompileOptions{}); err == nil {
 			t.Errorf("%s: compiled", name)

@@ -969,12 +969,25 @@ keep working. `NewOutbound` compiles the spec, applies `Program.Transport(df)`
 over `ClientOptions` (QUIC options, Brutal rates, BBR profile, hop interval,
 Chrome parrot, QUIC versions), binds its UDP source port within
 `client_ports` when set, and wraps the dialer the way `junkDialer` does today.
-QUIC versions need plumbing below lantern-box: sing-quic's `QUICOptions` has no
-version list, so it needs a field passed to quic-go's `Config.Versions`. The
-inbound must then accept every version a track's spec lists. The sagernet
-quic-go fork the outbound uses should keep upstream's default SNI slicing
-(quic-go v0.52+), which evades the GFW on its own (§4.7); check that the fork's
-patches haven't disabled it. The
+QUIC versions need a small patch below lantern-box: sing-quic's `QUICOptions`
+has no version list, so it needs a field passed to quic-go's `Config.Versions`
+(quic-go opens with the first entry). Servers need nothing. The sagernet fork's
+`SupportedVersions` is `[v1, v2]`, so a stock inbound already accepts v2.
+
+What the stack already does, as of `quic-go v0.61.0-sing-box-mod.7` (Hysteria
+2.6–2.13 ships the same):
+- **SNI slicing** (`sni.go`) is on by default and evades the GFW on its own
+  (§4.7).
+- **Chrome Initial parroting** (`ChromeParrot`) includes Chromium's "chaos
+  protection" (`packet_packer_chaos.go`): CRYPTO data cut into shuffled frames
+  with PING, which also hides quic-go's own Initial fingerprint. sing-quic
+  exposes it, and sing-box 1.14 parses `disable_chrome_parrot`, but `hysteria2x`
+  drops it today.
+- **ECH** is available through sing-box's TLS options.
+
+So the first lantern-box task, before any glamour wiring, is passing through
+the hysteria2 options `NewOutbound` drops (`QUICOptions`, `HopIntervalMax`,
+`BBRProfile`, `DisableChromeParrot`). The
 outbound should also pass through every sing-box hysteria2 option it ignores
 today: `NewOutbound` drops `QUICOptions`, `HopIntervalMax`, `BBRProfile` and
 `DisableChromeParrot`, even though sing-box 1.14 parses them. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
@@ -1356,7 +1369,9 @@ secondary metrics and help with diagnosis.
    will stop doing so as soon as either parser learns v2's salt. Should v2
    tracks keep a v1-capable fallback, and how quickly does the bandit notice
    when v2 stops working?
-10. **Source ports.** Does binding a low client source port collide with
+10. **Client source ports.** Neither Hysteria nor sing-quic can pin the
+    client's source port today (Hysteria's `sockopts` covers interface, fwmark
+    and FD control only). Does binding a low client source port collide with
     anything on Android or iOS (port reuse across hops, VPN-extension
     sockets)? And does it stand out to a censor that sees most QUIC clients on
     ephemeral ports?

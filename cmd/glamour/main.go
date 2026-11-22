@@ -75,6 +75,9 @@ func load(arg string, strict bool) (*glamour.Program, error) {
 		return nil, err
 	}
 	if strict {
+		for _, n := range p.Notes() {
+			fmt.Fprintf(os.Stderr, "%s: note: %s\n", arg, n)
+		}
 		for _, w := range p.Warnings() {
 			fmt.Fprintf(os.Stderr, "%s: warning: %s\n", arg, w)
 		}

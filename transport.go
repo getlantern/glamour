@@ -31,8 +31,11 @@ type TransportSpec struct {
 	// destination port (Zohaib et al., USENIX Security 2025, §3.3), so a low
 	// source range against a high server port exempts the flow; without it an
 	// iOS client (ephemeral ports 49152–65535) is only exempt against port
-	// 65535. The outbound's dialer applies it.
-	ClientPorts *[2]int `json:"client_ports,omitempty"`
+	// 65535. The outbound's dialer applies it. The exemption holds only while
+	// the range's top stays at or below the lowest server port (including
+	// every hop port); keeping it there is the deployer's job, since server
+	// ports are deployment config the spec doesn't see.
+	ClientPorts []int `json:"client_ports,omitempty"`
 	// Server holds knobs only the inbound applies.
 	Server *ServerTransportSpec `json:"server,omitempty"`
 }
@@ -82,9 +85,12 @@ type Transport struct {
 	HopInterval         time.Duration
 	HopIntervalMax      time.Duration
 	ChromeParrot        *bool
-	// QUICVersions are wire codepoints in preference order (nil: keep the
-	// deployment's). ClientPortMin and ClientPortMax are zero when unset.
-	QUICVersions                 []uint32
+	// QUICVersions are wire codepoints in preference order, zero-filled;
+	// all zero means keep the deployment's. Only QUICVersions[0] is what a
+	// censor sees: quic-go opens with the first version. A fixed array keeps
+	// Transport comparable. ClientPortMin and ClientPortMax are zero when
+	// unset.
+	QUICVersions                 [2]uint32
 	ClientPortMin, ClientPortMax int
 
 	IgnoreClientBandwidth *bool
@@ -184,8 +190,10 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 				if seen[code] {
 					errs = append(errs, fmt.Errorf("quic.versions: %q is listed twice", v))
 				}
+				if !seen[code] {
+					out.QUICVersions[len(seen)] = code
+				}
 				seen[code] = true
-				out.QUICVersions = append(out.QUICVersions, code)
 			}
 		}
 	}
@@ -213,11 +221,17 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 	}
 	out.ChromeParrot = cloneBool(t.ChromeParrot)
 	if r := t.ClientPorts; r != nil {
-		// Unprivileged ports only: a client can't bind below 1024 without root.
-		if r[0] < 1024 || r[1] > 65535 || r[0] > r[1] {
+		// A list rather than [2]int: encoding/json silently drops extra array
+		// elements, and two spellings of a spec must not share a hash.
+		switch {
+		case len(r) != 2:
+			errs = append(errs, fmt.Errorf("client_ports: want [low, high], got %d values", len(r)))
+		case r[0] < 1024 || r[1] > 65535 || r[0] > r[1]:
+			// Unprivileged ports only: a client can't bind below 1024 without root.
 			errs = append(errs, fmt.Errorf("client_ports: [%d, %d] must be a range within 1024–65535", r[0], r[1]))
+		default:
+			out.ClientPortMin, out.ClientPortMax = r[0], r[1]
 		}
-		out.ClientPortMin, out.ClientPortMax = r[0], r[1]
 	}
 	if s := t.Server; s != nil {
 		out.IgnoreClientBandwidth = cloneBool(s.IgnoreClientBandwidth)
@@ -239,10 +253,6 @@ func (p *Program) Transport(df bool) Transport {
 	}
 	t.DisablePathMTUDiscovery = t.DisablePathMTUDiscovery || h.DisablePathMTUDiscovery
 	t.ChromeParrot = cloneBool(t.ChromeParrot)
-	t.QUICVersions = append([]uint32(nil), t.QUICVersions...)
-	if len(t.QUICVersions) == 0 {
-		t.QUICVersions = nil
-	}
 	t.IgnoreClientBandwidth = cloneBool(t.IgnoreClientBandwidth)
 	return t
 }

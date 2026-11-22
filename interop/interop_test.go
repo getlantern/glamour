@@ -254,7 +254,7 @@ func preludes(t *testing.T, name string) [][]byte {
 // TestPreludesAgainstStockServer sends each client_only spec's preludes to a
 // stock hysteria2 server. The junk spec must draw no reply
 // (TestStockServerNeverAnswersJunk); the quicprelude default draws Version
-// Negotiation, which is the §4.2 finding.
+// Negotiation, as any QUIC server's would (the §4.2 note).
 func TestPreludesAgainstStockServer(t *testing.T) {
 	sc := udp(t)
 	srv, err := hy2.Serve(context.Background(), sc, key("server"), hy2.Options{Obfs: hy2.ObfsNone, Password: "pw"}, echo)

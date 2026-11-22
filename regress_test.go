@@ -1193,27 +1193,27 @@ func TestMasqueradeRejectsNegativeLimits(t *testing.T) {
 	}
 }
 
-func TestLongHeaderWarningCoversRandomContent(t *testing.T) {
+func TestLongHeaderNoteCoversRandomContent(t *testing.T) {
 	big, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}}}]}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(big.Notes()) == 0 {
-		t.Fatal("1250-byte random preludes can set the long-header bit, but no warning")
+		t.Fatal("1250-byte random preludes can set the long-header bit, but no note")
 	}
 	cleared, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}},"set":[{"byte":0,"and":127}]}]}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(cleared.Notes()) != 0 {
-		t.Fatalf("an edit clearing the bit still warned: %v", cleared.Notes())
+		t.Fatalf("an edit clearing the bit still noted: %v", cleared.Notes())
 	}
 	small, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_wire":1000},"prelude":[{"when":"client_hello","size":"match_next","size_fallback":900,"content":{"random":{}}}]}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(small.Notes()) != 0 {
-		t.Fatalf("match_next under a 1000-byte wire cap can't reach 1200 bytes, yet warned: %v", small.Notes())
+		t.Fatalf("match_next under a 1000-byte wire cap can't reach 1200 bytes, yet noted: %v", small.Notes())
 	}
 }
 

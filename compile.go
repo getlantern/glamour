@@ -1440,6 +1440,11 @@ func (p *Program) warn() {
 	if p.class != ClientOnly {
 		return
 	}
+	// The censors match QUIC v1 in the Initial, which is the first version
+	// listed; v2 further down the list is never what they see.
+	if v := p.transport.QUICVersions; v[0] == quicVersion1 && v[1] == quicVersion2 {
+		p.notes = append(p.notes, "transport.quic.versions lists v1 first, so every connection opens with a v1 Initial that the GFW and TSPU can read; put v2 first to evade their SNI filters (§4.7)")
+	}
 	// A note, not a warning: any real HTTP/3 server answers an unknown
 	// version the same way, so the reply doesn't single out hysteria2, and
 	// the version-negotiation trick is a documented working circumvention
