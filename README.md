@@ -29,8 +29,10 @@ opts.Shaper = &glamour.Shaper{Program: prog}
 
 Specs can also carry every hysteria2 and QUIC knob (windows, idle timeout,
 keepalive, initial packet size, Brutal rates, BBR profile, hop interval,
-Chrome parrot) in a `transport` section (§3.3), so tuning a track needs no
-client release. `prog.Transport(df)` returns the values to apply over
+Chrome parrot, QUIC versions, client source ports) in a `transport` section
+(§3.3), so tuning a track needs no client release. §4.7 summarises what the
+GFW and Russia's TSPU measurably do to QUIC, and which specs and knobs evade
+each. `prog.Transport(df)` returns the values to apply over
 hysteria2's `ClientOptions`/`ServiceOptions`.
 
 If a spec fails to compile, the outbound should be built dead

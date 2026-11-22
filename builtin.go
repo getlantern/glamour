@@ -76,8 +76,11 @@ func (p *Program) Explain() string {
 		pmtud = "PMTUD off even with DF"
 	}
 	fmt.Fprintf(&b, "quic:        initial packet size %d, %s\n", h.InitialPacketSize, pmtud)
-	if tr := p.transport; tr != (Transport{}) {
+	if tr := p.transport; transportString(tr) != "" {
 		fmt.Fprintf(&b, "transport:   %s\n", transportString(tr))
+	}
+	for _, n := range p.notes {
+		fmt.Fprintf(&b, "note:        %s\n", n)
 	}
 	for _, w := range p.warnings {
 		fmt.Fprintf(&b, "warning:     %s\n", w)
@@ -217,6 +220,16 @@ func transportString(t Transport) string {
 		if t.HopIntervalMax != 0 {
 			parts[len(parts)-1] += "–" + t.HopIntervalMax.String()
 		}
+	}
+	if len(t.QUICVersions) > 0 {
+		var vs []string
+		for _, v := range t.QUICVersions {
+			vs = append(vs, map[uint32]string{quicVersion1: "v1", quicVersion2: "v2"}[v])
+		}
+		add("versions=%s", strings.Join(vs, ","))
+	}
+	if t.ClientPortMin != 0 {
+		add("client_ports=%d–%d", t.ClientPortMin, t.ClientPortMax)
 	}
 	if t.ChromeParrot != nil {
 		add("chrome_parrot=%v", *t.ChromeParrot)

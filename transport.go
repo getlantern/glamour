@@ -26,6 +26,13 @@ type TransportSpec struct {
 	// ChromeParrot makes the client's QUIC transport parameters mimic
 	// Chrome's.
 	ChromeParrot *bool `json:"chrome_parrot,omitempty"`
+	// ClientPorts is the range [low, high] the client binds its UDP source
+	// port in. The GFW skips flows whose source port is at most the
+	// destination port (Zohaib et al., USENIX Security 2025, §3.3), so a low
+	// source range against a high server port exempts the flow; without it an
+	// iOS client (ephemeral ports 49152–65535) is only exempt against port
+	// 65535. The outbound's dialer applies it.
+	ClientPorts *[2]int `json:"client_ports,omitempty"`
 	// Server holds knobs only the inbound applies.
 	Server *ServerTransportSpec `json:"server,omitempty"`
 }
@@ -38,7 +45,13 @@ type QUICSpec struct {
 	KeepAlivePeriodMS       *int    `json:"keep_alive_period_ms,omitempty"`
 	StreamReceiveWindow     *uint64 `json:"stream_receive_window,omitempty"`
 	ConnectionReceiveWindow *uint64 `json:"connection_receive_window,omitempty"`
-	MaxConcurrentStreams    *int    `json:"max_concurrent_streams,omitempty"`
+	// Versions lists the QUIC versions to offer, most preferred first: "v1"
+	// (RFC 9000) and "v2" (RFC 9369). Both the GFW and Russia's TSPU match
+	// only QUIC v1's plaintext version bytes, so v2 evades their SNI filters
+	// (Zohaib et al. §3.6; Heitmann et al., FOCI 2026, §3). The server must
+	// accept every version listed.
+	Versions             []string `json:"versions,omitempty"`
+	MaxConcurrentStreams *int     `json:"max_concurrent_streams,omitempty"`
 }
 
 // ServerTransportSpec holds inbound-only knobs.
@@ -69,6 +82,10 @@ type Transport struct {
 	HopInterval         time.Duration
 	HopIntervalMax      time.Duration
 	ChromeParrot        *bool
+	// QUICVersions are wire codepoints in preference order (nil: keep the
+	// deployment's). ClientPortMin and ClientPortMax are zero when unset.
+	QUICVersions                 []uint32
+	ClientPortMin, ClientPortMax int
 
 	IgnoreClientBandwidth *bool
 	UDPTimeout            time.Duration
@@ -153,6 +170,24 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 			errs = append(errs, errors.New("quic.stream_receive_window exceeds connection_receive_window"))
 		}
 		out.MaxConcurrentStreams = try("quic.max_concurrent_streams", q.MaxConcurrentStreams, 1, maxConcurrentStreams)
+		if q.Versions != nil {
+			if len(q.Versions) == 0 {
+				errs = append(errs, errors.New("quic.versions: list at least one version"))
+			}
+			seen := map[uint32]bool{}
+			for _, v := range q.Versions {
+				code, ok := map[string]uint32{"v1": quicVersion1, "v2": quicVersion2}[v]
+				if !ok {
+					errs = append(errs, fmt.Errorf("quic.versions: %q is not v1 or v2", v))
+					continue
+				}
+				if seen[code] {
+					errs = append(errs, fmt.Errorf("quic.versions: %q is listed twice", v))
+				}
+				seen[code] = true
+				out.QUICVersions = append(out.QUICVersions, code)
+			}
+		}
 	}
 	if t.UpMbps != nil {
 		out.SendSet = true
@@ -177,6 +212,13 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 		errs = append(errs, errors.New("hop_interval_max_ms needs hop_interval_ms"))
 	}
 	out.ChromeParrot = cloneBool(t.ChromeParrot)
+	if r := t.ClientPorts; r != nil {
+		// Unprivileged ports only: a client can't bind below 1024 without root.
+		if r[0] < 1024 || r[1] > 65535 || r[0] > r[1] {
+			errs = append(errs, fmt.Errorf("client_ports: [%d, %d] must be a range within 1024–65535", r[0], r[1]))
+		}
+		out.ClientPortMin, out.ClientPortMax = r[0], r[1]
+	}
 	if s := t.Server; s != nil {
 		out.IgnoreClientBandwidth = cloneBool(s.IgnoreClientBandwidth)
 		out.UDPTimeout = ms(try("server.udp_timeout_ms", s.UDPTimeoutMS, 1000, maxUDPTimeoutMS))
@@ -197,6 +239,10 @@ func (p *Program) Transport(df bool) Transport {
 	}
 	t.DisablePathMTUDiscovery = t.DisablePathMTUDiscovery || h.DisablePathMTUDiscovery
 	t.ChromeParrot = cloneBool(t.ChromeParrot)
+	t.QUICVersions = append([]uint32(nil), t.QUICVersions...)
+	if len(t.QUICVersions) == 0 {
+		t.QUICVersions = nil
+	}
 	t.IgnoreClientBandwidth = cloneBool(t.IgnoreClientBandwidth)
 	return t
 }

@@ -1,6 +1,7 @@
 package glamour
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func TestTransport(t *testing.T) {
 		t.Fatalf("tri-state bools wrong: %+v", tr)
 	}
 	tr.ChromeParrot, tr.IgnoreClientBandwidth = nil, nil
-	if tr != want {
+	if !reflect.DeepEqual(tr, want) {
 		t.Fatalf("got  %+v\nwant %+v", tr, want)
 	}
 }
@@ -87,5 +88,35 @@ func TestTransportInHash(t *testing.T) {
 	b, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"up_mbps":20}}`), CompileOptions{})
 	if a.Hash() == b.Hash() {
 		t.Fatal("different transport knobs share a hash")
+	}
+}
+
+func TestQUICVersionsAndClientPorts(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":["v2","v1"]},"client_ports":[1024,20000]}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := p.Transport(false)
+	if !reflect.DeepEqual(tr.QUICVersions, []uint32{quicVersion2, quicVersion1}) || tr.ClientPortMin != 1024 || tr.ClientPortMax != 20000 {
+		t.Fatalf("got versions %x, ports %d–%d", tr.QUICVersions, tr.ClientPortMin, tr.ClientPortMax)
+	}
+	tr.QUICVersions[0] = 0
+	if p.Transport(false).QUICVersions[0] != quicVersion2 {
+		t.Fatal("Transport returned the program's own slice")
+	}
+	if mustBuiltin(t, "utp-bt").Transport(false).QUICVersions != nil {
+		t.Fatal("an unset versions list should stay nil (keep the deployment's)")
+	}
+	for name, tr := range map[string]string{
+		"unknown version":   `{"quic":{"versions":["v3"]}}`,
+		"duplicate version": `{"quic":{"versions":["v1","v1"]}}`,
+		"empty versions":    `{"quic":{"versions":[]}}`,
+		"privileged port":   `{"client_ports":[80,2000]}`,
+		"reversed range":    `{"client_ports":[30000,2000]}`,
+		"port too high":     `{"client_ports":[2000,70000]}`,
+	} {
+		if _, err := CompileJSON([]byte(`{"shaping":1,"transport":`+tr+`}`), CompileOptions{}); err == nil {
+			t.Errorf("%s: compiled", name)
+		}
 	}
 }
