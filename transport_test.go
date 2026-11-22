@@ -1,0 +1,91 @@
+package glamour
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTransport(t *testing.T) {
+	js := `{"shaping":1,"transport":{
+		"quic":{"initial_packet_size":1220,"disable_path_mtu_discovery":true,"idle_timeout_ms":30000,
+		        "keep_alive_period_ms":10000,"stream_receive_window":1048576,"connection_receive_window":2621440,
+		        "max_concurrent_streams":64},
+		"up_mbps":20,"down_mbps":100,"bbr_profile":"conservative",
+		"hop_interval_ms":30000,"hop_interval_max_ms":60000,"chrome_parrot":false,
+		"server":{"ignore_client_bandwidth":true,"udp_timeout_ms":60000}}}`
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := p.Transport(true)
+	want := Transport{
+		InitialPacketSize: 1220, DisablePathMTUDiscovery: true,
+		IdleTimeout: 30 * time.Second, KeepAlivePeriod: 10 * time.Second,
+		StreamReceiveWindow: 1 << 20, ConnectionReceiveWindow: 5 << 19, MaxConcurrentStreams: 64,
+		SendBPS: 20 * bytesPerMbps, ReceiveBPS: 100 * bytesPerMbps, SendSet: true, ReceiveSet: true,
+		BBRProfile: "conservative", HopInterval: 30 * time.Second, HopIntervalMax: time.Minute,
+		UDPTimeout: time.Minute,
+	}
+	if tr.ChromeParrot == nil || *tr.ChromeParrot || tr.IgnoreClientBandwidth == nil || !*tr.IgnoreClientBandwidth {
+		t.Fatalf("tri-state bools wrong: %+v", tr)
+	}
+	tr.ChromeParrot, tr.IgnoreClientBandwidth = nil, nil
+	if tr != want {
+		t.Fatalf("got  %+v\nwant %+v", tr, want)
+	}
+}
+
+// TestTransportDefaults: a spec without transport fills only what the
+// overhead dictates, and never enables PMTUD without Don't Fragment.
+func TestTransportDefaults(t *testing.T) {
+	p := mustBuiltin(t, "utp-bt")
+	tr := p.Transport(false)
+	if tr.InitialPacketSize != 1212 || !tr.DisablePathMTUDiscovery || tr.SendSet || tr.ReceiveSet || tr.IdleTimeout != 0 {
+		t.Fatalf("defaults %+v", tr)
+	}
+	js := `{"shaping":1,"transport":{"quic":{"disable_path_mtu_discovery":false}}}`
+	q, _ := CompileJSON([]byte(js), CompileOptions{})
+	if !q.Transport(false).DisablePathMTUDiscovery || q.Transport(true).DisablePathMTUDiscovery {
+		t.Fatal("PMTUD must follow Don't Fragment")
+	}
+}
+
+func TestTransportRejects(t *testing.T) {
+	cases := map[string]string{
+		"packet too small":     `{"quic":{"initial_packet_size":1100}}`,
+		"packet over overhead": `{"quic":{"initial_packet_size":1452}}`,
+		"window too big":       `{"quic":{"stream_receive_window":67108864}}`,
+		"stream over conn":     `{"quic":{"stream_receive_window":2097152,"connection_receive_window":1048576}}`,
+		"keepalive too fast":   `{"quic":{"keep_alive_period_ms":100}}`,
+		"keepalive past idle":  `{"quic":{"idle_timeout_ms":10000,"keep_alive_period_ms":10000}}`,
+		"mbps too high":        `{"up_mbps":100000}`,
+		"bad bbr":              `{"bbr_profile":"turbo"}`,
+		"hop too fast":         `{"hop_interval_ms":100}`,
+		"hop max below min":    `{"hop_interval_ms":30000,"hop_interval_max_ms":10000}`,
+		"hop max alone":        `{"hop_interval_max_ms":10000}`,
+		"unknown knob":         `{"quic":{"congestion":"cubic"}}`,
+	}
+	for name, tr := range cases {
+		// A 20-byte framing so the overhead-dependent size bound applies.
+		js := `{"shaping":1,"key":{"kdf":"hkdf-sha256"},"framing":{"stages":[{"header":[{"name":"n","bytes":8,"kind":"counter"},{"bytes":4,"kind":"random"},{"bytes":8,"kind":"random"}]},{"cipher":"aes-256-ctr","iv":{"header_bytes":[0,8],"block_counter":4}}]},"transport":` + tr + `}`
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+			t.Errorf("%s: compiled", name)
+		}
+	}
+	// Over 1232 with the overhead compiles, with a warning.
+	js := `{"shaping":1,"transport":{"quic":{"initial_packet_size":1350}}}`
+	p, err := CompileJSON([]byte(js), CompileOptions{})
+	if err != nil || len(p.Warnings()) == 0 || !strings.Contains(p.Warnings()[0], "1232") {
+		t.Fatalf("want a 1232-byte warning: %v %v", err, p.Warnings())
+	}
+}
+
+// TestTransportInHash: transport knobs are part of the arm identity.
+func TestTransportInHash(t *testing.T) {
+	a, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"up_mbps":10}}`), CompileOptions{})
+	b, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"up_mbps":20}}`), CompileOptions{})
+	if a.Hash() == b.Hash() {
+		t.Fatal("different transport knobs share a hash")
+	}
+}

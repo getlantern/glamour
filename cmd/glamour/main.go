@@ -1,0 +1,93 @@
+// Command glamour inspects shaping specs.
+//
+//	glamour explain <spec.json | builtin:NAME>   properties and compiled ops
+//	glamour check   <spec.json | builtin:NAME>...  compile; non-zero exit on error
+//	glamour hash    <spec.json | builtin:NAME>   the bandit arm ID
+//	glamour list                                 built-in specs
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/getlantern/glamour"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	switch cmd {
+	case "list":
+		for _, n := range glamour.BuiltinNames() {
+			fmt.Println(n)
+		}
+	case "explain", "hash":
+		if len(args) != 1 {
+			usage()
+		}
+		p, err := load(args[0], false)
+		if err != nil {
+			fail(err)
+		}
+		if cmd == "hash" {
+			fmt.Println(p.HashHex())
+		} else {
+			fmt.Print(p.Explain())
+		}
+	case "check":
+		if len(args) == 0 {
+			usage()
+		}
+		bad := false
+		for _, a := range args {
+			p, err := load(a, true)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				bad = true
+				continue
+			}
+			fmt.Printf("%s: ok (%s, %s, overhead %d, level %d)\n", a, p.Class(), p.Outer(), p.MaxOverhead(), p.Level())
+		}
+		if bad {
+			os.Exit(1)
+		}
+	default:
+		usage()
+	}
+}
+
+func load(arg string, strict bool) (*glamour.Program, error) {
+	var b []byte
+	var err error
+	if name, ok := strings.CutPrefix(arg, "builtin:"); ok {
+		b, err = glamour.BuiltinJSON(name)
+	} else {
+		b, err = os.ReadFile(arg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	p, err := glamour.CompileJSON(b, glamour.CompileOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if strict {
+		for _, w := range p.Warnings() {
+			fmt.Fprintf(os.Stderr, "%s: warning: %s\n", arg, w)
+		}
+	}
+	return p, nil
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: glamour explain|check|hash <spec.json | builtin:NAME> | glamour list")
+	os.Exit(2)
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(1)
+}

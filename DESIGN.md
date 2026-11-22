@@ -1,7 +1,9 @@
 # glamour: declarative packet shaping for QUIC transports
 
-Status: design draft, nothing built. Audience: Lantern engineers working on
-lantern-box, lantern-cloud, radiance and warren.
+Status: the engine is implemented in this module (phases 1–2 and the
+phase 3 peer table and masquerade forwarder); see "Implementation notes"
+below. Audience: Lantern engineers working on lantern-box, lantern-cloud,
+radiance and warren.
 
 ## 1. Summary
 
@@ -42,6 +44,44 @@ That is the main reason to prefer a declarative spec over WASM (WATER) or a
 general bytecode VM (§12). Datagrams that fail authentication on a server are
 forwarded to a configured masquerade site when there is one, so active probes
 see a real server's replies (§5.1).
+
+## Implementation notes
+
+The module follows this document, with these decisions made while building
+it:
+
+- **Wire layout.** A `cipher` stage must be the outermost stage, and it
+  encrypts every byte after the header of the stage just before it. That
+  header stays in cleartext and is the only place `message`, `conn_id`,
+  `echo`, `echo_delta` and `tag` fields may appear. This one rule gives
+  Salamander, utpshape, Gecko and the DTLS example their real layouts.
+- **`tag`** is SipHash-2-4 over the finished wire datagram minus the tag
+  bytes (encrypt-then-MAC). Its key, and the `iv.pad: "key"` bytes, come
+  from HKDF-SHA256 over the spec's derived key.
+- **`fragment`** must be the innermost stage.
+- **IV syntax.** `pad` and `block_counter` live inside `iv`, and
+  `header_bytes` takes one range or a list of them (§4.6 updated to match).
+- **Per-peer state** is capped at 4 counter fields and 4 echoed fields, so
+  `peerState` stays a fixed 112 bytes.
+- **Padding cap.** A padded datagram never exceeds the largest inner datagram
+  sent to that peer plus the overhead, nor 1232 bytes without Don't Fragment
+  (§6). This is enforced at run time.
+- **AES-CTR** is allocation-free and as fast as `crypto/cipher`'s. When the
+  IV ends in a 4-byte block counter, blocks 0–1 are computed directly and a
+  reused AES-GCM generates the rest of the keystream (GCM's encryption is CTR
+  starting at counter 2).
+- **Preludes** run only for `RoleClient`. `RolePeer` takes initiator or
+  responder from who writes first, as utpshape does. A simultaneous open
+  keeps the lower `conn_id`.
+- **Transport knobs** (§3.3) are validated and returned by
+  `Program.Transport`; applying them is the outbound's and inbound's job.
+- **Replay protection** for masquerade (§5.1): fresh timestamps and a replay
+  cache. Version Negotiation packets never count as the target issuing a
+  connection ID, since VN echoes the client's own ID.
+- **Not here:** the lantern-box inbound and outbound, lantern-cloud and
+  radiance changes (§8), the sing-quic VN option, SO_REUSEPORT sharding, the
+  quic-go hook (§9.3), and the tshark harness (tshark is not installed on the
+  development machine).
 
 ## Handoff: starting the glamour work
 
@@ -156,6 +196,7 @@ A spec is one JSON object. Top-level keys:
   "prelude": [ /* injection rules, §3.1 */ ],
   "framing": { "stages": [ /* inner → outer, §3.2 */ ] },
   "limits":  { /* optional, may only tighten the built-in caps in §5 */ },
+  "transport": { /* optional hysteria2 and QUIC knobs, §3.3 */ },
   "expect":  { "overhead": 20, "class": "engine" }   // optional, checked by the compiler
 }
 ```
@@ -308,6 +349,46 @@ define the control datagrams and a tiny state machine with no loops. The
 `responder` list maps a received message to at most one reply. That rule is the
 basis of the no-amplification guarantee in §5.
 
+### 3.3 Transport knobs
+
+`transport` carries every knob hysteria2 and its QUIC stack expose (sing-quic
+`ClientOptions`, `ServiceOptions` and `QUICOptions`). They belong in the spec
+for three reasons:
+
+- They become part of the arm hash, so the bandit can mutate them with the
+  same JSON-pointer edits it uses for shaping.
+- They reach clients through the flat `shaping` key with no client code.
+- Anything added after clients ship would need a capability-level bump, and
+  so new client code. Level 1 covers all of them.
+
+```jsonc
+"transport": {
+  "quic": {
+    "initial_packet_size": 1220,           // 1200 to 1452 − overhead; warns above 1232 − overhead
+    "disable_path_mtu_discovery": false,   // PMTUD still stays off without Don't Fragment (§6)
+    "idle_timeout_ms": 30000,              // 4 s to 10 min
+    "keep_alive_period_ms": 10000,         // ≥ 1 s (battery), shorter than the idle timeout
+    "stream_receive_window": 1048576,      // 16 KiB to 8 MiB
+    "connection_receive_window": 2621440,  // 16 KiB to 20 MiB, ≥ the stream window
+    "max_concurrent_streams": 64           // 1 to 1024
+  },
+  "up_mbps": 20, "down_mbps": 100,         // Brutal rates, each direction independent; 0 means BBR
+  "bbr_profile": "conservative",           // standard | conservative | aggressive
+  "hop_interval_ms": 30000,                // port hopping, fixed or random in [min, max];
+  "hop_interval_max_ms": 60000,            //   the ports themselves are deployment config
+  "chrome_parrot": true,                   // QUIC transport parameters mimic Chrome's
+  "server": { "ignore_client_bandwidth": true, "udp_timeout_ms": 60000 }  // inbound only
+}
+```
+
+Every field is optional. An unset field leaves the deployment's value (the
+sing-box JSON in `clientOpts`/`serverOpts`) alone; a set field overrides it,
+because the spec is the arm's identity. `Program.Transport(df)` returns the
+effective values, with the initial packet size and PMTUD setting always
+filled in from §6. The receive-window caps are hysteria2's own defaults,
+which an iOS network extension can only just afford (§10); a client may
+clamp further.
+
 ## 4. The five existing mechanisms as specs
 
 ### 4.1 `pre_initial_junk`
@@ -351,8 +432,10 @@ on a flow that was meant to open with unparseable bytes. The compiler should
 warn whenever a `client_only` spec emits a long-header prelude of 1200 bytes or
 more. To use this default anyway, there are two ways out:
 
-- Run the server as an `engine` inbound, which drops preludes before quic-go
-  sees them.
+- Run the server as a glamour inbound (`WrapPacketConn`) with the same spec.
+  For a `client_only` spec it passes datagrams through to quic-go, but it
+  drops long-header datagrams of any version other than QUIC v1 or v2, so
+  quic-go never sends Version Negotiation.
 - Get sing-quic to set `DisableVersionNegotiationPackets` for us (§8.2).
 
 Outline's measurements found the technique effective. The issue is the reply
@@ -372,8 +455,8 @@ from the server, not the prelude itself.
 }
 ```
 
-The output is byte-identical to `SalamanderPacketConn`, and a golden test
-checks this. There is one deliberate difference. Salamander passes datagrams
+The wire format is Salamander's, and `interop/` checks both directions
+against `SalamanderPacketConn`. There is one deliberate difference. Salamander passes datagrams
 of 8 bytes or fewer up to QUIC untouched (`salamander.go`, `n <= saltLen`),
 while glamour drops them. In production, stock-compatible tracks should keep
 using sing-quic's native `obfs`, because it already has a vectorised write
@@ -447,9 +530,10 @@ stages, exactly as in `GeckoPacketConn.WriteTo`. The bandit can now vary
 }
 ```
 
-With a fixed seed and clock, this must produce bytes identical to
-`utpshape.Conn`. It must also pass `TestBEP29Conversation`,
-`TestSurvivesLostSyn` and `TestWiresharkSeesUTP` unchanged. `adopt_on: data`
+`interop/` checks that it interoperates with `utpshape.Conn` in both roles,
+including after a lost SYN, and `TestUTPHeaderSemantics` checks the fields'
+meaning across a conversation. utpshape draws its IDs and clock internally,
+so byte-identical vectors aren't possible. `adopt_on: data`
 is utpshape's recovery path when a SYN is lost.
 
 This spec has no `tag`, so any structurally valid SYN draws a STATE: fine for
@@ -484,7 +568,7 @@ keepalive, and frames QUIC as DTLS 1.2 `application_data` records:
         { "name": "seq",     "bytes": 6, "kind": "counter", "start": "random", "advance": "on_send" },
         { "name": "len",     "bytes": 2, "kind": "length", "of": "payload" }
     ]},
-    { "cipher": "aes-256-ctr", "iv": { "header_bytes": [3, 11] }, "iv_pad": "key", "block_counter": 4 }
+    { "cipher": "aes-256-ctr", "iv": { "header_bytes": [3, 11], "pad": "key", "block_counter": 4 } }
   ]},
   "expect": { "overhead": 15, "class": "engine" }
 }
@@ -586,10 +670,12 @@ the datagram layer: glamour forwards before QUIC sees anything, so the prober
 completes a handshake with the real site and gets its certificate.
 
 **Classification.** The server keeps a flow table keyed by the client's
-address and port. The first datagram of an unknown flow goes through the
-compiled spec's decode path: `const` fields, lengths, message dispatch and the
-`tag`. If it decodes, the flow is pinned to **serve** and handed to the peer
-table. If it doesn't, the flow is pinned to **forward**. A flow is classified
+address and port. A new flow is pinned to **serve** only by a fresh tagged
+`flow_start` prelude (an opener): its `const` fields, length and `tag` check
+out, its timestamp is within the replay window, and its tag hasn't been seen
+(see the rules below). Anything else from an unknown address, including a framed
+datagram that decodes, pins the flow to **forward**, because it could be a
+replay of a packet some client sent. A flow is classified
 once. A forwarded flow is never promoted to served when a valid datagram later
 arrives on it, and a served flow is never demoted; it is dropped and
 re-classified only after its idle timeout. Switching mid-flow would let a
@@ -605,6 +691,37 @@ sound:
   random-content prelude can't be told from a probe, and as the first datagram
   it would pin the client's own flow to forward. Specs with untagged preludes
   can't be used with masquerade.
+- Every datagram that can open a flow (the outermost header, and each tagged
+  prelude) must carry a unix-epoch `timestamp` (s or ms, at least 32 bits).
+  Otherwise a prober could capture a client's opening datagram, replay it
+  from its own address, be served, and so tell the server from the site it
+  imitates. A new flow's first datagram is served only if its timestamp is
+  within `replay_window` (default 2 min) of the server's clock and its tag is
+  not in a replay cache. The cache keeps two generations of 2 × window and is
+  capped (65,536 tags by default). A replayed, stale or over-cap datagram
+  pins its flow to forward. The timestamp must take at least a century to
+  wrap (seconds with 32 bits, milliseconds with 42), or a captured opener
+  would look fresh again once the cache had forgotten it.
+- Under masquerade, only a fresh opener opens a flow. A framed datagram or
+  a non-opener prelude from an unknown address is forwarded, because it
+  could be a replay of a packet some client sent, whose tag was never
+  recorded. Every opener's tag is recorded, including extra openers on a
+  served flow, so none can be replayed. Non-opener preludes never admit a
+  flow, so they need no record and can't crowd openers out of the cache.
+  The spec must send an opener at every flow start, and every opener
+  template must differ from every non-opener template in some `const` bit,
+  so the server can tell them apart.
+- A served client evicted from a full peer table, or idle past `PeerIdle`,
+  is served again on its next authenticated datagram rather than forwarded.
+  Re-admission is by address, which is safe: a prober spoofing that address
+  sends any replies to the real client, not to itself.
+- Residual risk: an attacker on the path who captures a client's prelude,
+  drops it before it reaches the server, and replays it from its own
+  address is served, since the server never saw the original. Only binding
+  the tag to the sender's address would stop this, and a client behind NAT
+  doesn't know its public address (§15 q2). A client whose
+  opening prelude is lost is forwarded on that socket, and recovers on its
+  next one (sing-quic opens a new socket per port hop).
 
 **Data path.** Each forwarded flow gets its own connected UDP socket to the
 target, from an ephemeral port. The kernel demuxes the target's replies per
@@ -620,7 +737,7 @@ them:
 | Forwarded flows per source /24 (v4) or /56 (v6) | 8 | one prober can't take the table |
 | Idle timeout / hard lifetime | 30 s / 5 min | matches typical HTTP/3 idle timeouts |
 | New forwarded flows per source | 2/s, burst 8 | rate-limits scanning |
-| Forwarded bytes, all flows | 4 Mbit/s each way | masquerade never eats proxy capacity |
+| Forwarded bytes, all flows | 4 Mbit/s each way (deficit budget, at least 16 KiB/s; replies over 2048 bytes dropped) | masquerade never eats proxy capacity |
 
 The inbound checks at startup that `RLIMIT_NOFILE` covers the cap. A full
 table evicts the least recently active forwarded flow, never a served one.
@@ -684,9 +801,12 @@ matching exemption in `hy2`'s validation.
 
 `Program.QUICHints()` sets the sing-quic `QUICOptions`:
 
-- `InitialPacketSize` = clamp(1232 − O, 1200, 1452 − O). This generalizes the
+- `InitialPacketSize` = clamp(1232 − O, 1200, 1452 − O), and for specs with
+  framing at most the wire cap less O. This generalizes the
   hard-coded 1200 in `transport/hy2/hy2.go`.
-- `DisablePathMTUDiscovery` = !DF. When the engine wraps a socket, it sets
+- `DisablePathMTUDiscovery` = !DF, or, for specs with framing, the wire cap
+  less O can't carry quic-go's 1452-byte probes (a probe would then fail
+  fatally, not as loss). Unframed QUIC packets aren't held to the wire cap. When the engine wraps a socket, it sets
   Don't-Fragment on the socket underneath, the way utpshape's `df_*.go` files
   do. On the client the socket comes from sing-box's dialer, so the engine finds
   the `*net.UDPConn` by unwrapping with `N.Upstream`/`common.Cast`.
@@ -790,9 +910,12 @@ Shaping *ShapingOptions `json:"shaping,omitempty"` // {"spec": {...}, "key": "<b
 ```
 
 `pre_initial_junk: true` becomes sugar for the §4.1 spec, so existing configs
-keep working. `NewOutbound` compiles the spec, applies `QUICHints` to
-`ClientOptions.QUICOptions`, and wraps the dialer the way `junkDialer` does
-today. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
+keep working. `NewOutbound` compiles the spec, applies `Program.Transport(df)`
+over `ClientOptions` (QUIC options, Brutal rates, BBR profile, hop interval,
+Chrome parrot), and wraps the dialer the way `junkDialer` does today. The
+outbound should also pass through every sing-box hysteria2 option it ignores
+today: `NewOutbound` drops `QUICOptions`, `HopIntervalMax`, `BBRProfile` and
+`DisableChromeParrot`, even though sing-box 1.14 parses them. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
 unchanged, because sing-quic calls the dialer once per hop.
 
 ### 8.2 Server: new lantern-box `hysteria2x` inbound
@@ -1056,11 +1179,14 @@ instead of `UTP{}`; nothing else in `transport/hy2` changes. P2P has its own nee
 
 ## 13. Testing
 
-- **Golden equivalence:**
+- **Equivalence:**
   - utpshape spec vs `utpshape.Conn`, Salamander spec vs
-    `SalamanderPacketConn`, Gecko spec vs `GeckoPacketConn`: byte-identical
-    with a pinned seed and clock, and interop in both directions against the
-    stock implementations.
+    `SalamanderPacketConn`, Gecko spec vs `GeckoPacketConn`: interop in both
+    directions against the stock implementations (`interop/`). Byte-identical
+    golden vectors are not possible, because the stock implementations draw
+    randomness and time internally. `TestUTPHeaderSemantics` checks the uTP
+    fields' meaning instead: sequence numbers, acks, connection IDs and
+    timestamp differences.
   - junk spec: `TestStockServerNeverAnswersJunk`.
   - quicprelude spec: outline-sdk's `mayCarryClientHello` vectors.
 - **Properties** over the spec corpus and over specs generated from the
@@ -1133,7 +1259,9 @@ secondary metrics and help with diagnosis.
    with random SNI, version negotiation, malformed packets, replays of a
    captured client datagram) against a masquerading VPS and against the target
    directly, and compare reply sizes, timing and close behaviour. The byte
-   budget and the relay's own drops must not show.
+   budget and the relay's own drops must not show. Replay protection
+   (§5.1) covers captured datagrams the server has already seen, but not
+   one an on-path attacker captured and dropped before it arrived.
 3. **Relay latency.** The relay adds the VPS→target RTT to every probe's
    handshake. A prober comparing handshake RTT with ICMP or TCP RTT to the VPS
    can see it. How close must targets be (same provider, same region), and is
