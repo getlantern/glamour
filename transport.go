@@ -27,14 +27,17 @@ type TransportSpec struct {
 	// Chrome's.
 	ChromeParrot *bool `json:"chrome_parrot,omitempty"`
 	// ClientPorts is the range [low, high] the client binds its UDP source
-	// port in. The GFW skips flows whose source port is at most the
-	// destination port (Zohaib et al., USENIX Security 2025, §3.3), so a low
-	// source range against a high server port exempts the flow; without it an
-	// iOS client (ephemeral ports 49152–65535) is only exempt against port
-	// 65535. The outbound's dialer applies it. The exemption holds only while
-	// the range's top stays at or below the lowest server port (including
-	// every hop port); keeping it there is the deployer's job, since server
-	// ports are deployment config the spec doesn't see.
+	// port in. The GFW skips flows whose source port, as it observes it, is
+	// at most the destination port (Zohaib et al., USENIX Security 2025,
+	// §3.3). A low local range against a high server port exempts the flow
+	// only when that port reaches the GFW unchanged: a NAT or carrier-grade
+	// NAT between client and censor may rewrite it to any port, possibly one
+	// above the server's, and then this knob does nothing. Without it, even an
+	// un-NATed iOS client (ephemeral ports 49152–65535) is exempt only against
+	// port 65535. The outbound's dialer applies it. Keeping the range's top at
+	// or below the lowest server port (including every hop port) is the
+	// deployer's job, since server ports are deployment config the spec
+	// doesn't see.
 	ClientPorts []int `json:"client_ports,omitempty"`
 	// Server holds knobs only the inbound applies.
 	Server *ServerTransportSpec `json:"server,omitempty"`

@@ -625,10 +625,15 @@ What this means for specs and tracks:
   rather than waiting for it to rediscover it.
 - **QUIC v2 evades both today.** It is the cheapest single change and needs no
   framing: `transport.quic.versions` (§3.3), with servers accepting v2.
-- **Low source ports evade the GFW.** `transport.client_ports` binds the
+- **Low source ports can evade the GFW.** `transport.client_ports` binds the
   client's source port low; against a server port above it, the GFW skips the
-  flow. Without it, only a server on port 65535 is safe for iOS clients
-  (ephemeral range 49152–65535).
+  flow. That holds only when the port reaches the GFW unchanged: the GFW
+  compares the source port it observes, and a NAT or carrier-grade NAT in
+  between (common on mobile) may rewrite it to any port, possibly one above
+  the server's. Without the knob, even an un-NATed iOS client (ephemeral range
+  49152–65535) is exempt only against a server on port 65535. A high server
+  port helps on its own, since NATs often map into high ranges too, but
+  guarantees nothing.
 - **Hop destination ports in China.** The GFW's residual block is keyed on the
   destination port, so hopping across server ports escapes it and changing
   only the source port doesn't. In Russia a new 4-tuple suffices.
@@ -1371,8 +1376,10 @@ secondary metrics and help with diagnosis.
     client's source port today (Hysteria's `sockopts` covers interface, fwmark
     and FD control only). Does binding a low client source port collide with
     anything on Android or iOS (port reuse across hops, VPN-extension
-    sockets)? And does it stand out to a censor that sees most QUIC clients on
-    ephemeral ports?
+    sockets)? Does it stand out to a censor that sees most QUIC clients on
+    ephemeral ports? And how often does a NAT or CGNAT rewrite the port before
+    the GFW sees it, which makes the knob a no-op? That's measurable: the server
+    can compare the source port it observes with the one the client bound.
 
 ## 16. Phased plan
 
