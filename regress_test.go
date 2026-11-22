@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -153,10 +154,36 @@ func TestProgramImmutable(t *testing.T) {
 	if got, _ := pr.send(t, shortHeader(100, 1)); len(got) != 1 {
 		t.Fatal("mutating the spec after compiling changed the program")
 	}
-	tp, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"chrome_parrot":true}}`), CompileOptions{})
-	*tp.Transport(false).ChromeParrot = false
-	if !*tp.Transport(false).ChromeParrot {
-		t.Fatal("Transport returned a pointer into the program")
+	tp, err := CompileJSON([]byte(`{"shaping":1,"transport":{"chrome_parrot":true}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, set := tp.Transport(false).ChromeParrot.Get(); !v || !set {
+		t.Fatal("chrome_parrot lost")
+	}
+	// Transport is returned by value, so callers can't reach into the
+	// program, as long as it holds no reference types. Guard that.
+	var hasRef func(reflect.Type) bool
+	hasRef = func(rt reflect.Type) bool {
+		switch rt.Kind() {
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map, reflect.Interface, reflect.Func, reflect.Chan:
+			return true
+		case reflect.Array:
+			return hasRef(rt.Elem())
+		case reflect.Struct:
+			for i := 0; i < rt.NumField(); i++ {
+				if hasRef(rt.Field(i).Type) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if hasRef(reflect.TypeOf(Transport{})) {
+		t.Fatal("Transport holds a reference type; Program.Transport must clone it")
+	}
+	if v, set := Opt(7).Get(); v || set {
+		t.Fatal("an invalid Opt reads as set")
 	}
 }
 
@@ -1193,27 +1220,27 @@ func TestMasqueradeRejectsNegativeLimits(t *testing.T) {
 	}
 }
 
-func TestLongHeaderWarningCoversRandomContent(t *testing.T) {
+func TestLongHeaderNoteCoversRandomContent(t *testing.T) {
 	big, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}}}]}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(big.Warnings()) == 0 {
-		t.Fatal("1250-byte random preludes can set the long-header bit, but no warning")
+	if len(big.Notes()) == 0 {
+		t.Fatal("1250-byte random preludes can set the long-header bit, but no note")
 	}
 	cleared, err := CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","size":1250,"content":{"random":{}},"set":[{"byte":0,"and":127}]}]}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cleared.Warnings()) != 0 {
-		t.Fatalf("an edit clearing the bit still warned: %v", cleared.Warnings())
+	if len(cleared.Notes()) != 0 {
+		t.Fatalf("an edit clearing the bit still noted: %v", cleared.Notes())
 	}
 	small, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_wire":1000},"prelude":[{"when":"client_hello","size":"match_next","size_fallback":900,"content":{"random":{}}}]}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(small.Warnings()) != 0 {
-		t.Fatalf("match_next under a 1000-byte wire cap can't reach 1200 bytes, yet warned: %v", small.Warnings())
+	if len(small.Notes()) != 0 {
+		t.Fatalf("match_next under a 1000-byte wire cap can't reach 1200 bytes, yet noted: %v", small.Notes())
 	}
 }
 

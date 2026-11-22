@@ -26,6 +26,19 @@ type TransportSpec struct {
 	// ChromeParrot makes the client's QUIC transport parameters mimic
 	// Chrome's.
 	ChromeParrot *bool `json:"chrome_parrot,omitempty"`
+	// ClientPorts is the range [low, high] the client binds its UDP source
+	// port in. The GFW skips flows whose source port, as it observes it, is
+	// at most the destination port (Zohaib et al., USENIX Security 2025,
+	// §3.3). A low local range against a high server port exempts the flow
+	// only when that port reaches the GFW unchanged: a NAT or carrier-grade
+	// NAT between client and censor may rewrite it to any port, possibly one
+	// above the server's, and then this knob does nothing. Without it, even an
+	// un-NATed iOS client (ephemeral ports 49152–65535) is exempt only against
+	// port 65535. The outbound's dialer applies it. Keeping the range's top at
+	// or below the lowest server port (including every hop port) is the
+	// deployer's job, since server ports are deployment config the spec
+	// doesn't see.
+	ClientPorts []int `json:"client_ports,omitempty"`
 	// Server holds knobs only the inbound applies.
 	Server *ServerTransportSpec `json:"server,omitempty"`
 }
@@ -38,7 +51,13 @@ type QUICSpec struct {
 	KeepAlivePeriodMS       *int    `json:"keep_alive_period_ms,omitempty"`
 	StreamReceiveWindow     *uint64 `json:"stream_receive_window,omitempty"`
 	ConnectionReceiveWindow *uint64 `json:"connection_receive_window,omitempty"`
-	MaxConcurrentStreams    *int    `json:"max_concurrent_streams,omitempty"`
+	// Versions lists the QUIC versions to offer, most preferred first: "v1"
+	// (RFC 9000) and "v2" (RFC 9369). Both the GFW and Russia's TSPU match
+	// only QUIC v1's plaintext version bytes, so v2 evades their SNI filters
+	// (Zohaib et al. §3.6; Heitmann et al., FOCI 2026, §3). The server must
+	// accept every version listed.
+	Versions             []string `json:"versions,omitempty"`
+	MaxConcurrentStreams *int     `json:"max_concurrent_streams,omitempty"`
 }
 
 // ServerTransportSpec holds inbound-only knobs.
@@ -48,7 +67,7 @@ type ServerTransportSpec struct {
 }
 
 // Transport is the effective hysteria2 and QUIC configuration a spec asks
-// for. Zero durations and sizes, empty strings and nil bools mean "not set
+// for. Zero durations and sizes, empty strings and OptUnset values mean "not set
 // by the spec": keep the deployment's value. The client applies it over its
 // hysteria2 ClientOptions (and the inbound over ServiceOptions), so spec
 // values win over the sing-box JSON.
@@ -68,10 +87,55 @@ type Transport struct {
 	BBRProfile          string
 	HopInterval         time.Duration
 	HopIntervalMax      time.Duration
-	ChromeParrot        *bool
+	ChromeParrot        Opt
+	// QUICVersions are wire codepoints in preference order, zero-filled;
+	// all zero means keep the deployment's. Pass Versions() to quic-go, never
+	// the array itself: a zero entry is an invalid version. Only the first is
+	// what a censor sees, since quic-go opens with it. ClientPortMin and
+	// ClientPortMax are zero when unset.
+	QUICVersions                 [2]uint32
+	ClientPortMin, ClientPortMax int
 
-	IgnoreClientBandwidth *bool
+	IgnoreClientBandwidth Opt
 	UDPTimeout            time.Duration
+}
+
+// Opt is an optional boolean: unset (keep the deployment's value), on or
+// off. A value type, unlike *bool, so Transport stays comparable with ==.
+// Only the three constants are valid; == compares the raw value.
+type Opt uint8
+
+const (
+	OptUnset Opt = iota
+	OptOn
+	OptOff
+)
+
+// Get returns the value and whether the spec set it. Values other than the
+// three constants are invalid and read as unset.
+func (o Opt) Get() (value, set bool) { return o == OptOn, o == OptOn || o == OptOff }
+
+func optOf(b *bool) Opt {
+	switch {
+	case b == nil:
+		return OptUnset
+	case *b:
+		return OptOn
+	}
+	return OptOff
+}
+
+// Versions returns the QUIC versions to offer, in order, without the zero
+// padding, or nil to keep the deployment's. Convert each to quic.Version
+// for quic-go's Config.Versions.
+func (t Transport) Versions() []uint32 {
+	var out []uint32
+	for _, v := range t.QUICVersions {
+		if v != 0 {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // Bounds on transport knobs. They keep a spec from exhausting a phone's
@@ -153,6 +217,26 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 			errs = append(errs, errors.New("quic.stream_receive_window exceeds connection_receive_window"))
 		}
 		out.MaxConcurrentStreams = try("quic.max_concurrent_streams", q.MaxConcurrentStreams, 1, maxConcurrentStreams)
+		if q.Versions != nil {
+			if len(q.Versions) == 0 {
+				errs = append(errs, errors.New("quic.versions: list at least one version"))
+			}
+			seen := map[uint32]bool{}
+			for _, v := range q.Versions {
+				code, ok := map[string]uint32{"v1": quicVersion1, "v2": quicVersion2}[v]
+				if !ok {
+					errs = append(errs, fmt.Errorf("quic.versions: %q is not v1 or v2", v))
+					continue
+				}
+				if seen[code] {
+					errs = append(errs, fmt.Errorf("quic.versions: %q is listed twice", v))
+				}
+				if !seen[code] {
+					out.QUICVersions[len(seen)] = code
+				}
+				seen[code] = true
+			}
+		}
 	}
 	if t.UpMbps != nil {
 		out.SendSet = true
@@ -176,9 +260,22 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 	if out.HopIntervalMax > 0 && out.HopInterval == 0 {
 		errs = append(errs, errors.New("hop_interval_max_ms needs hop_interval_ms"))
 	}
-	out.ChromeParrot = cloneBool(t.ChromeParrot)
+	out.ChromeParrot = optOf(t.ChromeParrot)
+	if r := t.ClientPorts; r != nil {
+		// A list rather than [2]int: encoding/json silently drops extra array
+		// elements, and two spellings of a spec must not share a hash.
+		switch {
+		case len(r) != 2:
+			errs = append(errs, fmt.Errorf("client_ports: want [low, high], got %d values", len(r)))
+		case r[0] < 1024 || r[1] > 65535 || r[0] > r[1]:
+			// Unprivileged ports only: a client can't bind below 1024 without root.
+			errs = append(errs, fmt.Errorf("client_ports: [%d, %d] must be a range within 1024–65535", r[0], r[1]))
+		default:
+			out.ClientPortMin, out.ClientPortMax = r[0], r[1]
+		}
+	}
 	if s := t.Server; s != nil {
-		out.IgnoreClientBandwidth = cloneBool(s.IgnoreClientBandwidth)
+		out.IgnoreClientBandwidth = optOf(s.IgnoreClientBandwidth)
 		out.UDPTimeout = ms(try("server.udp_timeout_ms", s.UDPTimeoutMS, 1000, maxUDPTimeoutMS))
 	}
 	return errors.Join(errs...)
@@ -196,16 +293,5 @@ func (p *Program) Transport(df bool) Transport {
 		t.InitialPacketSize = int(h.InitialPacketSize)
 	}
 	t.DisablePathMTUDiscovery = t.DisablePathMTUDiscovery || h.DisablePathMTUDiscovery
-	t.ChromeParrot = cloneBool(t.ChromeParrot)
-	t.IgnoreClientBandwidth = cloneBool(t.IgnoreClientBandwidth)
 	return t
-}
-
-// cloneBool keeps the Program immutable: callers get their own pointers.
-func cloneBool(b *bool) *bool {
-	if b == nil {
-		return nil
-	}
-	v := *b
-	return &v
 }

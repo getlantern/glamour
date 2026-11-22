@@ -79,6 +79,9 @@ func (p *Program) Explain() string {
 	if tr := p.transport; tr != (Transport{}) {
 		fmt.Fprintf(&b, "transport:   %s\n", transportString(tr))
 	}
+	for _, n := range p.notes {
+		fmt.Fprintf(&b, "note:        %s\n", n)
+	}
 	for _, w := range p.warnings {
 		fmt.Fprintf(&b, "warning:     %s\n", w)
 	}
@@ -218,11 +221,25 @@ func transportString(t Transport) string {
 			parts[len(parts)-1] += "–" + t.HopIntervalMax.String()
 		}
 	}
-	if t.ChromeParrot != nil {
-		add("chrome_parrot=%v", *t.ChromeParrot)
+	if versions := t.Versions(); len(versions) > 0 {
+		var vs []string
+		for _, v := range versions {
+			name, ok := map[uint32]string{quicVersion1: "v1", quicVersion2: "v2"}[v]
+			if !ok {
+				name = fmt.Sprintf("0x%08x", v)
+			}
+			vs = append(vs, name)
+		}
+		add("versions=%s", strings.Join(vs, ","))
 	}
-	if t.IgnoreClientBandwidth != nil {
-		add("server.ignore_client_bandwidth=%v", *t.IgnoreClientBandwidth)
+	if t.ClientPortMin != 0 {
+		add("client_ports=%d–%d", t.ClientPortMin, t.ClientPortMax)
+	}
+	if v, set := t.ChromeParrot.Get(); set {
+		add("chrome_parrot=%v", v)
+	}
+	if v, set := t.IgnoreClientBandwidth.Get(); set {
+		add("server.ignore_client_bandwidth=%v", v)
 	}
 	if t.UDPTimeout != 0 {
 		add("server.udp_timeout=%s", t.UDPTimeout)

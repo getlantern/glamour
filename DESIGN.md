@@ -73,6 +73,9 @@ it:
 - **Preludes** run only for `RoleClient`. `RolePeer` takes initiator or
   responder from who writes first, as utpshape does. A simultaneous open
   keeps the lower `conn_id`.
+- **Censor measurements** (§4.7) added `transport.quic.versions` and
+  `transport.client_ports`, and turned the §4.2 Version Negotiation warning
+  into a note.
 - **Transport knobs** (§3.3) are validated and returned by
   `Program.Transport`; applying them is the outbound's and inbound's job.
 - **Replay protection** for masquerade (§5.1): fresh timestamps and a replay
@@ -370,13 +373,15 @@ for three reasons:
     "keep_alive_period_ms": 10000,         // ≥ 1 s (battery), shorter than the idle timeout
     "stream_receive_window": 1048576,      // 16 KiB to 8 MiB
     "connection_receive_window": 2621440,  // 16 KiB to 20 MiB, ≥ the stream window
-    "max_concurrent_streams": 64           // 1 to 1024
+    "max_concurrent_streams": 64,          // 1 to 1024
+    "versions": ["v2", "v1"]               // QUIC versions to offer, preferred first (§4.7)
   },
   "up_mbps": 20, "down_mbps": 100,         // Brutal rates, each direction independent; 0 means BBR
   "bbr_profile": "conservative",           // standard | conservative | aggressive
   "hop_interval_ms": 30000,                // port hopping, fixed or random in [min, max];
   "hop_interval_max_ms": 60000,            //   the ports themselves are deployment config
   "chrome_parrot": true,                   // QUIC transport parameters mimic Chrome's
+  "client_ports": [1024, 20000],           // client UDP source-port range (§4.7)
   "server": { "ignore_client_bandwidth": true, "udp_timeout_ms": 60000 }  // inbound only
 }
 ```
@@ -423,14 +428,17 @@ bytes before it considers Version Negotiation (comment at
 }
 ```
 
-**Finding: this default is not safe against a stock hysteria2 server.** The
-prelude is at least 1200 bytes and has an unknown version. lantern-box's own
-control test, `TestStockServerNeverAnswersJunk` (`junk_test.go:37`), confirms
-that a stock hysteria2 inbound answers exactly that kind of packet with a
-Version Negotiation. The censor then sees a recognizable QUIC server datagram
-on a flow that was meant to open with unparseable bytes. The compiler should
-warn whenever a `client_only` spec emits a long-header prelude of 1200 bytes or
-more. To use this default anyway, there are two ways out:
+**Note: a stock hysteria2 server answers this prelude.** The prelude is at
+least 1200 bytes and has an unknown version, so a stock hysteria2 inbound
+answers it with a Version Negotiation packet (`interop`
+`TestPreludesAgainstStockServer` confirms it). This was first written up here
+as unsafe, but that overstates it. Any real HTTP/3 server answers an unknown
+version the same way, so the reply marks the server as QUIC, which the flow
+already is, rather than as hysteria2. And the measurements in §4.7 list this
+exact version-negotiation trick as a working circumvention against the GFW.
+The compiler therefore reports it as a note (`Program.Notes`), not a warning,
+and Strict compilation accepts it. To suppress the reply anyway, there are two
+ways:
 
 - Run the server as a glamour inbound (`WrapPacketConn`) with the same spec.
   For a `client_only` spec it passes datagrams through to quic-go, but it
@@ -438,8 +446,9 @@ more. To use this default anyway, there are two ways out:
   quic-go never sends Version Negotiation.
 - Get sing-quic to set `DisableVersionNegotiationPackets` for us (§8.2).
 
-Outline's measurements found the technique effective. The issue is the reply
-from the server, not the prelude itself.
+Outline's measurements found the technique effective. Note that preludes help
+only against censors that inspect a flow's first datagram alone; Russia's TSPU
+does not (§4.7).
 
 ### 4.3 Salamander-compatible
 
@@ -580,6 +589,57 @@ records with no handshake before them. A v1.1 `handshake` could replay fixed
 ClientHello and ServerHello templates. That is safe only if the responder side
 is tag-gated (§5.1), since otherwise the server answers unauthenticated
 ClientHellos.
+
+### 4.7 What the censors actually do
+
+Two measurement studies describe the SNI-based QUIC censorship these specs
+face:
+
+- **China:** Zohaib, Zao, Sippe, Alaraj, Houmansadr, Durumeric and Wustrow,
+  "Exposing and Circumventing SNI-based QUIC Censorship of the Great Firewall
+  of China", USENIX Security 2025.
+- **Russia:** Heitmann, Niere, Lange and Somorovsky, "On Russia's Early
+  Introduction of QUIC SNI Censorship", FOCI 2026. These measurements are from
+  March–April 2026.
+
+| | GFW (China) | TSPU (Russia) |
+|---|---|---|
+| Inspects | only the first datagram of a UDP 5-tuple flow (60 s flow timeout): decrypts the v1 Initial and reads the SNI | v1 Initials anywhere in a flow, decrypting the same way: an Initial after other datagrams is still blocked for most domains (forum reports from 2023 described first-datagram-only inspection, which today's measurements don't show) |
+| A datagram before the Initial | exempts the flow | does **not** exempt it for most domains; only 31 domain patterns show this "residual clearance" |
+| Versions blocked | QUIC v1 only (matches the plaintext version bytes); **v2 passes** | QUIC v1 only; **v2 passes** |
+| Ports | skips flows with source port ≤ destination port | all destination ports |
+| Residual block | 180 s on (src IP, dst IP, **dst port**), from a short delay after the Initial | 420 s on the 4-tuple, starting at once; every packet resets the timer |
+| Initial split across datagrams or CRYPTO frames | not reassembled (SNI slicing evades it) | not tested directly |
+| Blocklist | its own, roughly 60% of the DNS list's size; includes the Hysteria project domain and users' custom Hysteria domains | the same as Russia's TLS blocklist |
+| Active probing of QUIC endpoints | none reported | none reported |
+
+What this means for specs and tracks:
+
+- **Framing defeats both.** Every framing spec here (Salamander, Gecko,
+  `utp-bt`, `webrtc-dtls`, `h3-tagged`) encrypts or replaces the plaintext
+  v1 version field both parsers key on, so neither censor finds a ClientHello
+  to read. Prefer framing specs for CN and RU tracks.
+- **Preludes are China-only.** `pre-initial-junk` and quicprelude work against
+  the GFW because it inspects only a flow's first datagram. They don't evade
+  Russia's default behaviour. Seed the bandit's per-country priors with that
+  rather than waiting for it to rediscover it.
+- **QUIC v2 evades both today.** It is the cheapest single change and needs no
+  framing: `transport.quic.versions` (§3.3), with servers accepting v2.
+- **Low source ports can evade the GFW.** `transport.client_ports` binds the
+  client's source port low; against a server port above it, the GFW skips the
+  flow. That holds only when the port reaches the GFW unchanged: the GFW
+  compares the source port it observes, and a NAT or carrier-grade NAT in
+  between (common on mobile) may rewrite it to any port, possibly one above
+  the server's. Without the knob, even an un-NATed iOS client (ephemeral range
+  49152–65535) is exempt only against a server on port 65535. A high server
+  port helps on its own, since NATs often map into high ranges too, but
+  guarantees nothing.
+- **Hop destination ports in China.** The GFW's residual block is keyed on the
+  destination port, so hopping across server ports escapes it and changing
+  only the source port doesn't. In Russia a new 4-tuple suffices.
+- **Masquerade is insurance.** Neither censor actively probes QUIC endpoints
+  today, so masquerade (§5.1) defends against a future capability, not a
+  current one.
 
 ## 5. Safety
 
@@ -912,10 +972,28 @@ Shaping *ShapingOptions `json:"shaping,omitempty"` // {"spec": {...}, "key": "<b
 `pre_initial_junk: true` becomes sugar for the §4.1 spec, so existing configs
 keep working. `NewOutbound` compiles the spec, applies `Program.Transport(df)`
 over `ClientOptions` (QUIC options, Brutal rates, BBR profile, hop interval,
-Chrome parrot), and wraps the dialer the way `junkDialer` does today. The
-outbound should also pass through every sing-box hysteria2 option it ignores
-today: `NewOutbound` drops `QUICOptions`, `HopIntervalMax`, `BBRProfile` and
-`DisableChromeParrot`, even though sing-box 1.14 parses them. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
+Chrome parrot, QUIC versions), binds its UDP source port within
+`client_ports` when set, and wraps the dialer the way `junkDialer` does today.
+QUIC versions need a small patch below lantern-box: sing-quic's `QUICOptions`
+has no version list, so it needs a field passed to quic-go's `Config.Versions`
+(quic-go opens with the first entry). Servers need nothing. The sagernet fork's
+`SupportedVersions` is `[v1, v2]`, so a stock inbound already accepts v2.
+
+What the stack already does, as of `quic-go v0.61.0-sing-box-mod.7` (Hysteria
+2.6–2.13 ships the same):
+- **SNI slicing** (`sni.go`) is on by default and evades the GFW on its own
+  (§4.7).
+- **Chrome Initial parroting** (`ChromeParrot`) includes Chromium's "chaos
+  protection" (`packet_packer_chaos.go`): CRYPTO data cut into shuffled frames
+  with PING, which also hides quic-go's own Initial fingerprint. sing-quic
+  exposes it, and sing-box 1.14 parses `disable_chrome_parrot`, but `hysteria2x`
+  drops it today.
+- **ECH** is available through sing-box's TLS options.
+
+So the first lantern-box task, before any glamour wiring, is passing through
+the hysteria2 options `NewOutbound` drops (`QUICOptions`, `HopIntervalMax`,
+`BBRProfile`, `DisableChromeParrot`), all of which sing-box 1.14 already
+parses. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
 unchanged, because sing-quic calls the dialer once per hop.
 
 ### 8.2 Server: new lantern-box `hysteria2x` inbound
@@ -993,6 +1071,12 @@ The changes:
   - A per-route shaping key is generated alongside the other route credentials
     and stored in the launch config, so both ends agree. The key is per route,
     not the fixed experiment constant used for Salamander (`obfsSalamanderPassword`).
+- **Ports and names for CN and RU tracks** (§4.7):
+  - Put CN server ports at or above 61000, with port-hopping ranges spanning
+    several destination ports.
+  - Pick SNIs off the QUIC blocklists for tracks whose spec is `client_only`,
+    or use certificate pinning with an innocuous SNI as warren does. Framing
+    specs hide the SNI, so they need neither.
 - **Image gate:** tracks in the `Engine` class require a `docker_image_ref` new
   enough to include the inbound. This is checked the same way
   `RequiresSingboxImage` is.
@@ -1275,14 +1359,27 @@ secondary metrics and help with diagnosis.
    TCP 443, or that masquerades across a whole port-hopping range, is
    inconsistent. Do we also forward TCP 443, and restrict masquerade to
    non-hopping tracks?
-6. **The quicprelude VN problem (§4.2).** Upstream an
-   `ObfsExternal`/`DisableVersionNegotiationPackets` option to sing-quic, or
-   only use full-size invalid-Initial preludes against `engine` inbounds?
+6. **The quicprelude VN reply (§4.2).** Now a note, not a problem: any QUIC
+   server answers the same way. Upstreaming
+   `ObfsExternal`/`DisableVersionNegotiationPackets` to sing-quic is still
+   worth doing for `engine` inbounds, which shouldn't answer anything.
 7. **`ip_ttl` injection** needs per-path hop calibration. Who measures it, and
    where is it stored?
 8. **Key handling.** Generate a per-route key alongside the route credentials
    (proposed), or derive one from the hysteria2 password? And how are keys
    rotated?
+9. **QUIC v2 rollout (§4.7).** It evades both censors' SNI filters today, and
+   will stop doing so as soon as either parser learns v2's salt. Should v2
+   tracks keep a v1-capable fallback, and how quickly does the bandit notice
+   when v2 stops working?
+10. **Client source ports.** Neither Hysteria nor sing-quic can pin the
+    client's source port today (Hysteria's `sockopts` covers interface, fwmark
+    and FD control only). Does binding a low client source port collide with
+    anything on Android or iOS (port reuse across hops, VPN-extension
+    sockets)? Does it stand out to a censor that sees most QUIC clients on
+    ephemeral ports? And how often does a NAT or CGNAT rewrite the port before
+    the GFW sees it, which makes the knob a no-op? That's measurable: the server
+    can compare the source port it observes with the one the client bound.
 
 ## 16. Phased plan
 

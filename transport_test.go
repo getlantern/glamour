@@ -1,6 +1,7 @@
 package glamour
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -27,11 +28,11 @@ func TestTransport(t *testing.T) {
 		BBRProfile: "conservative", HopInterval: 30 * time.Second, HopIntervalMax: time.Minute,
 		UDPTimeout: time.Minute,
 	}
-	if tr.ChromeParrot == nil || *tr.ChromeParrot || tr.IgnoreClientBandwidth == nil || !*tr.IgnoreClientBandwidth {
+	if tr.ChromeParrot != OptOff || tr.IgnoreClientBandwidth != OptOn {
 		t.Fatalf("tri-state bools wrong: %+v", tr)
 	}
-	tr.ChromeParrot, tr.IgnoreClientBandwidth = nil, nil
-	if tr != want {
+	tr.ChromeParrot, tr.IgnoreClientBandwidth = OptUnset, OptUnset
+	if !reflect.DeepEqual(tr, want) {
 		t.Fatalf("got  %+v\nwant %+v", tr, want)
 	}
 }
@@ -87,5 +88,59 @@ func TestTransportInHash(t *testing.T) {
 	b, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"up_mbps":20}}`), CompileOptions{})
 	if a.Hash() == b.Hash() {
 		t.Fatal("different transport knobs share a hash")
+	}
+}
+
+func TestQUICVersionsAndClientPorts(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":["v2","v1"]},"client_ports":[1024,20000]}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := p.Transport(false)
+	if tr.QUICVersions != [2]uint32{quicVersion2, quicVersion1} || tr.ClientPortMin != 1024 || tr.ClientPortMax != 20000 {
+		t.Fatalf("got versions %x, ports %d–%d", tr.QUICVersions, tr.ClientPortMin, tr.ClientPortMax)
+	}
+	if mustBuiltin(t, "utp-bt").Transport(false).QUICVersions != [2]uint32{} {
+		t.Fatal("an unset versions list should stay zero (keep the deployment's)")
+	}
+	if got := p.Transport(false).Versions(); len(got) != 2 || got[0] != quicVersion2 {
+		t.Fatalf("Versions() = %x", got)
+	}
+	one, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":["v2"]},"chrome_parrot":false,"server":{"ignore_client_bandwidth":true}}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := one.Transport(false).Versions(); len(got) != 1 || got[0] != quicVersion2 {
+		t.Fatalf("Versions() for a single version = %x; it must not carry the zero padding", got)
+	}
+	// Comparable and stable, including with the optional booleans set.
+	if a, b := one.Transport(false), one.Transport(false); a != b {
+		t.Fatal("two Transport() calls on the same program compare unequal")
+	}
+	for js, advice := range map[string]string{`["v1","v2"]`: "put v2 first", `["v1"]`: "add v2"} {
+		v1, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":`+js+`}}}`), CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := v1.Notes(); len(n) == 0 || !strings.Contains(n[0], advice) {
+			t.Fatalf("%s: want a note advising %q, got %v", js, advice, n)
+		}
+	}
+	if len(p.Notes()) != 0 {
+		t.Fatalf("v2 first should not note: %v", p.Notes())
+	}
+	for name, tr := range map[string]string{
+		"unknown version":   `{"quic":{"versions":["v3"]}}`,
+		"duplicate version": `{"quic":{"versions":["v1","v1"]}}`,
+		"empty versions":    `{"quic":{"versions":[]}}`,
+		"privileged port":   `{"client_ports":[80,2000]}`,
+		"reversed range":    `{"client_ports":[30000,2000]}`,
+		"port too high":     `{"client_ports":[2000,70000]}`,
+		"three ports":       `{"client_ports":[1024,2000,99999]}`,
+		"one port":          `{"client_ports":[1024]}`,
+	} {
+		if _, err := CompileJSON([]byte(`{"shaping":1,"transport":`+tr+`}`), CompileOptions{}); err == nil {
+			t.Errorf("%s: compiled", name)
+		}
 	}
 }

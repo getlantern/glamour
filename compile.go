@@ -155,6 +155,7 @@ type Program struct {
 	level     int
 	overhead  int
 	warnings  []string
+	notes     []string
 	canonical []byte
 
 	kdf, info string
@@ -1439,10 +1440,23 @@ func (p *Program) warn() {
 	if p.class != ClientOnly {
 		return
 	}
+	// The censors match QUIC v1 in the Initial, which is the first version
+	// listed; v2 further down the list is never what they see.
+	if vs := p.transport.Versions(); len(vs) > 0 && vs[0] == quicVersion1 {
+		fix := "put v2 first"
+		if len(vs) == 1 {
+			fix = "add v2 and list it first (servers already accept it)"
+		}
+		p.notes = append(p.notes, "transport.quic.versions starts with v1, so every connection opens with a v1 Initial that the GFW and TSPU can read; "+fix+" to evade their SNI filters (§4.7)")
+	}
+	// A note, not a warning: any real HTTP/3 server answers an unknown
+	// version the same way, so the reply doesn't single out hysteria2, and
+	// the version-negotiation trick is a documented working circumvention
+	// against the GFW (Zohaib et al. §7).
 	for i, pr := range p.preludes {
 		if pr.longHeaderAtLeast1200(p.lim.wire) {
-			p.warnings = append(p.warnings, fmt.Sprintf(
-				"prelude[%d] emits a long-header datagram of 1200 bytes or more on a client_only spec; a stock hysteria2 server answers it with Version Negotiation (§4.2)", i))
+			p.notes = append(p.notes, fmt.Sprintf(
+				"prelude[%d] emits a long-header datagram of 1200 bytes or more; a stock hysteria2 server answers it with Version Negotiation, as any QUIC server would (§4.2). A glamour inbound running the spec drops it instead", i))
 		}
 	}
 }
@@ -1477,8 +1491,13 @@ func (p *Program) Outer() Outer { return p.outer }
 // datagram and prelude is tagged, and the class is Engine.
 func (p *Program) Masquerade() bool { return p.masq }
 
-// Warnings lists problems that don't stop compilation.
+// Warnings lists problems that don't stop compilation. Strict compilation
+// rejects them.
 func (p *Program) Warnings() []string { return append([]string(nil), p.warnings...) }
+
+// Notes lists behaviour worth knowing that isn't a problem; Strict
+// compilation ignores them.
+func (p *Program) Notes() []string { return append([]string(nil), p.notes...) }
 
 // Stock returns the sing-quic native obfs a StockCompatible spec matches.
 func (p *Program) Stock() (StockObfs, bool) {

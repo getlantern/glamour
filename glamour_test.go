@@ -169,11 +169,16 @@ func TestClasses(t *testing.T) {
 	if !mustBuiltin(t, "h3-tagged").Masquerade() || mustBuiltin(t, "utp-bt").Masquerade() {
 		t.Error("masquerade eligibility wrong")
 	}
-	if len(mustBuiltin(t, "quicprelude-default").Warnings()) == 0 {
-		t.Error("quicprelude-default should warn about Version Negotiation (§4.2)")
+	// The §4.2 Version Negotiation reply is a note, not a warning: any QUIC
+	// server replies the same way, so Strict compilation accepts the spec.
+	if qp := mustBuiltin(t, "quicprelude-default"); len(qp.Notes()) == 0 || len(qp.Warnings()) != 0 {
+		t.Errorf("quicprelude-default: notes %v, warnings %v", qp.Notes(), qp.Warnings())
 	}
-	if _, err := Compile(mustParse(t, "quicprelude-default"), CompileOptions{Strict: true}); err == nil {
-		t.Error("strict compile accepted a warning")
+	if _, err := Compile(mustParse(t, "quicprelude-default"), CompileOptions{Strict: true}); err != nil {
+		t.Errorf("strict compile rejected a note: %v", err)
+	}
+	if _, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"initial_packet_size":1350}}}`), CompileOptions{Strict: true}); err == nil {
+		t.Error("strict compile accepted a real warning")
 	}
 }
 
