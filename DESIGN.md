@@ -604,7 +604,7 @@ face:
 
 | | GFW (China) | TSPU (Russia) |
 |---|---|---|
-| Inspects | the first datagram of a UDP 5-tuple flow (60 s flow timeout): decrypts the v1 Initial and reads the SNI | the first datagram, decrypting the same way |
+| Inspects | only the first datagram of a UDP 5-tuple flow (60 s flow timeout): decrypts the v1 Initial and reads the SNI | v1 Initials anywhere in a flow, decrypting the same way: an Initial after other datagrams is still blocked for most domains (forum reports from 2023 described first-datagram-only inspection, which today's measurements don't show) |
 | A datagram before the Initial | exempts the flow | does **not** exempt it for most domains; only 31 domain patterns show this "residual clearance" |
 | Versions blocked | QUIC v1 only (matches the plaintext version bytes); **v2 passes** | QUIC v1 only; **v2 passes** |
 | Ports | skips flows with source port ≤ destination port | all destination ports |
