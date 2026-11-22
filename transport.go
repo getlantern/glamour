@@ -84,17 +84,53 @@ type Transport struct {
 	BBRProfile          string
 	HopInterval         time.Duration
 	HopIntervalMax      time.Duration
-	ChromeParrot        *bool
+	ChromeParrot        Opt
 	// QUICVersions are wire codepoints in preference order, zero-filled;
-	// all zero means keep the deployment's. Only QUICVersions[0] is what a
-	// censor sees: quic-go opens with the first version. A fixed array keeps
-	// Transport comparable. ClientPortMin and ClientPortMax are zero when
-	// unset.
+	// all zero means keep the deployment's. Pass Versions() to quic-go, never
+	// the array itself: a zero entry is an invalid version. Only the first is
+	// what a censor sees, since quic-go opens with it. ClientPortMin and
+	// ClientPortMax are zero when unset.
 	QUICVersions                 [2]uint32
 	ClientPortMin, ClientPortMax int
 
-	IgnoreClientBandwidth *bool
+	IgnoreClientBandwidth Opt
 	UDPTimeout            time.Duration
+}
+
+// Opt is an optional boolean: unset (keep the deployment's value), on or
+// off. A value type, unlike *bool, so Transport stays comparable with ==.
+type Opt uint8
+
+const (
+	OptUnset Opt = iota
+	OptOn
+	OptOff
+)
+
+// Get returns the value and whether the spec set it.
+func (o Opt) Get() (value, set bool) { return o == OptOn, o != OptUnset }
+
+func optOf(b *bool) Opt {
+	switch {
+	case b == nil:
+		return OptUnset
+	case *b:
+		return OptOn
+	}
+	return OptOff
+}
+
+// Versions returns the QUIC versions to offer, in order, without the zero
+// padding, or nil to keep the deployment's. This is what quic-go's
+// Config.Versions takes.
+func (t Transport) Versions() []uint32 {
+	var out []uint32
+	for _, v := range t.QUICVersions {
+		if v != 0 {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // Bounds on transport knobs. They keep a spec from exhausting a phone's
@@ -219,7 +255,7 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 	if out.HopIntervalMax > 0 && out.HopInterval == 0 {
 		errs = append(errs, errors.New("hop_interval_max_ms needs hop_interval_ms"))
 	}
-	out.ChromeParrot = cloneBool(t.ChromeParrot)
+	out.ChromeParrot = optOf(t.ChromeParrot)
 	if r := t.ClientPorts; r != nil {
 		// A list rather than [2]int: encoding/json silently drops extra array
 		// elements, and two spellings of a spec must not share a hash.
@@ -234,7 +270,7 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 		}
 	}
 	if s := t.Server; s != nil {
-		out.IgnoreClientBandwidth = cloneBool(s.IgnoreClientBandwidth)
+		out.IgnoreClientBandwidth = optOf(s.IgnoreClientBandwidth)
 		out.UDPTimeout = ms(try("server.udp_timeout_ms", s.UDPTimeoutMS, 1000, maxUDPTimeoutMS))
 	}
 	return errors.Join(errs...)
@@ -252,16 +288,5 @@ func (p *Program) Transport(df bool) Transport {
 		t.InitialPacketSize = int(h.InitialPacketSize)
 	}
 	t.DisablePathMTUDiscovery = t.DisablePathMTUDiscovery || h.DisablePathMTUDiscovery
-	t.ChromeParrot = cloneBool(t.ChromeParrot)
-	t.IgnoreClientBandwidth = cloneBool(t.IgnoreClientBandwidth)
 	return t
-}
-
-// cloneBool keeps the Program immutable: callers get their own pointers.
-func cloneBool(b *bool) *bool {
-	if b == nil {
-		return nil
-	}
-	v := *b
-	return &v
 }

@@ -987,10 +987,8 @@ What the stack already does, as of `quic-go v0.61.0-sing-box-mod.7` (Hysteria
 
 So the first lantern-box task, before any glamour wiring, is passing through
 the hysteria2 options `NewOutbound` drops (`QUICOptions`, `HopIntervalMax`,
-`BBRProfile`, `DisableChromeParrot`). The
-outbound should also pass through every sing-box hysteria2 option it ignores
-today: `NewOutbound` drops `QUICOptions`, `HopIntervalMax`, `BBRProfile` and
-`DisableChromeParrot`, even though sing-box 1.14 parses them. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
+`BBRProfile`, `DisableChromeParrot`), all of which sing-box 1.14 already
+parses. `DialContext` returns `prog.WrapConn(conn, env)`. Port hopping works
 unchanged, because sing-quic calls the dialer once per hop.
 
 ### 8.2 Server: new lantern-box `hysteria2x` inbound

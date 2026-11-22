@@ -233,11 +233,11 @@ func transportString(t Transport) string {
 	if t.ClientPortMin != 0 {
 		add("client_ports=%d–%d", t.ClientPortMin, t.ClientPortMax)
 	}
-	if t.ChromeParrot != nil {
-		add("chrome_parrot=%v", *t.ChromeParrot)
+	if v, set := t.ChromeParrot.Get(); set {
+		add("chrome_parrot=%v", v)
 	}
-	if t.IgnoreClientBandwidth != nil {
-		add("server.ignore_client_bandwidth=%v", *t.IgnoreClientBandwidth)
+	if v, set := t.IgnoreClientBandwidth.Get(); set {
+		add("server.ignore_client_bandwidth=%v", v)
 	}
 	if t.UDPTimeout != 0 {
 		add("server.udp_timeout=%s", t.UDPTimeout)

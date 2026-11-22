@@ -28,10 +28,10 @@ func TestTransport(t *testing.T) {
 		BBRProfile: "conservative", HopInterval: 30 * time.Second, HopIntervalMax: time.Minute,
 		UDPTimeout: time.Minute,
 	}
-	if tr.ChromeParrot == nil || *tr.ChromeParrot || tr.IgnoreClientBandwidth == nil || !*tr.IgnoreClientBandwidth {
+	if tr.ChromeParrot != OptOff || tr.IgnoreClientBandwidth != OptOn {
 		t.Fatalf("tri-state bools wrong: %+v", tr)
 	}
-	tr.ChromeParrot, tr.IgnoreClientBandwidth = nil, nil
+	tr.ChromeParrot, tr.IgnoreClientBandwidth = OptUnset, OptUnset
 	if !reflect.DeepEqual(tr, want) {
 		t.Fatalf("got  %+v\nwant %+v", tr, want)
 	}
@@ -103,12 +103,31 @@ func TestQUICVersionsAndClientPorts(t *testing.T) {
 	if mustBuiltin(t, "utp-bt").Transport(false).QUICVersions != [2]uint32{} {
 		t.Fatal("an unset versions list should stay zero (keep the deployment's)")
 	}
-	if a, b := p.Transport(false), p.Transport(false); a != b {
-		t.Fatal("Transport is no longer comparable or stable")
+	if got := p.Transport(false).Versions(); len(got) != 2 || got[0] != quicVersion2 {
+		t.Fatalf("Versions() = %x", got)
 	}
-	v1first, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":["v1","v2"]}}}`), CompileOptions{})
-	if len(v1first.Notes()) == 0 || len(p.Notes()) != 0 {
-		t.Fatalf("v1-first should note that censors see v1: %v / %v", v1first.Notes(), p.Notes())
+	one, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":["v2"]},"chrome_parrot":false,"server":{"ignore_client_bandwidth":true}}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := one.Transport(false).Versions(); len(got) != 1 || got[0] != quicVersion2 {
+		t.Fatalf("Versions() for a single version = %x; it must not carry the zero padding", got)
+	}
+	// Comparable and stable, including with the optional booleans set.
+	if a, b := one.Transport(false), one.Transport(false); a != b {
+		t.Fatal("two Transport() calls on the same program compare unequal")
+	}
+	for _, js := range []string{`["v1","v2"]`, `["v1"]`} {
+		v1, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":`+js+`}}}`), CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v1.Notes()) == 0 {
+			t.Fatalf("%s: censors see v1 first, but no note", js)
+		}
+	}
+	if len(p.Notes()) != 0 {
+		t.Fatalf("v2 first should not note: %v", p.Notes())
 	}
 	for name, tr := range map[string]string{
 		"unknown version":   `{"quic":{"versions":["v3"]}}`,

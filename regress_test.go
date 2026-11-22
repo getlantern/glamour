@@ -153,10 +153,14 @@ func TestProgramImmutable(t *testing.T) {
 	if got, _ := pr.send(t, shortHeader(100, 1)); len(got) != 1 {
 		t.Fatal("mutating the spec after compiling changed the program")
 	}
-	tp, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"chrome_parrot":true}}`), CompileOptions{})
-	*tp.Transport(false).ChromeParrot = false
-	if !*tp.Transport(false).ChromeParrot {
-		t.Fatal("Transport returned a pointer into the program")
+	tp, err := CompileJSON([]byte(`{"shaping":1,"transport":{"chrome_parrot":true}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tp.Transport(false)
+	tr.ChromeParrot = OptOff
+	if v, _ := tp.Transport(false).ChromeParrot.Get(); !v {
+		t.Fatal("changing a returned Transport changed the program")
 	}
 }
 
