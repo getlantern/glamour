@@ -99,6 +99,7 @@ type Transport struct {
 
 // Opt is an optional boolean: unset (keep the deployment's value), on or
 // off. A value type, unlike *bool, so Transport stays comparable with ==.
+// Only the three constants are valid; == compares the raw value.
 type Opt uint8
 
 const (

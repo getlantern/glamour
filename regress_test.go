@@ -163,12 +163,24 @@ func TestProgramImmutable(t *testing.T) {
 	}
 	// Transport is returned by value, so callers can't reach into the
 	// program, as long as it holds no reference types. Guard that.
-	rt := reflect.TypeOf(Transport{})
-	for i := 0; i < rt.NumField(); i++ {
-		switch rt.Field(i).Type.Kind() {
-		case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface, reflect.Func, reflect.Chan:
-			t.Fatalf("Transport.%s is a reference type; Program.Transport must clone it", rt.Field(i).Name)
+	var hasRef func(reflect.Type) bool
+	hasRef = func(rt reflect.Type) bool {
+		switch rt.Kind() {
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map, reflect.Interface, reflect.Func, reflect.Chan:
+			return true
+		case reflect.Array:
+			return hasRef(rt.Elem())
+		case reflect.Struct:
+			for i := 0; i < rt.NumField(); i++ {
+				if hasRef(rt.Field(i).Type) {
+					return true
+				}
+			}
 		}
+		return false
+	}
+	if hasRef(reflect.TypeOf(Transport{})) {
+		t.Fatal("Transport holds a reference type; Program.Transport must clone it")
 	}
 	if v, set := Opt(7).Get(); v || set {
 		t.Fatal("an invalid Opt reads as set")

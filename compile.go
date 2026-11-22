@@ -1442,9 +1442,9 @@ func (p *Program) warn() {
 	}
 	// The censors match QUIC v1 in the Initial, which is the first version
 	// listed; v2 further down the list is never what they see.
-	if v := p.transport.QUICVersions; v[0] == quicVersion1 {
+	if vs := p.transport.Versions(); len(vs) > 0 && vs[0] == quicVersion1 {
 		fix := "put v2 first"
-		if v[1] == 0 {
+		if len(vs) == 1 {
 			fix = "add v2 and list it first (servers already accept it)"
 		}
 		p.notes = append(p.notes, "transport.quic.versions starts with v1, so every connection opens with a v1 Initial that the GFW and TSPU can read; "+fix+" to evade their SNI filters (§4.7)")

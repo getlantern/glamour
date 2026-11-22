@@ -117,13 +117,13 @@ func TestQUICVersionsAndClientPorts(t *testing.T) {
 	if a, b := one.Transport(false), one.Transport(false); a != b {
 		t.Fatal("two Transport() calls on the same program compare unequal")
 	}
-	for _, js := range []string{`["v1","v2"]`, `["v1"]`} {
+	for js, advice := range map[string]string{`["v1","v2"]`: "put v2 first", `["v1"]`: "add v2"} {
 		v1, err := CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":`+js+`}}}`), CompileOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(v1.Notes()) == 0 {
-			t.Fatalf("%s: censors see v1 first, but no note", js)
+		if n := v1.Notes(); len(n) == 0 || !strings.Contains(n[0], advice) {
+			t.Fatalf("%s: want a note advising %q, got %v", js, advice, n)
 		}
 	}
 	if len(p.Notes()) != 0 {
