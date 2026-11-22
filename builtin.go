@@ -221,12 +221,10 @@ func transportString(t Transport) string {
 			parts[len(parts)-1] += "–" + t.HopIntervalMax.String()
 		}
 	}
-	if t.QUICVersions[0] != 0 {
+	if versions := t.Versions(); len(versions) > 0 {
 		var vs []string
-		for _, v := range t.QUICVersions {
-			if v != 0 {
-				vs = append(vs, map[uint32]string{quicVersion1: "v1", quicVersion2: "v2"}[v])
-			}
+		for _, v := range versions {
+			vs = append(vs, map[uint32]string{quicVersion1: "v1", quicVersion2: "v2"}[v])
 		}
 		add("versions=%s", strings.Join(vs, ","))
 	}

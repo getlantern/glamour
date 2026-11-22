@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -157,10 +158,20 @@ func TestProgramImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := tp.Transport(false)
-	tr.ChromeParrot = OptOff
-	if v, _ := tp.Transport(false).ChromeParrot.Get(); !v {
-		t.Fatal("changing a returned Transport changed the program")
+	if v, set := tp.Transport(false).ChromeParrot.Get(); !v || !set {
+		t.Fatal("chrome_parrot lost")
+	}
+	// Transport is returned by value, so callers can't reach into the
+	// program, as long as it holds no reference types. Guard that.
+	rt := reflect.TypeOf(Transport{})
+	for i := 0; i < rt.NumField(); i++ {
+		switch rt.Field(i).Type.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface, reflect.Func, reflect.Chan:
+			t.Fatalf("Transport.%s is a reference type; Program.Transport must clone it", rt.Field(i).Name)
+		}
+	}
+	if v, set := Opt(7).Get(); v || set {
+		t.Fatal("an invalid Opt reads as set")
 	}
 }
 

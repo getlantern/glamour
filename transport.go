@@ -64,7 +64,7 @@ type ServerTransportSpec struct {
 }
 
 // Transport is the effective hysteria2 and QUIC configuration a spec asks
-// for. Zero durations and sizes, empty strings and nil bools mean "not set
+// for. Zero durations and sizes, empty strings and OptUnset values mean "not set
 // by the spec": keep the deployment's value. The client applies it over its
 // hysteria2 ClientOptions (and the inbound over ServiceOptions), so spec
 // values win over the sing-box JSON.
@@ -107,8 +107,9 @@ const (
 	OptOff
 )
 
-// Get returns the value and whether the spec set it.
-func (o Opt) Get() (value, set bool) { return o == OptOn, o != OptUnset }
+// Get returns the value and whether the spec set it. Values other than the
+// three constants are invalid and read as unset.
+func (o Opt) Get() (value, set bool) { return o == OptOn, o == OptOn || o == OptOff }
 
 func optOf(b *bool) Opt {
 	switch {
@@ -121,8 +122,8 @@ func optOf(b *bool) Opt {
 }
 
 // Versions returns the QUIC versions to offer, in order, without the zero
-// padding, or nil to keep the deployment's. This is what quic-go's
-// Config.Versions takes.
+// padding, or nil to keep the deployment's. Convert each to quic.Version
+// for quic-go's Config.Versions.
 func (t Transport) Versions() []uint32 {
 	var out []uint32
 	for _, v := range t.QUICVersions {
