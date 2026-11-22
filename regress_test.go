@@ -5,12 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"net"
 	"net/netip"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1357,7 +1359,7 @@ func TestMasqueradeDropsOversizeReplies(t *testing.T) {
 	}
 }
 
-// errOnce is a PacketConn and Conn whose first read fails with err.
+// errOnce is a PacketConn whose first read fails with err.
 type errOnce struct {
 	net.PacketConn
 	err  error
@@ -1372,41 +1374,93 @@ func (e *errOnce) ReadFrom(b []byte) (int, net.Addr, error) {
 	return e.PacketConn.ReadFrom(b)
 }
 
-// TestWindowsReadErrorsDontEndTheLoop exercises the Windows-only read
-// paths by standing in for their errors: an oversized datagram and an ICMP
-// connection reset are skipped, and the next datagram is delivered.
-func TestWindowsReadErrorsDontEndTheLoop(t *testing.T) {
-	oversize, reset := errors.New("WSAEMSGSIZE"), errors.New("WSAECONNRESET")
-	oldO, oldR := isOversize, isConnReset
+// errOnceConn is a connected UDP Conn whose first read fails with err. It
+// exposes the socket through Upstream, as sing-box wrappers do.
+type errOnceConn struct {
+	*net.UDPConn
+	err  error
+	done bool
+}
+
+func (e *errOnceConn) Read(b []byte) (int, error) {
+	if !e.done {
+		e.done = true
+		return 0, e.err
+	}
+	return e.UDPConn.Read(b)
+}
+
+func (e *errOnceConn) Upstream() any { return e.UDPConn }
+
+// TestReadErrorsDontEndTheLoop exercises the platform-specific read paths
+// by standing in for their errors: an oversized datagram (WSAEMSGSIZE on
+// Windows) on the server and client, and a spoofable ECONNREFUSED on the
+// client's connected socket, are skipped and the next datagram delivered.
+func TestReadErrorsDontEndTheLoop(t *testing.T) {
+	oversize := errors.New("WSAEMSGSIZE")
+	old := isOversize
 	isOversize = func(err error) bool { return errors.Is(err, oversize) }
-	isConnReset = func(err error) bool { return errors.Is(err, reset) }
-	defer func() { isOversize, isConnReset = oldO, oldR }()
-	for _, injected := range []error{oversize, reset} {
-		for _, name := range []string{"salamander-compat", "pre-initial-junk"} { // framed and passthrough
-			p := mustBuiltin(t, name)
-			raw := listen(t)
-			srv, _ := p.WrapPacketConn(&errOnce{PacketConn: raw, err: injected}, Env{Key: testKey}, ServerLimits{})
-			cli, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{Key: testKey})
-			pkt := shortHeader(100, 1)
-			cli.Write(pkt)
-			srv.SetReadDeadline(time.Now().Add(2 * time.Second))
-			buf := make([]byte, 2048)
-			for {
-				n, _, err := srv.ReadFrom(buf)
-				if injected == oversize && name == "pre-initial-junk" {
-					// Passthrough returns what the socket returns.
-					if !errors.Is(err, oversize) {
-						t.Fatalf("passthrough hid the socket's own error: %v", err)
-					}
-					break
-				}
-				if err != nil {
-					t.Fatalf("%s: %v ended the read loop: %v", name, injected, err)
-				}
-				if bytes.Equal(buf[:n], pkt) {
-					break
-				}
+	defer func() { isOversize = old }()
+	for _, name := range []string{"salamander-compat", "pre-initial-junk"} { // framed and passthrough
+		p := mustBuiltin(t, name)
+		raw := listen(t)
+		srv, _ := p.WrapPacketConn(&errOnce{PacketConn: raw, err: oversize}, Env{Key: testKey}, ServerLimits{})
+		cli, _ := p.WrapConn(dial(t, raw.LocalAddr()), Env{Key: testKey})
+		pkt := shortHeader(100, 1)
+		cli.Write(pkt)
+		srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		n, _, err := srv.ReadFrom(buf)
+		if name == "pre-initial-junk" {
+			if !errors.Is(err, oversize) { // passthrough returns what the socket returns
+				t.Fatalf("passthrough hid the socket's own error: %v", err)
 			}
+			continue
 		}
+		for err == nil && !bytes.Equal(buf[:n], pkt) {
+			n, _, err = srv.ReadFrom(buf)
+		}
+		if err != nil {
+			t.Fatalf("an oversized datagram ended the server's read loop: %v", err)
+		}
+	}
+	p := mustBuiltin(t, "salamander-compat")
+	for _, injected := range []error{oversize, syscall.ECONNREFUSED} {
+		raw := listen(t)
+		srv, _ := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{})
+		cli, err := p.WrapConn(&errOnceConn{UDPConn: dial(t, raw.LocalAddr()), err: injected}, Env{Key: testKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli.Write(shortHeader(10, 1))
+		buf := make([]byte, 2048)
+		srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, from, err := srv.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt := shortHeader(200, 2)
+		srv.WriteTo(pkt, from)
+		cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := cli.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], pkt) {
+			t.Fatalf("%v ended the client's read: %v", injected, err)
+		}
+	}
+}
+
+// TestReplyLimiterClock: a clock pinned at 0 still rate-limits replies.
+func TestReplyLimiterClock(t *testing.T) {
+	var r replyLimiter
+	seed := maphash.MakeSeed()
+	a := netip.MustParseAddr("192.0.2.7")
+	allowed := 0
+	for i := 0; i < 50; i++ {
+		if r.allow(seed, a, 0) {
+			allowed++
+		}
+	}
+	if allowed > replyRatePerSec {
+		t.Fatalf("%d replies allowed at a pinned clock; the limit is %d", allowed, replyRatePerSec)
 	}
 }

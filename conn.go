@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -28,7 +29,11 @@ type Conn struct {
 
 	rmu      sync.Mutex // reads and rbuf
 	oversize func(error) bool
-	rbuf     []byte
+	// udp: the socket underneath is a real UDP socket, where ECONNREFUSED on
+	// a read only reports an ICMP port-unreachable (which an off-path
+	// attacker can spoof), never a broken socket.
+	udp  bool
+	rbuf []byte
 
 	closed atomic.Bool
 	done   chan struct{} // closed by Close; interrupts gap waits
@@ -43,14 +48,15 @@ type Conn struct {
 func (p *Program) WrapConn(c net.Conn, e Env) (*Conn, error) {
 	clockFn, clk := e.clock()
 	df := false
-	if uc := findUDPConn(c); uc != nil && p.HasFraming() {
+	uc := findUDPConn(c)
+	if uc != nil && p.HasFraming() {
 		df = SetDontFragment(uc)
 	}
 	f, err := p.newFlow(e, clk, df)
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{}), wdlCh: make(chan struct{}, 1), oversize: isOversize}, nil
+	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{}), wdlCh: make(chan struct{}, 1), oversize: isOversize, udp: uc != nil}, nil
 }
 
 // DontFragment reports whether the socket underneath drops oversized
@@ -203,6 +209,9 @@ func (c *Conn) Read(b []byte) (int, error) {
 		n, err := c.c.Read(c.rbuf)
 		if c.oversize(err) {
 			continue // drop it, as a datagram over the wire cap
+		}
+		if c.udp && errors.Is(err, syscall.ECONNREFUSED) {
+			continue // the server side ignores the same trigger
 		}
 		if err != nil {
 			return 0, err
