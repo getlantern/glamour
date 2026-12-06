@@ -178,6 +178,8 @@ type Program struct {
 	ctrSlots  int
 	recvSlots int
 
+	init *initialCfg
+
 	lim       caps
 	transport Transport
 	masq      bool
@@ -395,6 +397,9 @@ func (p *Program) compile(s *Spec) error {
 		if err := p.compileFraming(s.Framing, &nfields, names, nextID); err != nil {
 			return err
 		}
+	}
+	if err := p.compileInitial(s.Initial, nextID); err != nil {
+		return err
 	}
 	if nfields > capFields {
 		return fmt.Errorf("%d fields, over the cap of %d", nfields, capFields)
@@ -1513,7 +1518,9 @@ func (p *Program) HasFraming() bool { return len(p.layers) > 0 }
 // QUICHints returns the QUIC options the spec needs. df reports whether the
 // socket under the engine has Don't Fragment set.
 func (p *Program) QUICHints(df bool) QUICHints {
-	o := p.overhead
+	// A rewritten Initial may grow; leave room so it still fits the IPv6
+	// minimum.
+	o := p.overhead + p.initialGrowth()
 	size := min(max(1232-o, 1200), 1452-o)
 	disable := !df
 	if p.HasFraming() {

@@ -1,0 +1,8 @@
+{
+  "shaping": 1, "name": "initial-split",
+  "initial": {
+    "crypto": { "pieces": { "uniform": [2, 4] }, "split_sni": true, "order": "shuffle" },
+    "ping": { "uniform": [0, 2] }
+  },
+  "expect": { "class": "client_only" }
+}

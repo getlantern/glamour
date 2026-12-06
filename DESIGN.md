@@ -28,7 +28,8 @@ from a versioned JSON spec. It is a standalone Go module,
 `github.com/getlantern/glamour`, so warren, lantern-box and lantern-cloud can
 all import it without warren depending on lantern-box. A spec compiles once
 into an immutable `Program`. Running a packet through it walks a fixed list of
-ops with no allocation. The engine is a `net.PacketConn`/`net.Conn` wrapper, so
+ops with no allocation (rewriting a client's Initials, §3.4, is the one
+exception, and it runs only on Initials). The engine is a `net.PacketConn`/`net.Conn` wrapper, so
 it plugs in where `utpshape` and `junkDialer` plug in today, and it implements
 warren's `hy2.Shaper` interface. A track carries its spec as a new flat
 `shaping` key in `protocol_opts`. lantern-cloud validates the spec with the
@@ -81,6 +82,12 @@ it:
 - **Replay protection** for masquerade (§5.1): fresh timestamps and a replay
   cache. Version Negotiation packets never count as the target issuing a
   connection ID, since VN echoes the client's own ID.
+- **Initial rewriting** (§3.4) is a top-level `initial` section, not a fifth
+  framing stage. Framing stages have exact inverses that the server runs, and
+  the `client_only` operations have none. Implemented: `crypto` (pieces,
+  `split_sni`, order) and `ping`, with the `initial-split` built-in. Specified
+  but not built: the `engine` operations and their server normalizer, and
+  the `transport.tls` knobs.
 - **Not here:** the lantern-box inbound and outbound, lantern-cloud and
   radiance changes (§8), the sing-quic VN option, SO_REUSEPORT sharding, the
   quic-go hook (§9.3), and the tshark harness (tshark is not installed on the
@@ -198,6 +205,7 @@ A spec is one JSON object. Top-level keys:
   "outer": "utp",            // quic | dtls | utp | opaque: what the wire claims to be (§5.1)
   "prelude": [ /* injection rules, §3.1 */ ],
   "framing": { "stages": [ /* inner → outer, §3.2 */ ] },
+  "initial": { /* optional rewrite of the client's QUIC Initials, §3.4 */ },
   "limits":  { /* optional, may only tighten the built-in caps in §5 */ },
   "transport": { /* optional hysteria2 and QUIC knobs, §3.3 */ },
   "expect":  { "overhead": 20, "class": "engine" }   // optional, checked by the compiler
@@ -393,6 +401,133 @@ effective values, with the initial packet size and PMTUD setting always
 filled in from §6. The receive-window caps are hysteria2's own defaults,
 which an iOS network extension can only just afford (§10); a client may
 clamp further.
+
+### 3.4 Initial rewriting
+
+`initial` rewrites the frames inside the client's QUIC Initial packets. Its
+operations are the structural tricks CircumVolve found against SNI-based QUIC
+censorship (§4.8), written as data, so a new variant is a spec, not a client
+release.
+
+Initial packets are encrypted, but with keys anyone can derive from the
+packet's own Destination Connection ID (RFC 9001 §5.2, RFC 9369 §3.3.1). The
+censor does exactly that to read the SNI, and so can the engine. For each
+client Initial it removes header protection, decrypts, rearranges the frames,
+and seals the packet again under the same keys and packet number.
+
+**The one hard rule: the ClientHello's bytes never change.** The client's TLS
+stack has already hashed them into the handshake transcript, and so will the
+server's. An operation may change how CRYPTO frames carry those bytes, add
+frames around them, or change header bits. It may never edit, drop or add
+ClientHello content. Removing the SNI, punycode SNI, or a Chrome-shaped
+fingerprint are TLS settings (`transport.tls`, below) or need photon.
+
+```jsonc
+"initial": {
+  // client_only: a stock QUIC server accepts these (implemented)
+  "crypto": {
+    "pieces": { "uniform": [2, 4] },   // at least this many CRYPTO frames (QUIC's own cuts stay), 1–8
+    "split_sni": true,                 // one cut falls inside the server_name, when this packet carries it
+    "order": "shuffle"                 // keep | reverse | shuffle
+  },
+  "ping": { "uniform": [0, 2] },       // PING frames scattered among the CRYPTO frames, 0–4
+
+  // engine: needs the server-side normalizer below (specified, not yet implemented)
+  "header": { "reserved_bits": 3 },                        // the two reserved long-header bits
+  "ack":    { "largest": { "uniform": [65536, 10000000] } }, // a leading ACK frame; largest must be ≥ 65536
+  "decoy":  [{ "offset": { "uniform": [8192, 12288] },     // a CRYPTO frame at offset ≥ 8192, before the real ones
+               "content": { "random": {} } }]              //   or { "client_hello": { "sni": "decoy.example" } }
+}
+```
+
+Every distribution is a §3 distribution, so the bandit can mutate all of it
+with JSON-pointer edits.
+
+**Size.** The rewrite first spends the PADDING QUIC put in the packet. When
+that isn't enough (a packet QUIC filled with CRYPTO data, as with a large
+ML-KEM key share), it may grow the packet by at most the spec's *growth*:
+5 bytes per extra CRYPTO frame (type, plus 2-byte offset and length
+varints), and 1 byte per PING. The compiler rejects growth above 32 bytes.
+`QUICHints` subtracts the growth from the initial packet size (§6), so a
+grown Initial still fits 1232 bytes. A stack that ignores the hint, such as
+quic-go parroting Chrome's fixed 1250-byte Initials, gets no growth past
+1232: the rewrite spends only PADDING there.
+
+**When it leaves a packet alone.** It sends the datagram as QUIC wrote it
+when:
+- the packet doesn't decrypt with its own connection ID's keys (a later
+  Initial, after the server picked a new connection ID);
+- it carries a frame other than PADDING, PING, ACK, CRYPTO or
+  CONNECTION_CLOSE;
+- two CRYPTO frames overlap (a receiver keeps the first copy, so reordering
+  them could change the stream);
+- the frames, with every drawn PING, don't fit the 32-frame cap;
+- the CRYPTO data has too few cut positions for the drawn `pieces`;
+- there isn't enough room.
+
+It never applies a weaker rewrite than was drawn: fewer pieces or PINGs
+would be a different, unplanned shape.
+
+Censors look at the first Initial, and those are the ones that always
+qualify. Coalesced packets after the Initial are copied byte for byte.
+
+**Cost and scope.**
+- Rewriting runs only on Initials. Every other packet costs one byte test
+  and stays allocation-free.
+- Like preludes, it runs in the client flow, behind `WrapConn` (lantern-box's
+  outbound). `WrapPacketConn` and `Shaper` don't run it, since they never act
+  as a client.
+- It can't be combined with framing stages, and the compiler says so. The
+  framing hides the Initial from the censor anyway, and its overhead would
+  come on top of the growth the 1232-byte budget reserves.
+
+**Class.** The compiler derives the class from the operations used, the same
+way framing stages do:
+- `crypto` and `ping` are `client_only`. A stock QUIC server reassembles
+  CRYPTO frames by offset and ignores PING.
+- `header`, `ack` and `decoy` are `engine`. Against the sagernet quic-go fork
+  that sing-quic runs, each one ends the connection:
+  - non-zero reserved bits are a PROTOCOL_VIOLATION (`connection.go:1446`);
+  - an ACK before the server has sent anything is "ACK for an unsent packet"
+    (`internal/ackhandler/sent_packet_handler.go:464`);
+  - decoy bytes sit behind a gap in the CRYPTO stream until the server drops
+    its Initial keys. Then `Finish()` finds the queue non-empty
+    (`frameSorter.HasMoreData` is just `len(queue) > 0`) and closes with
+    PROTOCOL_VIOLATION (`crypto_stream.go:65`).
+
+**The server-side normalizer** (part of the phase 3 inbound) undoes the
+`engine` operations before quic-go sees them. It decrypts each client
+Initial and overwrites the decoy and fake-ACK frames with PADDING bytes of
+the same length. It clears the reserved bits and seals the packet again. The
+length doesn't change, so neither does the Length field nor the 1200-byte
+minimum. The normalizer is stateless, because the compiler bounds what the
+client may send:
+- a fake ACK's largest acknowledged is at least 65536, and no Initial packet
+  number space gets that far;
+- decoys go only into the Initial that carries the CRYPTO frame at offset 0,
+  at offsets of 8192 or more and at or past the end of the ClientHello. A
+  drawn offset that falls inside a longer ClientHello moves to just past its
+  end; if the decoy then no longer fits under the 16 KiB crypto-stream cap,
+  it is left out.
+
+So the server strips client-Initial ACKs at or above 65536. It strips a CRYPTO
+frame only from a packet that also carries offset 0, and only when the frame
+starts at 8192 or more and at or past the end of the ClientHello, whose length
+the 4-byte handshake header at offset 0 gives. A ClientHello longer than 8 KiB
+(large post-quantum key shares or PSK identities) therefore keeps every frame,
+in its first packet and in the later ones, which never carry offset 0.
+
+**TLS knobs.** Two CircumVolve strategies are TLS settings, not packet
+rewrites, and belong in `transport` (proposed, not implemented):
+- `transport.tls.server_name` sets the SNI, for example the punycode-hex form
+  `xn--` + hex(name), or "" to send no SNI (the real half of "dual
+  ClientHello").
+- `transport.tls.verify_name` or a certificate pin keeps certificate checks
+  off the SNI.
+
+**Level.** No client ships glamour yet, so all of this is `glamour_v1.1`. The
+`engine` operations must land in the same first client release as the rest.
+Otherwise adding them later is a level bump, which means another release.
 
 ## 4. The five existing mechanisms as specs
 
@@ -641,6 +776,60 @@ What this means for specs and tracks:
   today, so masquerade (§5.1) defends against a future capability, not a
   current one.
 
+### 4.8 CircumVolve: evolved QUIC Initial strategies
+
+Zohaib et al., "CircumVolve: Automated Discovery of Censorship Evasion
+Strategies Using Large Language Models", ACM CCS 2026
+(gfw.report/publications/ccs26/en, code at
+github.com/alizohaib/ccs26-circumvolve) used LLM-guided evolution to build
+QUIC Initials that evade SNI blocking. They tested against China, Pakistan and
+Kazakhstan, but only the Initial (never a full handshake), and only against
+Cloudflare's and Google's servers. The last column below is ours, from reading
+the quic-go fork our servers run:
+
+| Strategy | OpenGFW | 🇨🇳 | 🇵🇰 | 🇰🇿 | Cloudflare | Google | Stock sing-quic server | glamour (§3.4) |
+|---|---|---|---|---|---|---|---|---|
+| Reserved bits set to `11` | ✗ | ✓ | ✗ | ✗ | ✓ | ✓ | ✗ closes | `header`, engine |
+| ClientHello split across CRYPTO frames | ✗ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | `crypto`, client_only |
+| ACK frame before the CRYPTO frame | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ closes | `ack`, engine |
+| Decoy CRYPTO frame at a high offset | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ closes | `decoy`, engine |
+| Dual ClientHello: real without SNI, SNI in a gapped decoy | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ closes | `decoy` with `client_hello` content, plus `transport.tls.server_name: ""` |
+| SNI as fake punycode (`xn--` + hex) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | `transport.tls.server_name` |
+
+Reading the evolved programs (`censorship-scenarios/QUIC-SNI-Blocking/
+successful_programs/`) shows what two of the rows really do:
+- **Dual ClientHello** puts the second ClientHello at offset
+  len(first) + 10. That leaves a gap the server never fills, so the server's
+  TLS stack never sees it. It is a decoy that happens to hold an SNI, not a
+  second ClientHello.
+- **The ACK row's "Google ✗"** matches quic-go's own check: an ACK for a
+  packet the server never sent is a protocol violation.
+- **The China evaluator** sent the Initial five times and looked for missing
+  replies, because the GFW lets the offending packet through and drops later
+  ones (§4.7).
+
+What this changes for Lantern:
+- **Splitting is already on.** The sagernet quic-go fork cuts the ClientHello
+  in the middle of the SNI by default (`crypto_stream.go`), and its Chrome
+  parrot applies Chrome's chaos protection instead (§8.1). The `crypto` and
+  `ping` operations therefore add little against today's GFW. What they do
+  add:
+  - independence from the stack: photon, a stack with the cutting disabled,
+    or a future quic-go;
+  - randomised cut points in place of quic-go's fixed "middle of the SNI",
+    which is itself recognisable;
+  - a dimension the bandit can tune.
+- **The `engine` operations are the new capability.** Only the decoy and ACK
+  prefix beat Pakistan and Kazakhstan, which reassemble split ClientHellos.
+  Both need the normalizer (§3.4).
+- **This complements v2 and framing.** QUIC v2 and the framing specs already
+  evade the GFW and the TSPU (§4.7). These strategies keep a genuine v1
+  Initial that real servers accept, which helps where blocking keys on fully
+  encrypted or unusual traffic. They also keep quic-go's ClientHello
+  fingerprint away from the censor's parser.
+- **Russia is untested.** The TSPU inspects Initials anywhere in a flow
+  (§4.7), and none of these strategies were measured against it.
+
 ## 5. Safety
 
 **Built-in caps.** These are compiled in. A spec's `limits` may tighten them
@@ -861,7 +1050,8 @@ matching exemption in `hy2`'s validation.
 
 `Program.QUICHints()` sets the sing-quic `QUICOptions`:
 
-- `InitialPacketSize` = clamp(1232 − O, 1200, 1452 − O), and for specs with
+- `InitialPacketSize` = clamp(1232 − O − G, 1200, 1452 − O − G), where G is
+  the most an `initial` rewrite can grow an Initial (§3.4), and for specs with
   framing at most the wire cap less O. This generalizes the
   hard-coded 1200 in `transport/hy2/hy2.go`.
 - `DisablePathMTUDiscovery` = !DF, or, for specs with framing, the wire cap
@@ -941,7 +1131,9 @@ so v1 has none. Every per-packet path is straight-line apart from message
 dispatch.
 
 **No allocation on the hot path.** The guarantee is
-`testing.AllocsPerRun == 0` for `Encode` and `Decode`. Concretely:
+`testing.AllocsPerRun == 0` for `Encode` and `Decode`, except fragment
+reassembly and the rewrite of a client's Initials (§3.4), which derives that
+Initial's keys. Concretely:
 
 - Header, padding and cipher are fused into one pass that copies the QUIC
   payload into the outgoing buffer. That copy has to happen anyway, because the
@@ -1381,13 +1573,23 @@ secondary metrics and help with diagnosis.
     the GFW sees it, which makes the knob a no-op? That's measurable: the server
     can compare the source port it observes with the one the client bound.
 
+11. **Initial normalizer timing.** The `engine` Initial operations (§3.4)
+    beat Pakistan and Kazakhstan, which the `client_only` ones don't. They
+    must ship in the first client release that carries glamour, or adding
+    them later means a level bump and another release. Do we hold that
+    release for them, or ship `client_only` first and accept the bump?
+12. **CircumVolve against the TSPU.** None of the §4.8 strategies were
+    measured in Russia. The TSPU inspects Initials anywhere in a flow, and
+    whether it reassembles split ClientHellos was never tested (§4.7), so
+    which of them survive it?
+
 ## 16. Phased plan
 
 | Phase | Work | Effort |
 |---|---|---|
-| 1 | `glamour` module: parser, compiler, op engine, injection family. Port junk and quicprelude as specs with golden tests. `hysteria2x` outbound `shaping` field (`pre_initial_junk` becomes sugar). | 2 wk |
+| 1 | `glamour` module: parser, compiler, op engine, injection family. Port junk and quicprelude as specs with golden tests. `hysteria2x` outbound `shaping` field (`pre_initial_junk` becomes sugar). Initial rewriting (§3.4): `client_only` operations done; `engine` operations and `transport.tls` knobs to finish before the first client release. | 2 wk + 1 wk |
 | 2 | Framing family: header fields, ciphers, pad, fragment, handshake. utpshape, Salamander and Gecko specs with golden and interop tests. warren `transport/hy2` switches to glamour. | 3 wk |
-| 3 | lantern-box `hysteria2x` inbound, sing-quic VN/stateless-reset option, sharded peer table, server counters, SO_REUSEPORT sharding. Masquerade forwarder with flow table, byte budgets and rate limits; probe-comparison harness (§15 q2). | 3 wk |
+| 3 | lantern-box `hysteria2x` inbound with the stateless Initial normalizer (§3.4), sing-quic VN/stateless-reset option, sharded peer table, server counters, SO_REUSEPORT sharding. Masquerade forwarder with flow table, byte budgets and rate limits; probe-comparison harness (§15 q2). | 3 wk |
 | 4 | lantern-cloud: `shaping` and `shaping_masquerade` flat keys, compile on create, pcfg injection, per-route key, capability and level gating, image gate. radiance advertises `glamour_v1.N`. | 2 wk |
 | 5 | quic-go fd-path hook for batched reads and GSO writes. Benchmarks in CI. | 2–3 wk |
 | 6 | Mutation axes over shaping, funnel dashboards, first experiments (junk vs quicprelude vs utp on CN and IR tracks). | 1–2 wk |

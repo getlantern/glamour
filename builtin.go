@@ -100,6 +100,22 @@ func (p *Program) Explain() string {
 			writeOps(&b, pr.tmpl, "    ")
 		}
 	}
+	if c := p.init; c != nil {
+		b.WriteString("initial:     client Initials rewritten")
+		if c.pieces != nil {
+			fmt.Fprintf(&b, ", CRYPTO in %s pieces", distString(c.pieces))
+		}
+		if c.splitSNI {
+			b.WriteString(", one cut inside the SNI")
+		}
+		if c.order != orderKeep {
+			fmt.Fprintf(&b, ", order %s", []string{"keep", "reverse", "shuffle"}[c.order])
+		}
+		if c.ping != nil {
+			fmt.Fprintf(&b, ", %s PINGs", distString(c.ping))
+		}
+		fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
+	}
 	for i, l := range p.layers {
 		kind := "header"
 		switch {

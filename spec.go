@@ -27,7 +27,9 @@ type Spec struct {
 	Outer   string        `json:"outer,omitempty"`
 	Prelude []PreludeRule `json:"prelude,omitempty"`
 	Framing *FramingSpec  `json:"framing,omitempty"`
-	Limits  *LimitsSpec   `json:"limits,omitempty"`
+	// Initial rewrites the frames of the client's QUIC Initials (§3.4).
+	Initial *InitialSpec `json:"initial,omitempty"`
+	Limits  *LimitsSpec  `json:"limits,omitempty"`
 	// Transport carries the hysteria2 and QUIC knobs (§3.3).
 	Transport *TransportSpec  `json:"transport,omitempty"`
 	Expect    *ExpectSpec     `json:"expect,omitempty"`

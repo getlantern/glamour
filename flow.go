@@ -37,6 +37,7 @@ type flow struct {
 	injBytes   int
 	lastActive int64
 	reasm      *reassembler
+	ini        *initialState // allocated on the first Initial, for specs with an initial section
 	reasmOut   [capWire]byte
 	replyBuf   [capWire]byte
 	sc         scratch
@@ -138,6 +139,9 @@ func (f *flow) encode(out *Batch, pkt []byte, now int64) error {
 	}
 	f.started = true
 	f.peer.lastSend = now
+	if f.p.init != nil && f.role == RoleClient {
+		pkt = f.rewriteInitial(out, pkt)
+	}
 	var err error
 	f.snap.opened, err = f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
 	return err
