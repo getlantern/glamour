@@ -438,8 +438,8 @@ fingerprint are TLS settings (`transport.tls`, below) or need photon.
     "largest": { "uniform": [65536, 16777215] },  // ≥ 65536, < 2^30
     "ranges":  { "uniform": [0, 2] }              // extra ACK ranges, 0–4
   },
-  "decoy": [{                                // up to 2 CRYPTO frames beyond any real ClientHello
-    "offset": { "uniform": [8192, 12288] },  // ≥ 8192; offset + content ≤ 16383
+  "decoy": [{                                // up to 2 CRYPTO frames, in the Initial carrying the ClientHello's start
+    "offset": { "uniform": [8192, 12288] },  // ≥ 8192; offset + content ≤ 16383; moved past a longer ClientHello
     "size": { "uniform": [1, 8] },           // content length, 1–1024
     "fill": "zero",                          // random (default) or zero
     "at": "first"                            // first (default, before the real CRYPTO) or last

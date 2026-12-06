@@ -785,15 +785,77 @@ func FuzzNormalize(f *testing.F) {
 		if _, err := tryOpenInitial(quicVersion1, pkt); err != "" {
 			return
 		}
+		end, first := helloEnd(openInitial(t, quicVersion1, pkt))
 		for _, fr := range openInitial(t, quicVersion1, norm) {
 			if fr.kind == 0x02 {
 				if l, _, _ := readVarint(fr.data, 1); l >= fakeACKMin {
 					t.Fatal("fake ACK survived")
 				}
 			}
-			if fr.kind == 0x06 && fr.off >= decoyOffsetMin {
+			if fr.kind == 0x06 && fr.off >= decoyOffsetMin && first && fr.off >= end {
 				t.Fatal("decoy survived")
 			}
 		}
+		// Without the ClientHello's header, no CRYPTO frame is touched.
+		if !first && !slices.EqualFunc(cryptoOffsets(openInitial(t, quicVersion1, pkt)), cryptoOffsets(openInitial(t, quicVersion1, norm)), func(a, b int) bool { return a == b }) {
+			t.Fatal("CRYPTO frames stripped from a packet without the ClientHello's header")
+		}
 	})
+}
+
+// longHello is the start of a ClientHello whose header claims n bytes in all.
+func longHello(n, carried int) []byte {
+	b := make([]byte, carried)
+	b[0], b[1], b[2], b[3] = 0x01, byte((n-4)>>16), byte((n-4)>>8), byte(n-4)
+	return b
+}
+
+// A ClientHello over 8 KiB keeps every CRYPTO frame: those past 8192 in its
+// first packet, and those in later packets, which lack its header.
+func TestNormalizeLongClientHello(t *testing.T) {
+	first := buildInitial(t, quicVersion1, append(cryptoFrame(0, longHello(10000, 600)), cryptoFrame(9000, bytes.Repeat([]byte{7}, 100))...), 1252)
+	later := buildInitial(t, quicVersion1, cryptoFrame(9000, bytes.Repeat([]byte{7}, 900)), 1252)
+	for name, pkt := range map[string][]byte{"first packet": first, "later packet": later} {
+		var s initialState
+		cp := append([]byte(nil), pkt...)
+		if s.normalize(cp) || !bytes.Equal(cp, pkt) {
+			t.Errorf("%s: a real ClientHello frame was stripped", name)
+		}
+	}
+	// Past the ClientHello's end, a frame is a decoy again.
+	decoyed := buildInitial(t, quicVersion1, append(cryptoFrame(0, longHello(10000, 600)), cryptoFrame(10000, []byte{0, 0})...), 1252)
+	var s initialState
+	if !s.normalize(decoyed) || slices.Contains(cryptoOffsets(openInitial(t, quicVersion1, decoyed)), 10000) {
+		t.Error("decoy past the ClientHello's end survived")
+	}
+}
+
+// The client puts a decoy past a long ClientHello's end, where the
+// normalizer looks, leaves it out when it no longer fits the crypto stream,
+// and adds none to a packet without the ClientHello's header.
+func TestInitialDecoyPlacement(t *testing.T) {
+	spec := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 4}]}}`
+	decoyAt := func(pkt []byte) []int {
+		var offs []int
+		for _, o := range cryptoOffsets(openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt))) {
+			if o >= decoyOffsetMin {
+				offs = append(offs, o)
+			}
+		}
+		return offs
+	}
+	for _, tc := range []struct {
+		name string
+		pkt  []byte
+		want []int
+	}{
+		{"short ClientHello", buildInitial(t, quicVersion1, cryptoFrame(0, testClientHello(300)), 1252), []int{9000}},
+		{"long ClientHello", buildInitial(t, quicVersion1, cryptoFrame(0, longHello(10000, 600)), 1252), []int{10000}},
+		{"no room left", buildInitial(t, quicVersion1, cryptoFrame(0, longHello(16381, 600)), 1252), nil},
+		{"later packet", buildInitial(t, quicVersion1, cryptoFrame(600, make([]byte, 600)), 1252), nil},
+	} {
+		if got := decoyAt(tc.pkt); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: decoys at %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

@@ -826,9 +826,21 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 			items = append(items, fr)
 		}
 	}
+	// Decoys go only into the Initial carrying the ClientHello's header,
+	// past both decoyOffsetMin and the ClientHello's end, which is where the
+	// normalizer looks for them. One that no longer fits the crypto stream
+	// is left out.
 	var last []iframe
+	end, first := helloEnd(crypto)
 	for i := range c.decoys {
+		if !first {
+			break
+		}
 		d := s.decoyFrame(i, &c.decoys[i], r, seed)
+		d.off = max(d.off, end)
+		if d.off+len(d.data) > maxCryptoOffset {
+			continue
+		}
 		if c.decoys[i].last {
 			last = append(last, d)
 		} else {
@@ -889,6 +901,25 @@ func (s *initialState) fakeACK(c *initialCfg, r *prng, seed uint64) iframe {
 		b = append(b, byte(r.Uint64()%32), byte(r.Uint64()%32)) // Gap, ACK Range Length
 	}
 	return iframe{kind: 0x02, data: b}
+}
+
+// helloEnd returns the stream offset where the ClientHello ends, when the
+// CRYPTO frames carry its 4-byte handshake header.
+func helloEnd(crypto []iframe) (int, bool) {
+	var h [4]byte
+	var seen int
+	for _, fr := range crypto {
+		for j := 0; j < len(fr.data) && fr.off+j < len(h); j++ {
+			if fr.off+j >= 0 {
+				h[fr.off+j] = fr.data[j]
+				seen |= 1 << (fr.off + j)
+			}
+		}
+	}
+	if seen != 0xf || h[0] != 0x01 {
+		return 0, false
+	}
+	return 4 + (int(h[1])<<16 | int(h[2])<<8 | int(h[3])), true
 }
 
 func (s *initialState) decoyFrame(i int, d *decoyCfg, r *prng, seed uint64) iframe {
@@ -1075,8 +1106,11 @@ func sniRange(m []byte) (lo, hi int, ok bool) {
 // decoy CRYPTO frames become PADDING of the same length, and the reserved
 // bits are cleared. The packet keeps its length, so neither the Length
 // field nor the datagram size changes. It needs no state, because the
-// compiler bounds what a client sends (fakeACKMin, decoyOffsetMin), and it
-// reports whether it changed anything. A packet it can't parse is left for
+// compiler bounds what a client sends (fakeACKMin, decoyOffsetMin) and the
+// client puts decoys only into the packet carrying the ClientHello's
+// header, past its end; so CRYPTO frames are stripped only from such a
+// packet, at or past both bounds, and a ClientHello over 8 KiB keeps all
+// its frames. It reports whether it changed anything. A packet it can't parse is left for
 // QUIC to judge.
 func (s *initialState) normalize(d []byte) bool {
 	version, ok := longHeaderVersion(d)
@@ -1102,6 +1136,9 @@ func (s *initialState) normalize(d []byte) bool {
 		return false
 	}
 	changed := hdr[0]&0x0c != 0
+	// CRYPTO frames that may hold the ClientHello's header, and those far
+	// enough out to be decoys; which decoys to strip depends on the header.
+	heads, cand := s.crypto[:0], s.items[:0]
 	for i := 0; i < len(pt); {
 		start := i
 		t := pt[i]
@@ -1134,10 +1171,19 @@ func (s *initialState) normalize(d []byte) bool {
 			if !ok || l > uint64(len(pt)-i-m-m2) {
 				return false
 			}
+			data := pt[i+m+m2 : i+m+m2+int(l)]
 			i += m + m2 + int(l)
-			if off >= decoyOffsetMin {
-				clear(pt[start:i])
-				changed = true
+			switch {
+			case off < 4:
+				if len(heads) == cap(heads) {
+					return false
+				}
+				heads = append(heads, iframe{kind: 0x06, off: int(off), data: data})
+			case off >= decoyOffsetMin:
+				if len(cand) == cap(cand) {
+					return false
+				}
+				cand = append(cand, iframe{off: int(off), data: pt[start:i]})
 			}
 		case 0x1c:
 			var ok bool
@@ -1151,6 +1197,14 @@ func (s *initialState) normalize(d []byte) bool {
 			i += m + int(rl)
 		default:
 			return false
+		}
+	}
+	if end, ok := helloEnd(heads); ok {
+		for _, c := range cand {
+			if c.off >= end {
+				clear(c.data)
+				changed = true
+			}
 		}
 	}
 	if !changed {
