@@ -140,7 +140,7 @@ func (f *flow) encode(out *Batch, pkt []byte, now int64) error {
 	f.started = true
 	f.peer.lastSend = now
 	if f.p.init != nil && f.role == RoleClient {
-		pkt = f.rewriteInitial(pkt)
+		pkt = f.rewriteInitial(out, pkt)
 	}
 	var err error
 	f.snap.opened, err = f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)

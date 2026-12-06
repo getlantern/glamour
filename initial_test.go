@@ -201,16 +201,24 @@ func TestInitialSplitRoundTrip(t *testing.T) {
 // A packet QUIC filled with CRYPTO data has no PADDING to spend, so the
 // rewrite grows it, by no more than the compiled growth.
 func TestInitialGrowsWithinBudget(t *testing.T) {
-	ch := testClientHello(1100)
-	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
 	p, _ := CompileJSON([]byte(splitSpec), CompileOptions{})
+	// QUIC honoured the size hint: a full packet with room to grow.
+	ch := testClientHello(1040)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
+	if len(pkt)+p.initialGrowth() > 1232 {
+		t.Fatalf("test packet is %d bytes, leaving no room for %d bytes of growth", len(pkt), p.initialGrowth())
+	}
 	for seed := byte(0); seed < 32; seed++ {
 		got := encodeOne(t, clientFlow(t, splitSpec, seed), pkt)
-		if len(got) < len(pkt) || len(got) > len(pkt)+p.initialGrowth() {
-			t.Fatalf("length %d from %d, growth cap %d", len(got), len(pkt), p.initialGrowth())
+		if len(got) <= len(pkt) || len(got) > len(pkt)+p.initialGrowth() {
+			t.Fatalf("seed %d: length %d from %d, want growth in (0, %d]", seed, len(got), len(pkt), p.initialGrowth())
 		}
-		if !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
+		fr := openInitial(t, quicVersion1, got)
+		if !bytes.Equal(stream(t, fr), ch) {
 			t.Fatal("CRYPTO stream changed")
+		}
+		if n := countKind(fr, 0x06); n < 2 {
+			t.Fatalf("seed %d: %d CRYPTO frames", seed, n)
 		}
 	}
 	// A stack that ignores the size hint and fills 1250 bytes gets no growth.
@@ -225,6 +233,106 @@ func TestInitialGrowsWithinBudget(t *testing.T) {
 	}
 	if h := p.QUICHints(true); int(h.InitialPacketSize)+p.initialGrowth() > 1232 {
 		t.Fatalf("initial packet size %d leaves no room for %d bytes of growth", h.InitialPacketSize, p.initialGrowth())
+	}
+}
+
+func countKind(frames []iframe, kind byte) int {
+	n := 0
+	for _, fr := range frames {
+		if fr.kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func cryptoOffsets(frames []iframe) []int {
+	var o []int
+	for _, fr := range frames {
+		if fr.kind == 0x06 {
+			o = append(o, fr.off)
+		}
+	}
+	return o
+}
+
+func TestInitialOrderAndPings(t *testing.T) {
+	ch := testClientHello(300)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
+	spec := func(order string) string {
+		return `{"shaping": 1, "initial": {"crypto": {"pieces": 4, "order": "` + order + `"}, "ping": 2}}`
+	}
+	shuffled := false
+	for seed := byte(0); seed < 16; seed++ {
+		for _, order := range []string{"keep", "reverse", "shuffle"} {
+			fr := openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec(order), seed), pkt))
+			if n := countKind(fr, 0x01); n != 2 {
+				t.Fatalf("%s: %d PINGs, want 2", order, n)
+			}
+			o := cryptoOffsets(fr)
+			if len(o) != 4 {
+				t.Fatalf("%s: %d CRYPTO frames, want 4", order, len(o))
+			}
+			asc, desc := true, true
+			for i := 1; i < len(o); i++ {
+				asc = asc && o[i] > o[i-1]
+				desc = desc && o[i] < o[i-1]
+			}
+			switch {
+			case order == "keep" && !asc:
+				t.Fatalf("keep: offsets %v", o)
+			case order == "reverse" && !desc:
+				t.Fatalf("reverse: offsets %v", o)
+			case order == "shuffle" && !asc && !desc:
+				shuffled = true
+			}
+		}
+	}
+	if !shuffled {
+		t.Fatal("shuffle never produced an order other than ascending or descending")
+	}
+}
+
+// split_sni cuts the name even when QUIC already wrote more CRYPTO frames
+// than pieces asks for, if one of them holds the whole name.
+func TestInitialSplitSNIWithExistingFrames(t *testing.T) {
+	ch := testClientHello(300)
+	lo, hi, _ := sniRange(ch)
+	a, b := lo-10, hi+10 // the name sits whole in the middle frame
+	frames := append(append(cryptoFrame(0, ch[:a]), cryptoFrame(a, ch[a:b])...), cryptoFrame(b, ch[b:])...)
+	pkt := buildInitial(t, quicVersion1, frames, 1252)
+	spec := `{"shaping": 1, "initial": {"crypto": {"pieces": 2, "split_sni": true}}}`
+	for seed := byte(0); seed < 16; seed++ {
+		fr := openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec, seed), pkt))
+		for _, f := range fr {
+			if f.kind == 0x06 && bytes.Contains(f.data, []byte(testSNI)) {
+				t.Fatalf("seed %d: a frame still holds the whole SNI", seed)
+			}
+		}
+		if !bytes.Equal(stream(t, fr), ch) {
+			t.Fatal("CRYPTO stream changed")
+		}
+	}
+}
+
+// Two Initials encoded into one Batch without a Reset keep their own bytes:
+// a rewritten datagram doesn't alias the flow's scratch space.
+func TestInitialBatchAppend(t *testing.T) {
+	f := clientFlow(t, splitSpec, 1)
+	ch1, ch2 := testClientHello(300), testClientHello(310)
+	var b Batch
+	for _, ch := range [][]byte{ch1, ch2} {
+		if err := f.Encode(&b, buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.Len() != 2 {
+		t.Fatalf("%d datagrams", b.Len())
+	}
+	for i, ch := range [][]byte{ch1, ch2} {
+		if !bytes.Equal(stream(t, openInitial(t, quicVersion1, b.At(i).B)), ch) {
+			t.Fatalf("datagram %d carries the wrong CRYPTO stream", i)
+		}
 	}
 }
 
@@ -304,6 +412,7 @@ func TestInitialCompileErrors(t *testing.T) {
 		{`{"crypto": {"pieces": 9}}`, "1–8"},
 		{`{"crypto": {"pieces": 0}}`, "1–8"},
 		{`{"crypto": {"pieces": 1, "split_sni": true}}`, "at least 2"},
+		{`{"crypto": {"pieces": {"uniform": [1, 3]}, "split_sni": true}}`, "at least 2"},
 		{`{"crypto": {"order": "sideways"}}`, "unknown value"},
 		{`{"ping": 5}`, "0–4"},
 		{`{"crypto": {"pieces": 8}}`, "over the cap"},
@@ -313,6 +422,10 @@ func TestInitialCompileErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %v, want %q", tc.initial, err, tc.want)
 		}
+	}
+	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"ping": 1},
+		"framing": {"stages": [{"header": [{"kind": "random", "bytes": 8}]}, {"cipher": "blake2b256-xor"}]}, "key": {"kdf": "raw"}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "framing") {
+		t.Errorf("initial with framing: %v", err)
 	}
 	p, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"order": "reverse"}}}`), CompileOptions{})
 	if err != nil || p.Class() != ClientOnly || p.initialGrowth() != 0 {

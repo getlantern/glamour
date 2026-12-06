@@ -28,7 +28,8 @@ from a versioned JSON spec. It is a standalone Go module,
 `github.com/getlantern/glamour`, so warren, lantern-box and lantern-cloud can
 all import it without warren depending on lantern-box. A spec compiles once
 into an immutable `Program`. Running a packet through it walks a fixed list of
-ops with no allocation. The engine is a `net.PacketConn`/`net.Conn` wrapper, so
+ops with no allocation (rewriting a client's Initials, §3.4, is the one
+exception, and it runs only on Initials). The engine is a `net.PacketConn`/`net.Conn` wrapper, so
 it plugs in where `utpshape` and `junkDialer` plug in today, and it implements
 warren's `hy2.Shaper` interface. A track carries its spec as a new flat
 `shaping` key in `protocol_opts`. lantern-cloud validates the spec with the
@@ -472,8 +473,9 @@ qualify. Coalesced packets after the Initial are copied byte for byte.
 - Like preludes, it runs in the client flow, behind `WrapConn` (lantern-box's
   outbound). `WrapPacketConn` and `Shaper` don't run it, since they never act
   as a client.
-- With framing stages present, the compiler warns: the framing hides the
-  Initial from the censor, so rewriting it changes nothing on the wire.
+- It can't be combined with framing stages, and the compiler says so. The
+  framing hides the Initial from the censor anyway, and its overhead would
+  come on top of the growth the 1232-byte budget reserves.
 
 **Class.** The compiler derives the class from the operations used, the same
 way framing stages do:
@@ -1117,7 +1119,9 @@ so v1 has none. Every per-packet path is straight-line apart from message
 dispatch.
 
 **No allocation on the hot path.** The guarantee is
-`testing.AllocsPerRun == 0` for `Encode` and `Decode`. Concretely:
+`testing.AllocsPerRun == 0` for `Encode` and `Decode`, except fragment
+reassembly and the rewrite of a client's Initials (§3.4), which derives that
+Initial's keys. Concretely:
 
 - Header, padding and cipher are fused into one pass that copies the QUIC
   payload into the outgoing buffer. That copy has to happen anyway, because the

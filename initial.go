@@ -82,7 +82,7 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 			}
 			c.pieces, maxPieces = d, d.hi
 		}
-		if cs.SplitSNI && maxPieces < 2 {
+		if cs.SplitSNI && (c.pieces == nil || c.pieces.lo < 2) {
 			return errors.New("initial.crypto.split_sni needs pieces of at least 2")
 		}
 		c.splitSNI = cs.SplitSNI
@@ -116,7 +116,9 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 	}
 	p.init = c
 	if p.HasFraming() {
-		p.warnings = append(p.warnings, "initial: the framing stages hide the Initial from the censor, so rewriting it changes nothing on the wire")
+		// The framing hides the Initial from the censor, and its overhead
+		// would come on top of the growth the IPv6 budget reserves.
+		return errors.New("initial: can't be combined with framing stages, which hide the Initial from the censor anyway")
 	}
 	return nil
 }
@@ -154,7 +156,9 @@ type iframe struct {
 // rewriteInitial returns pkt with its leading client Initial packet
 // rewritten, or pkt itself when it isn't one the engine can rewrite. Short
 // header packets, which are nearly all of them, return after one byte test.
-func (f *flow) rewriteInitial(pkt []byte) []byte {
+// A rewritten packet lives in the next free buffer of out, so a Batch entry
+// never aliases the flow's scratch space, which the next Initial reuses.
+func (f *flow) rewriteInitial(out *Batch, pkt []byte) []byte {
 	if len(pkt) == 0 || pkt[0]&0x80 == 0 {
 		return pkt
 	}
@@ -173,7 +177,8 @@ func (f *flow) rewriteInitial(pkt []byte) []byte {
 	if !ok {
 		return pkt
 	}
-	return f.ini.out[:n]
+	b := out.buf()
+	return b[:copy(b, f.ini.out[:n])]
 }
 
 // initialHeader is the parsed long header of an Initial packet.
@@ -639,20 +644,23 @@ func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint6
 	}
 	want := int(c.pieces.sample(r, seed))
 	extra := want - len(crypto)
-	if extra <= 0 {
-		return crypto
-	}
 	total := 0
 	for _, fr := range crypto {
 		total += len(fr.data)
 	}
 	// Cuts are positions in the concatenation of the frames' data, never at
-	// a frame boundary, so every cut makes one more piece.
+	// a frame boundary, so every cut makes one more piece. The SNI cut is
+	// made whenever one frame holds the whole name, however many frames
+	// QUIC already wrote; it counts as one of the extra pieces, and since
+	// pieces is at least 2 it never adds more frames than growth allows.
 	cuts := s.cuts[:0]
 	if c.splitSNI {
 		if lo, hi, ok := s.findSNI(crypto); ok && hi-lo >= 2 {
 			cuts = append(cuts, lo+1+int(r.Uint64()%uint64(hi-lo-1)))
 		}
+	}
+	if extra <= 0 && len(cuts) == 0 {
+		return crypto
 	}
 	for tries := 0; len(cuts) < extra && tries < 8*capInitialPieces; tries++ {
 		if total < 2 {

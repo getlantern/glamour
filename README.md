@@ -88,4 +88,5 @@ library, `x/crypto` and `x/sys`. It checks:
 `TestThroughput` there prints the §13 table. On an M-series laptop over
 loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its
 Salamander beats sing-quic's (≈121 vs ≈105 MB/s). Encode and decode are
-allocation-free for every spec except fragment reassembly.
+allocation-free for every spec except fragment reassembly and the rewrite
+of a client's Initials, which allocates only while handling an Initial.
