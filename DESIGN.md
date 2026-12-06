@@ -468,7 +468,7 @@ A `client_only` spec that may add more doesn't compile. An `engine` spec
 compiles with a note: the excess must come from PADDING, and the fallback
 below keeps its engine operations when it isn't there. For a `client_only`
 spec the limit binds before the per-field ranges do: `pieces` 8 alone needs
-35 bytes, so its most is 7 pieces, or 6 with up to 4 PINGs.
+35 bytes, so its most is 7 pieces with up to 2 PINGs, or 6 with up to 4.
 
 When the full plan doesn't fit and the spec has `engine` operations, the
 rewrite tries again without the extra CRYPTO cuts and PINGs, keeping the

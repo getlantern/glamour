@@ -445,7 +445,7 @@ func TestInitialCompileErrors(t *testing.T) {
 		}
 	}
 	// More growth than can be reserved is an error for a client_only spec,
-	// and a warning for an engine one, whose fallback keeps its engine
+	// and a note for an engine one, whose fallback keeps its engine
 	// operations: the rest must come from PADDING.
 	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 8}}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "over the cap") {
 		t.Errorf("client_only pieces 8: %v", err)
@@ -454,8 +454,8 @@ func TestInitialCompileErrors(t *testing.T) {
 	if p, err := CompileJSON([]byte(engine8), CompileOptions{Strict: true}); err != nil || !slices.ContainsFunc(p.Notes(), func(n string) bool { return strings.Contains(n, "PADDING") }) {
 		t.Errorf("engine pieces 8, strict: %v", err)
 	}
-	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 8}}, "framing": {"stages": [{"header": [{"kind": "random", "bytes": 8}]}, {"cipher": "blake2b256-xor"}]}, "key": {"kdf": "raw"}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "framing") {
-		t.Errorf("pieces 8 with framing: %v", err)
+	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 9}}, "framing": {"stages": [{"header": [{"kind": "random", "bytes": 8}]}, {"cipher": "blake2b256-xor"}]}, "key": {"kdf": "raw"}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "framing") {
+		t.Errorf("bad pieces with framing: %v", err)
 	}
 	if p, err := CompileJSON([]byte(engine8), CompileOptions{}); err != nil || p.initialGrowth() != capInitialGrowth || !strings.Contains(p.Explain(), "at most 35 bytes, 32 of them reserved") {
 		t.Errorf("engine pieces 8: %v", err)

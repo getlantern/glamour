@@ -137,6 +137,11 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 	if s == nil {
 		return nil
 	}
+	if p.HasFraming() {
+		// The framing hides the Initial from the censor, and its overhead
+		// would come on top of the growth the IPv6 budget reserves.
+		return errors.New("initial: can't be combined with framing stages, which hide the Initial from the censor anyway")
+	}
 	if s.Crypto == nil && s.Ping == nil && s.Header == nil && s.ACK == nil && len(s.Decoy) == 0 {
 		return errors.New("initial: no operations")
 	}
@@ -186,11 +191,6 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		return err
 	}
 	grow := int(maxPieces-1)*maxCryptoFrameHdr + int(maxPings) + maxEngine
-	if p.HasFraming() {
-		// The framing hides the Initial from the censor, and its overhead
-		// would come on top of the growth the IPv6 budget reserves.
-		return errors.New("initial: can't be combined with framing stages, which hide the Initial from the censor anyway")
-	}
 	c.growth, c.maxGrowth = min(grow, capInitialGrowth), grow
 	switch {
 	case grow > capInitialGrowth && !c.engine:
