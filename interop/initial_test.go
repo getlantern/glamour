@@ -69,7 +69,7 @@ type connPacketConn struct {
 }
 
 func (c *connPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, err := c.Conn.Read(b)
+	n, err := c.Read(b)
 	return n, c.peer, err
 }
 
@@ -77,7 +77,7 @@ func (c *connPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
 	c.rec.mu.Lock()
 	c.rec.out = append(c.rec.out, append([]byte(nil), b...))
 	c.rec.mu.Unlock()
-	return c.Conn.Write(b)
+	return c.Write(b)
 }
 
 // cryptoFrames decrypts a client Initial independently of glamour's own
