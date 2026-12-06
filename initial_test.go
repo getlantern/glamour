@@ -444,13 +444,18 @@ func TestInitialCompileErrors(t *testing.T) {
 			t.Errorf("%s: got %v, want %q", tc.initial, err, tc.want)
 		}
 	}
-	// More growth than can be reserved is a warning: the rest must come
-	// from PADDING.
-	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 8}}}`), CompileOptions{Strict: true}); err == nil || !strings.Contains(err.Error(), "PADDING") {
-		t.Errorf("pieces 8, strict: %v", err)
+	// More growth than can be reserved is an error for a client_only spec,
+	// and a warning for an engine one, whose fallback keeps its engine
+	// operations: the rest must come from PADDING.
+	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 8}}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "over the cap") {
+		t.Errorf("client_only pieces 8: %v", err)
 	}
-	if p, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 8}}}`), CompileOptions{}); err != nil || p.initialGrowth() != capInitialGrowth {
-		t.Errorf("pieces 8: %v", err)
+	engine8 := `{"shaping": 1, "initial": {"crypto": {"pieces": 8}, "header": {"reserved_bits": 1}}}`
+	if _, err := CompileJSON([]byte(engine8), CompileOptions{Strict: true}); err == nil || !strings.Contains(err.Error(), "PADDING") {
+		t.Errorf("engine pieces 8, strict: %v", err)
+	}
+	if p, err := CompileJSON([]byte(engine8), CompileOptions{}); err != nil || p.initialGrowth() != capInitialGrowth || !strings.Contains(p.Explain(), "at most 35 bytes, 32 of them reserved") {
+		t.Errorf("engine pieces 8: %v", err)
 	}
 	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"ping": 1},
 		"framing": {"stages": [{"header": [{"kind": "random", "bytes": 8}]}, {"cipher": "blake2b256-xor"}]}, "key": {"kdf": "raw"}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "framing") {
@@ -883,10 +888,11 @@ func TestInitialEngineFallback(t *testing.T) {
 	pkt, ch := tightInitial(t, 26, 30)
 	engine := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 20}], "crypto": {"pieces": 3}, "ping": 2}}`
 	// Reversing QUIC's two frames would show a fallback; there must be none.
-	clientOnly := `{"shaping": 1, "initial": {"crypto": {"pieces": 8, "order": "reverse"}}}`
-	two := buildInitial(t, quicVersion1, append(cryptoFrame(0, ch[:500]), cryptoFrame(500, ch[500:])...), 0)
-	if capPaddedNoDF-len(two) >= 7*maxCryptoFrameHdr {
-		t.Fatalf("two-frame fixture is %d bytes, leaving room for 8 pieces", len(two))
+	clientOnly := `{"shaping": 1, "initial": {"crypto": {"pieces": 7, "order": "reverse"}}}`
+	_, ch2 := tightInitial(t, 12, 16)
+	two := buildInitial(t, quicVersion1, append(cryptoFrame(0, ch2[:500]), cryptoFrame(500, ch2[500:])...), 0)
+	if capPaddedNoDF-len(two) >= 5*3 {
+		t.Fatalf("two-frame fixture is %d bytes, leaving room for 5 more pieces", len(two))
 	}
 	for seed := byte(0); seed < 8; seed++ {
 		got := encodeOne(t, clientFlow(t, engine, seed), pkt)
@@ -932,5 +938,57 @@ func TestInitialEngineExplain(t *testing.T) {
 		if !strings.Contains(p.Explain(), want) {
 			t.Errorf("Explain lacks %q:\n%s", want, p.Explain())
 		}
+	}
+}
+
+// The engine fallback is for a valid plan that doesn't fit; a plan that
+// fails for too few cut positions leaves the packet alone.
+func TestInitialFallbackOnlyForRoom(t *testing.T) {
+	spec := `{"shaping": 1, "initial": {"crypto": {"pieces": 6}, "decoy": [{"offset": 9000, "size": 4}]}}`
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, []byte{0x01, 0, 0, 0}), 1252)
+	for seed := byte(0); seed < 8; seed++ {
+		if got := encodeOne(t, clientFlow(t, spec, seed), pkt); !bytes.Equal(got, pkt) {
+			t.Fatalf("seed %d: a 4-byte ClientHello can't take 6 pieces, but the packet was rewritten", seed)
+		}
+	}
+}
+
+// Decoys never overlap: a later one landing on an earlier one moves past it.
+func TestInitialDecoysDontOverlap(t *testing.T) {
+	spec := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 64}, {"offset": 9010, "size": 8}]}}`
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, testClientHello(300)), 1252)
+	fr := openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt))
+	if offs := cryptoOffsets(fr); !slices.Equal(offs, []int{9000, 9064, 0}) {
+		t.Fatalf("CRYPTO frames at %v, want 9000, 9064 and the ClientHello", offs)
+	}
+	if overlapping(fr) {
+		t.Fatal("overlapping CRYPTO frames")
+	}
+}
+
+// The decoy ClientHello parses as a QUIC TLS 1.3 one carrying its SNI.
+func TestDecoyHelloShape(t *testing.T) {
+	h := decoyHello("allowed.example")
+	if lo, hi, ok := sniRange(h); !ok || string(h[lo:hi]) != "allowed.example" {
+		t.Fatal("SNI not found")
+	}
+	if int(h[1])<<16|int(h[2])<<8|int(h[3]) != len(h)-4 {
+		t.Fatal("handshake length wrong")
+	}
+	for _, ext := range [][]byte{{0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04}, {0x00, 0x39, 0x00, 0x00}} {
+		if !bytes.Contains(h, ext) {
+			t.Errorf("missing extension % x", ext[:2])
+		}
+	}
+}
+
+// Engine Initial specs leave the Initial readable, so they get the v1 note.
+func TestInitialEngineV1Note(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"header": {"reserved_bits": 1}}, "transport": {"quic": {"versions": ["v1", "v2"]}}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(p.Notes(), func(n string) bool { return strings.Contains(n, "starts with v1") }) {
+		t.Fatalf("no v1 note: %q", p.Notes())
 	}
 }

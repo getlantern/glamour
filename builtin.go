@@ -134,7 +134,11 @@ func (p *Program) Explain() string {
 			}
 			fmt.Fprintf(&b, ", decoy CRYPTO at %s (%s, %s)", distString(d.offset), what, where)
 		}
-		fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
+		if c.maxGrowth > c.growth {
+			fmt.Fprintf(&b, "; grows an Initial by at most %d bytes, %d of them reserved and the rest from PADDING\n", c.maxGrowth, c.growth)
+		} else {
+			fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
+		}
 	}
 	for i, l := range p.layers {
 		kind := "header"

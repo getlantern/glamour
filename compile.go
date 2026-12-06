@@ -1445,7 +1445,10 @@ func (p *Program) matchGecko() bool {
 }
 
 func (p *Program) warn() {
-	if p.class != ClientOnly {
+	// Engine-class Initial rewrites still leave the Initial readable, so
+	// the v1 note applies to them as to client_only specs.
+	engineInitial := p.class == Engine && p.init != nil && p.init.engine
+	if p.class != ClientOnly && !engineInitial {
 		return
 	}
 	// The censors match QUIC v1 in the Initial, which is the first version
@@ -1461,6 +1464,9 @@ func (p *Program) warn() {
 	// version the same way, so the reply doesn't single out hysteria2, and
 	// the version-negotiation trick is a documented working circumvention
 	// against the GFW (Zohaib et al. §7).
+	if p.class != ClientOnly {
+		return
+	}
 	for i, pr := range p.preludes {
 		if pr.longHeaderAtLeast1200(p.lim.wire) {
 			p.notes = append(p.notes, fmt.Sprintf(

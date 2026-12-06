@@ -111,11 +111,12 @@ const (
 )
 
 type initialCfg struct {
-	pieces   *dist // nil: leave CRYPTO frames whole
-	splitSNI bool
-	order    uint8
-	ping     *dist
-	growth   int // what QUIC is asked to leave room for, at most capInitialGrowth
+	pieces    *dist // nil: leave CRYPTO frames whole
+	splitSNI  bool
+	order     uint8
+	ping      *dist
+	growth    int // what QUIC is asked to leave room for, at most capInitialGrowth
+	maxGrowth int // the most a rewrite can add; above growth only for engine specs, from PADDING
 
 	reserved   byte // 0 or the reserved-bits value
 	ackLargest *dist
@@ -185,8 +186,11 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		return err
 	}
 	grow := int(maxPieces-1)*maxCryptoFrameHdr + int(maxPings) + maxEngine
-	c.growth = min(grow, capInitialGrowth)
-	if grow > capInitialGrowth {
+	c.growth, c.maxGrowth = min(grow, capInitialGrowth), grow
+	switch {
+	case grow > capInitialGrowth && !c.engine:
+		return fmt.Errorf("initial: a rewrite may add %d bytes, over the cap of %d that can be reserved from the Initial (§3.4)", grow, capInitialGrowth)
+	case grow > capInitialGrowth:
 		p.warnings = append(p.warnings, fmt.Sprintf(
 			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts and PINGs, and goes out unrewritten if the rest still doesn't fit",
 			grow, capInitialGrowth))
@@ -302,8 +306,10 @@ func checkHostname(h string) error {
 	return nil
 }
 
-// decoyHello builds a minimal TLS 1.3 ClientHello whose only extension is
-// server_name. Bytes 6–37 are the random field, filled per packet.
+// decoyHello builds a minimal QUIC TLS 1.3 ClientHello: server_name,
+// supported_versions (TLS 1.3 only) and empty quic_transport_parameters, so
+// a parser that insists on a QUIC ClientHello still reads its SNI. Bytes
+// 6–37 are the random field, filled per packet.
 func decoyHello(sni string) []byte {
 	ext := binary.BigEndian.AppendUint16(nil, 0) // server_name
 	ext = binary.BigEndian.AppendUint16(ext, uint16(len(sni)+5))
@@ -311,6 +317,8 @@ func decoyHello(sni string) []byte {
 	ext = append(ext, 0)
 	ext = binary.BigEndian.AppendUint16(ext, uint16(len(sni)))
 	ext = append(ext, sni...)
+	ext = append(ext, 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04) // supported_versions: TLS 1.3
+	ext = append(ext, 0x00, 0x39, 0x00, 0x00)                   // quic_transport_parameters, empty
 	body := []byte{0x03, 0x03}
 	body = append(body, make([]byte, 32)...)
 	body = append(body, 0)                // legacy_session_id
@@ -736,16 +744,18 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	room := len(pt) + min(c.growth, max(0, capPaddedNoDF-len(pkt)))
 	var items []iframe
 	need := 0
-	// The full plan first. If it doesn't fit and the spec has engine
-	// operations, the one without extra CRYPTO cuts and PINGs, which keeps
-	// them; without engine operations that plan would change nothing.
+	// The full plan first. If it is valid but doesn't fit and the spec has
+	// engine operations, the one without extra CRYPTO cuts and PINGs, which
+	// keeps them; without engine operations that plan would change nothing.
+	// A full plan that fails for any other reason (too few cut positions,
+	// the frame cap) leaves the packet alone.
 	for _, full := range []bool{true, false} {
 		if !full && !c.engine {
 			break
 		}
 		items, ok = s.plan(c, s.frames[:nf], r, seed, full)
 		if !ok {
-			continue
+			break
 		}
 		need = 0
 		for i := range items {
@@ -817,8 +827,10 @@ func putVarintWidth(b []byte, v int) {
 // packet's other frames, decoys placed first, the CRYPTO pieces with PINGs
 // scattered among them, and decoys placed last. Without full it adds no
 // extra CRYPTO cuts and no PINGs. Either way it fails, so the packet goes out
-// as QUIC wrote it, rather than send fewer pieces, PINGs or decoys than that
-// shape calls for.
+// as QUIC wrote it, rather than send fewer pieces or PINGs than that shape
+// calls for. Decoys follow DESIGN §3.4: only in the packet carrying the
+// ClientHello's header, past its end and clear of each other, and one that
+// then runs past the crypto stream's cap is left out.
 func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64, full bool) ([]iframe, bool) {
 	items := s.items[:0]
 	if c.ackLargest != nil {
@@ -838,15 +850,28 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 	// is left out.
 	var last []iframe
 	end, first := helloEnd(crypto)
+	var spans [capInitialDecoys][2]int
+	placed := spans[:0]
 	for i := range c.decoys {
 		if !first {
 			break
 		}
 		d := s.decoyFrame(i, &c.decoys[i], r, seed)
 		d.off = max(d.off, end)
+		// No QUIC stack sends overlapping CRYPTO data, so a decoy that
+		// lands on an earlier one moves past it.
+		for moved := true; moved; {
+			moved = false
+			for _, p := range placed {
+				if d.off < p[1] && p[0] < d.off+len(d.data) {
+					d.off, moved = p[1], true
+				}
+			}
+		}
 		if d.off+len(d.data) > maxCryptoOffset {
 			continue
 		}
+		placed = append(placed, [2]int{d.off, d.off + len(d.data)})
 		if c.decoys[i].last {
 			last = append(last, d)
 		} else {

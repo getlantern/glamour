@@ -445,7 +445,7 @@ fingerprint are TLS settings (`transport.tls`, below) or need photon.
     "at": "first"                            // first (default, before the real CRYPTO) or last
   }, {
     "offset": 12288,
-    "client_hello": { "sni": "allowed.example" }  // a minimal ClientHello carrying only this SNI
+    "client_hello": { "sni": "allowed.example" }  // a minimal QUIC TLS 1.3 ClientHello carrying this SNI
   }]
 }
 ```
@@ -464,8 +464,9 @@ ML-KEM key share), it may grow the packet. The most a rewrite can add is:
 
 Up to 32 bytes of that (the *growth*) is reserved. `QUICHints` subtracts it
 from the initial packet size (§6), so a grown Initial still fits 1232 bytes.
-A spec that may add more compiles with a warning: the excess must come from
-PADDING.
+A `client_only` spec that may add more doesn't compile. An `engine` spec
+compiles with a warning: the excess must come from PADDING, and the fallback
+below keeps its engine operations when it isn't there.
 
 When the full plan doesn't fit and the spec has `engine` operations, the
 rewrite tries again without the extra CRYPTO cuts and PINGs, keeping the
@@ -537,8 +538,9 @@ client may send:
 - decoys go only into the Initial that carries the CRYPTO frame at offset 0,
   at offsets of 8192 or more and at or past the end of the ClientHello. A
   drawn offset that falls inside a longer ClientHello moves to just past its
-  end; if the decoy then no longer fits under the 16 KiB crypto-stream cap,
-  it is left out.
+  end, and one that lands on an earlier decoy moves past that one, since no
+  QUIC stack sends overlapping CRYPTO data. If the decoy then no longer fits
+  under the 16 KiB crypto-stream cap, it is left out.
 
 So the server strips client-Initial ACKs at or above 65536. It strips a CRYPTO
 frame only from a packet that also carries offset 0, and only when the frame
