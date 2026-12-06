@@ -451,8 +451,11 @@ func TestInitialCompileErrors(t *testing.T) {
 		t.Errorf("client_only pieces 8: %v", err)
 	}
 	engine8 := `{"shaping": 1, "initial": {"crypto": {"pieces": 8}, "header": {"reserved_bits": 1}}}`
-	if _, err := CompileJSON([]byte(engine8), CompileOptions{Strict: true}); err == nil || !strings.Contains(err.Error(), "PADDING") {
+	if p, err := CompileJSON([]byte(engine8), CompileOptions{Strict: true}); err != nil || !slices.ContainsFunc(p.Notes(), func(n string) bool { return strings.Contains(n, "PADDING") }) {
 		t.Errorf("engine pieces 8, strict: %v", err)
+	}
+	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 8}}, "framing": {"stages": [{"header": [{"kind": "random", "bytes": 8}]}, {"cipher": "blake2b256-xor"}]}, "key": {"kdf": "raw"}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "framing") {
+		t.Errorf("pieces 8 with framing: %v", err)
 	}
 	if p, err := CompileJSON([]byte(engine8), CompileOptions{}); err != nil || p.initialGrowth() != capInitialGrowth || !strings.Contains(p.Explain(), "at most 35 bytes, 32 of them reserved") {
 		t.Errorf("engine pieces 8: %v", err)

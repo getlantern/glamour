@@ -465,15 +465,17 @@ ML-KEM key share), it may grow the packet. The most a rewrite can add is:
 Up to 32 bytes of that (the *growth*) is reserved. `QUICHints` subtracts it
 from the initial packet size (§6), so a grown Initial still fits 1232 bytes.
 A `client_only` spec that may add more doesn't compile. An `engine` spec
-compiles with a warning: the excess must come from PADDING, and the fallback
-below keeps its engine operations when it isn't there.
+compiles with a note: the excess must come from PADDING, and the fallback
+below keeps its engine operations when it isn't there. For a `client_only`
+spec the limit binds before the per-field ranges do: `pieces` 8 alone needs
+35 bytes, so its most is 7 pieces, or 6 with up to 4 PINGs.
 
 When the full plan doesn't fit and the spec has `engine` operations, the
 rewrite tries again without the extra CRYPTO cuts and PINGs, keeping the
 engine operations. That second shape sends the CRYPTO frames as QUIC cut them
 (still reordered), so a `split_sni` cut is lost with it. If it doesn't fit
 either, or the spec is `client_only`, the packet goes out as QUIC wrote it. A decoy ClientHello (about
-60 bytes plus the SNI) therefore applies only to Initials with PADDING to
+70 bytes plus the SNI) therefore applies only to Initials with PADDING to
 spare. `initial-decoy` keeps its worst case at 29 bytes, so it always fits a
 packet QUIC sized by the hint.
 

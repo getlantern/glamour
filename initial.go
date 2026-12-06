@@ -186,21 +186,23 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		return err
 	}
 	grow := int(maxPieces-1)*maxCryptoFrameHdr + int(maxPings) + maxEngine
-	c.growth, c.maxGrowth = min(grow, capInitialGrowth), grow
-	switch {
-	case grow > capInitialGrowth && !c.engine:
-		return fmt.Errorf("initial: a rewrite may add %d bytes, over the cap of %d that can be reserved from the Initial (§3.4)", grow, capInitialGrowth)
-	case grow > capInitialGrowth:
-		p.warnings = append(p.warnings, fmt.Sprintf(
-			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts and PINGs, and goes out unrewritten if the rest still doesn't fit",
-			grow, capInitialGrowth))
-	}
-	p.init = c
 	if p.HasFraming() {
 		// The framing hides the Initial from the censor, and its overhead
 		// would come on top of the growth the IPv6 budget reserves.
 		return errors.New("initial: can't be combined with framing stages, which hide the Initial from the censor anyway")
 	}
+	c.growth, c.maxGrowth = min(grow, capInitialGrowth), grow
+	switch {
+	case grow > capInitialGrowth && !c.engine:
+		return fmt.Errorf("initial: a rewrite may add %d bytes, over the cap of %d that can be reserved from the Initial (§3.4)", grow, capInitialGrowth)
+	case grow > capInitialGrowth:
+		// A note, not a warning: the engine fallback is the designed answer,
+		// and every client_hello decoy is bigger than the reserve.
+		p.notes = append(p.notes, fmt.Sprintf(
+			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts and PINGs, and goes out unrewritten if the rest still doesn't fit",
+			grow, capInitialGrowth))
+	}
+	p.init = c
 	return nil
 }
 
