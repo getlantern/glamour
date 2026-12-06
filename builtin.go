@@ -255,6 +255,9 @@ func transportString(t Transport) string {
 	if t.BBRProfile != "" {
 		add("bbr=%s", t.BBRProfile)
 	}
+	if t.SNI != SNIKeep {
+		add("sni=%s (pinned certificate)", []string{"keep", "punycode_hex", "none"}[t.SNI])
+	}
 	if t.HopInterval != 0 {
 		add("hop=%s", t.HopInterval)
 		if t.HopIntervalMax != 0 {

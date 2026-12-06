@@ -29,8 +29,12 @@ opts.Shaper = &glamour.Shaper{Program: prog}
 
 Specs can also carry every hysteria2 and QUIC knob (windows, idle timeout,
 keepalive, initial packet size, Brutal rates, BBR profile, hop interval,
-Chrome parrot, QUIC versions, client source ports) in a `transport` section
-(§3.3), so tuning a track needs no client release. §4.7 summarises what the
+Chrome parrot, QUIC versions, client source ports, an SNI transform) in a
+`transport` section (§3.3), so tuning a track needs no client release. The
+SNI transform (`tls.sni`: `punycode_hex` or `none`) is applied with
+`Transport.ServerName`, and whenever it changes the name,
+`Transport.RequirePin` tells the client to verify the server by a pinned
+certificate and refuse to dial without one. §4.7 summarises what the
 GFW and Russia's TSPU measurably do to QUIC, and which specs and knobs evade
 each. An `initial` section (§3.4) rewrites the frames inside the client's
 own QUIC Initials, the strategies §4.8 collects from CircumVolve.
@@ -87,6 +91,10 @@ library, `x/crypto` and `x/sys`. It checks:
   server, which rejects each one, and against the same server behind
   glamour's inbound, which normalizes the Initials and completes every
   handshake.
+- `tls.sni` `none` and `punycode_hex` against a quic-go server with a known
+  certificate: the real name never appears in the first Initial (a control
+  dial with the real name shows it there), a correct SPKI pin connects and a
+  wrong one fails.
 - Preludes against a stock hysteria2 server: junk draws no reply, and the
   quicprelude default draws Version Negotiation, which is the §4.2 finding.
 

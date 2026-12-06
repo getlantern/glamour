@@ -1,8 +1,10 @@
 package glamour
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -39,8 +41,22 @@ type TransportSpec struct {
 	// deployer's job, since server ports are deployment config the spec
 	// doesn't see.
 	ClientPorts []int `json:"client_ports,omitempty"`
+	// TLS holds knobs for the client's TLS ClientHello.
+	TLS *TLSSpec `json:"tls,omitempty"`
 	// Server holds knobs only the inbound applies.
 	Server *ServerTransportSpec `json:"server,omitempty"`
+}
+
+// TLSSpec holds the client's TLS knobs. They are transforms, not values, so
+// a spec stays free of any track's domain and the bandit can assign one arm
+// to any track.
+type TLSSpec struct {
+	// SNI transforms the server name the track dials with: "keep" (the
+	// default), "punycode_hex" (CircumVolve's xn-- plus the hex of the
+	// name's ASCII bytes, which no keyword blocklist matches) or "none"
+	// (no server_name extension). Anything but "keep" means the client must
+	// verify the server by a pinned certificate (Transport.RequirePin).
+	SNI string `json:"sni,omitempty"`
 }
 
 // QUICSpec mirrors sing-quic's QUICOptions.
@@ -96,9 +112,55 @@ type Transport struct {
 	QUICVersions                 [2]uint32
 	ClientPortMin, ClientPortMax int
 
+	// SNI is the server-name transform; SNIKeep, the zero value, leaves the
+	// name alone. Apply it with ServerName.
+	SNI SNIMode
+
 	IgnoreClientBandwidth Opt
 	UDPTimeout            time.Duration
 }
+
+// SNIMode is a server-name transform.
+type SNIMode uint8
+
+const (
+	SNIKeep SNIMode = iota
+	SNIPunycodeHex
+	SNINone
+)
+
+// maxLabelHex is the hex that fits one DNS label after the "xn--" prefix.
+const maxLabelHex = 63 - len("xn--")
+
+// ServerName returns the name the client's ClientHello carries for a track
+// that dials name: name itself, "" for no SNI, or the punycode-hex form.
+// That form is "xn--" followed by the hex of name's bytes (CircumVolve,
+// CCS 2026: cloudflare.com becomes xn--636c6f7564666c6172652e636f6d). A
+// name longer than 29 bytes doesn't fit one 63-byte label, so its hex is
+// split across labels of at most 59 hex digits, each with its own prefix.
+func (t Transport) ServerName(name string) string {
+	switch t.SNI {
+	case SNINone:
+		return ""
+	case SNIPunycodeHex:
+		h := hex.EncodeToString([]byte(name))
+		var labels []string
+		for len(h) > 0 {
+			n := min(len(h), maxLabelHex)
+			labels = append(labels, "xn--"+h[:n])
+			h = h[n:]
+		}
+		return strings.Join(labels, ".")
+	}
+	return name
+}
+
+// RequirePin reports whether the client must verify the server by a pinned
+// certificate rather than by name. It does whenever the SNI is changed or
+// removed: the certificate can't match the name sent, and skipping
+// verification instead would let anyone in the path impersonate the server.
+// A client that has no pin for the track must refuse to dial.
+func (t Transport) RequirePin() bool { return t.SNI != SNIKeep }
 
 // Opt is an optional boolean: unset (keep the deployment's value), on or
 // off. A value type, unlike *bool, so Transport stays comparable with ==.
@@ -269,6 +331,17 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 		errs = append(errs, errors.New("hop_interval_max_ms needs hop_interval_ms"))
 	}
 	out.ChromeParrot = optOf(t.ChromeParrot)
+	if tl := t.TLS; tl != nil {
+		switch tl.SNI {
+		case "", "keep":
+		case "punycode_hex":
+			out.SNI = SNIPunycodeHex
+		case "none":
+			out.SNI = SNINone
+		default:
+			errs = append(errs, fmt.Errorf("tls.sni must be keep, punycode_hex or none, not %q", tl.SNI))
+		}
+	}
 	if r := t.ClientPorts; r != nil {
 		// A list rather than [2]int: encoding/json silently drops extra array
 		// elements, and two spellings of a spec must not share a hash.
