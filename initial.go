@@ -278,7 +278,7 @@ func (c *initialCfg) compileEngine(s *InitialSpec, nextID func() int) (int, erro
 			}
 			dc.size, maxLen = sz, int(sz.hi)
 		}
-		if off.lo < decoyOffsetMin || off.hi+int64(maxLen) > maxCryptoOffset {
+		if off.lo < decoyOffsetMin || off.hi > int64(maxCryptoOffset-maxLen) {
 			return 0, fmt.Errorf("%s.offset: values must be %d or more, and offset plus content at most %d", what, decoyOffsetMin, maxCryptoOffset)
 		}
 		switch ds.At {
@@ -751,9 +751,15 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	// keeps them; without engine operations that plan would change nothing.
 	// A full plan that fails for any other reason (too few cut positions,
 	// the frame cap) leaves the packet alone.
+	// The fallback replays the full plan's draws, so it keeps the very
+	// engine operations the full plan chose rather than drawing new ones.
+	saved := *r
 	for _, full := range []bool{true, false} {
 		if !full && !c.engine {
 			break
+		}
+		if !full {
+			*r = saved
 		}
 		items, ok = s.plan(c, s.frames[:nf], r, seed, full)
 		if !ok {

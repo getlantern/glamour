@@ -432,6 +432,7 @@ func TestInitialCompileErrors(t *testing.T) {
 		{`{"ack": {"largest": 100000, "ranges": 5}}`, "0–4"},
 		{`{"decoy": [{"offset": 100, "size": 8}]}`, "8192 or more"},
 		{`{"decoy": [{"offset": 16380, "size": 8}]}`, "at most 16383"},
+		{`{"decoy": [{"offset": {"uniform": [9000, 9223372036854775807]}, "size": 8}]}`, "at most 16383"},
 		{`{"decoy": [{"offset": 9000}]}`, "needs size or client_hello"},
 		{`{"decoy": [{"offset": 9000, "size": 8, "client_hello": {"sni": "a.example"}}]}`, "replaces size"},
 		{`{"decoy": [{"offset": 9000, "client_hello": {"sni": "a b"}}]}`, "hostname"},
@@ -993,5 +994,46 @@ func TestInitialEngineV1Note(t *testing.T) {
 	}
 	if !slices.ContainsFunc(p.Notes(), func(n string) bool { return strings.Contains(n, "starts with v1") }) {
 		t.Fatalf("no v1 note: %q", p.Notes())
+	}
+}
+
+// The engine fallback keeps the engine operations the full plan drew: here
+// the decoy's per-packet size is the one the full plan picked.
+func TestInitialFallbackKeepsDraws(t *testing.T) {
+	pkt, ch := tightInitial(t, 26, 30)
+	spec := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": {"uniform": [1, 20]}}], "crypto": {"pieces": 3}, "ping": 2}}`
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seed := byte(0); seed < 32; seed++ {
+		var k [32]byte
+		k[0] = seed
+		var full initialState
+		items, ok := full.plan(p.init, []iframe{{kind: 0x06, data: ch}}, newPRNG(k), 7, true)
+		if !ok {
+			t.Fatal("full plan failed")
+		}
+		want := -1
+		for _, it := range items {
+			if it.kind == 0x06 && it.off >= decoyOffsetMin {
+				want = len(it.data)
+			}
+		}
+		var s initialState
+		cp := append([]byte(nil), pkt...)
+		n, ok := s.rewrite(p.init, quicVersion1, cp, newPRNG(k), 7)
+		if !ok {
+			continue // the decoy alone didn't fit
+		}
+		got := -1
+		for _, fr := range openInitial(t, quicVersion1, s.out[:n]) {
+			if fr.kind == 0x06 && fr.off >= decoyOffsetMin {
+				got = len(fr.data)
+			}
+		}
+		if countKind(openInitial(t, quicVersion1, s.out[:n]), 0x01) == 0 && got != want {
+			t.Fatalf("seed %d: fallback decoy is %d bytes, the full plan drew %d", seed, got, want)
+		}
 	}
 }
