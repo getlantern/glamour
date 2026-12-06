@@ -1384,6 +1384,9 @@ func (p *Program) compileOuter(s string) error {
 
 func (p *Program) classify() {
 	switch {
+	case p.init != nil && p.init.engine:
+		// A stock server closes the connection on these Initials.
+		p.class = Engine
 	case len(p.layers) == 0:
 		p.class = ClientOnly
 	case p.matchSalamander():

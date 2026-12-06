@@ -53,6 +53,7 @@ Built-in specs (`glamour.Builtin(name)`, files in [`specs/`](specs)):
 | `webrtc-dtls` | engine | STUN preludes + DTLS 1.2 framing (§4.6) |
 | `h3-tagged` | engine | short-header QUIC look, tagged, masquerade-eligible (§5.1) |
 | `initial-split` | client_only | ClientHello cut into shuffled CRYPTO frames with PINGs, inside the client's own Initial (§3.4) |
+| `initial-decoy` | engine | fake ACK and decoy CRYPTO frame ahead of the ClientHello; the server undoes them (§3.4, §4.8) |
 
 The CLI prints what a spec compiles to:
 
@@ -82,6 +83,10 @@ library, `x/crypto` and `x/sys`. It checks:
   quic-go's own ClientHello cutting off, on, and under Chrome parroting. An
   independent decryptor checks that no CRYPTO frame on the wire holds the
   whole SNI.
+- `initial-decoy`, reserved bits and a lone decoy against a stock quic-go
+  server, which rejects each one, and against the same server behind
+  glamour's inbound, which normalizes the Initials and completes every
+  handshake.
 - Preludes against a stock hysteria2 server: junk draws no reply, and the
   quicprelude default draws Version Negotiation, which is the §4.2 finding.
 

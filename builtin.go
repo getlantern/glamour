@@ -114,6 +114,26 @@ func (p *Program) Explain() string {
 		if c.ping != nil {
 			fmt.Fprintf(&b, ", %s PINGs", distString(c.ping))
 		}
+		if c.reserved != 0 {
+			fmt.Fprintf(&b, ", reserved bits %d", c.reserved)
+		}
+		if c.ackLargest != nil {
+			fmt.Fprintf(&b, ", fake ACK of %s", distString(c.ackLargest))
+		}
+		for _, d := range c.decoys {
+			what := "random"
+			switch {
+			case d.hello != nil:
+				what = fmt.Sprintf("a %d-byte ClientHello", len(d.hello))
+			case d.zero:
+				what = "zero"
+			}
+			where := "first"
+			if d.last {
+				where = "last"
+			}
+			fmt.Fprintf(&b, ", decoy CRYPTO at %s (%s, %s)", distString(d.offset), what, where)
+		}
 		fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
 	}
 	for i, l := range p.layers {
