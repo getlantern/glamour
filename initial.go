@@ -597,8 +597,9 @@ func putVarintWidth(b []byte, v int) {
 }
 
 // plan returns the frames to send: the packet's other frames first, in their
-// order, then the CRYPTO pieces, with PINGs scattered among them. It fails
-// rather than drop a piece when they don't fit the frame cap.
+// order, then the CRYPTO pieces, with PINGs scattered among them. It fails,
+// so the packet goes out as QUIC wrote it, rather than send fewer pieces or
+// PINGs than were drawn.
 func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64) ([]iframe, bool) {
 	items := s.items[:0]
 	crypto := s.crypto[:0]
@@ -610,7 +611,10 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 		}
 	}
 	lead := len(items)
-	pieces := s.split(c, crypto, r, seed)
+	pieces, ok := s.split(c, crypto, r, seed)
+	if !ok {
+		return nil, false
+	}
 	switch c.order {
 	case orderReverse:
 		for i, j := 0, len(pieces)-1; i < j; i, j = i+1, j-1 {
@@ -627,7 +631,11 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 	}
 	items = append(items, pieces...)
 	if c.ping != nil {
-		for k := c.ping.sample(r, seed); k > 0 && len(items) < capInitialFrames; k-- {
+		k := int(c.ping.sample(r, seed))
+		if len(items)+k > capInitialFrames {
+			return nil, false
+		}
+		for ; k > 0; k-- {
 			at := lead + int(r.Uint64()%uint64(len(items)-lead+1))
 			items = append(items, iframe{})
 			copy(items[at+1:], items[at:])
@@ -637,10 +645,11 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 	return items, true
 }
 
-// split cuts the CRYPTO frames into the configured number of pieces.
-func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint64) []iframe {
+// split cuts the CRYPTO frames into at least the configured number of
+// pieces. It fails when the data has too few cut positions to get there.
+func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint64) ([]iframe, bool) {
 	if c.pieces == nil || len(crypto) == 0 {
-		return crypto
+		return crypto, true
 	}
 	want := int(c.pieces.sample(r, seed))
 	extra := want - len(crypto)
@@ -660,7 +669,7 @@ func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint6
 		}
 	}
 	if extra <= 0 && len(cuts) == 0 {
-		return crypto
+		return crypto, true
 	}
 	for tries := 0; len(cuts) < extra && tries < 8*capInitialPieces; tries++ {
 		if total < 2 {
@@ -670,6 +679,9 @@ func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint6
 		if !boundary(crypto, cut) && !contains(cuts, cut) {
 			cuts = append(cuts, cut)
 		}
+	}
+	if len(cuts) < extra {
+		return nil, false
 	}
 	sortInts(cuts)
 	out := s.pieces[:0]
@@ -685,7 +697,7 @@ func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint6
 		out = append(out, iframe{kind: 0x06, off: fr.off + start, data: fr.data[start:]})
 		base += len(fr.data)
 	}
-	return out
+	return out, true
 }
 
 func boundary(crypto []iframe, cut int) bool {

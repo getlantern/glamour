@@ -560,3 +560,26 @@ func TestInitialExplain(t *testing.T) {
 		t.Errorf("pre-initial-junk explains an Initial rewrite:\n%s", p.Explain())
 	}
 }
+
+// A packet that can't take every drawn piece and PING goes out as QUIC wrote
+// it, rather than with a weaker rewrite than the spec asked for.
+func TestInitialAllOrNothing(t *testing.T) {
+	pings := `{"shaping": 1, "initial": {"crypto": {"pieces": 2}, "ping": 2}}`
+	nearCap := buildInitial(t, quicVersion1, append(bytes.Repeat([]byte{0x01}, capInitialFrames-3), cryptoFrame(0, testClientHello(300))...), 1252)
+	pieces := `{"shaping": 1, "initial": {"crypto": {"pieces": 4}, "ping": 1}}`
+	tiny := buildInitial(t, quicVersion1, cryptoFrame(0, []byte{0x01, 0x00}), 1252)
+	for seed := byte(0); seed < 16; seed++ {
+		if got := encodeOne(t, clientFlow(t, pings, seed), nearCap); !bytes.Equal(got, nearCap) {
+			t.Fatalf("seed %d: 31 frames plus 2 PINGs rewritten with fewer PINGs", seed)
+		}
+		if got := encodeOne(t, clientFlow(t, pieces, seed), tiny); !bytes.Equal(got, tiny) {
+			t.Fatalf("seed %d: a 2-byte CRYPTO frame rewritten short of 4 pieces", seed)
+		}
+	}
+	// One frame fewer, and both PINGs fit.
+	fits := buildInitial(t, quicVersion1, append(bytes.Repeat([]byte{0x01}, capInitialFrames-4), cryptoFrame(0, testClientHello(300))...), 1252)
+	got := openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, pings, 0), fits))
+	if n := countKind(got, 0x01); n != capInitialFrames-4+2 {
+		t.Fatalf("%d PINGs, want %d", n, capInitialFrames-4+2)
+	}
+}

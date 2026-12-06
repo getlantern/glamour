@@ -426,7 +426,7 @@ fingerprint are TLS settings (`transport.tls`, below) or need photon.
 "initial": {
   // client_only: a stock QUIC server accepts these (implemented)
   "crypto": {
-    "pieces": { "uniform": [2, 4] },   // CRYPTO frames the packet's CRYPTO data is cut into, 1–8
+    "pieces": { "uniform": [2, 4] },   // at least this many CRYPTO frames (QUIC's own cuts stay), 1–8
     "split_sni": true,                 // one cut falls inside the server_name, when this packet carries it
     "order": "shuffle"                 // keep | reverse | shuffle
   },
@@ -461,8 +461,12 @@ when:
   CONNECTION_CLOSE;
 - two CRYPTO frames overlap (a receiver keeps the first copy, so reordering
   them could change the stream);
-- the frames don't fit the 32-frame cap;
+- the frames, with every drawn PING, don't fit the 32-frame cap;
+- the CRYPTO data has too few cut positions for the drawn `pieces`;
 - there isn't enough room.
+
+It never applies a weaker rewrite than was drawn: fewer pieces or PINGs
+would be a different, unplanned shape.
 
 Censors look at the first Initial, and those are the ones that always
 qualify. Coalesced packets after the Initial are copied byte for byte.
