@@ -87,7 +87,7 @@ it:
   the `client_only` operations have none. Implemented: `crypto` (pieces,
   `split_sni`, order), `ping`, `header`, `ack` and `decoy`, with the
   `initial-split` and `initial-decoy` built-ins, and the server normalizer in
-  `PacketConn`'s unframed read path. Not built: the `transport.tls` knobs.
+  `PacketConn`'s unframed read path, plus the `transport.tls.sni` knob.
 - **Not here:** the lantern-box inbound and outbound, lantern-cloud and
   radiance changes (§8), the sing-quic VN option, SO_REUSEPORT sharding, the
   quic-go hook (§9.3), and the tshark harness (tshark is not installed on the
@@ -559,17 +559,35 @@ server rejects each operation with exactly the errors above. The same server
 behind glamour's inbound completes every handshake.
 
 **TLS knobs.** Two CircumVolve strategies are TLS settings, not packet
-rewrites, and belong in `transport` (proposed, not implemented):
-- `transport.tls.server_name` sets the SNI, for example the punycode-hex form
-  `xn--` + hex(name), or "" to send no SNI (the real half of "dual
-  ClientHello").
-- `transport.tls.verify_name` or a certificate pin keeps certificate checks
-  off the SNI.
+rewrites, so they live in `transport`. glamour doesn't run the TLS stack: the
+client applies `Transport.ServerName` to the name its track dials, the way it
+applies the QUIC knobs.
+- `transport.tls.sni` is a transform, not a name, so a spec stays free of
+  any track's domain and one arm fits every track:
+  - `keep` (the default) sends the track's name;
+  - `punycode_hex` sends `xn--` plus the hex of the name's bytes, as the
+    paper defines it (`cloudflare.com` becomes
+    `xn--636c6f7564666c6172652e636f6d`). A name over 29 bytes doesn't fit
+    one 63-byte label, so its hex is split across labels, each with its own
+    `xn--`. A name over 117 bytes would come out past the 253-byte DNS
+    limit, so it gets no SNI instead, never the real name;
+  - `none` sends no server_name extension, the real half of "dual
+    ClientHello".
+- Anything but `keep` sets `Transport.RequirePin`. The server's certificate
+  can't match the name sent, so the client must verify it by a pinned key, as
+  warren does, and refuse to dial a track it has no pin for. A spec can't
+  carry the pin, since pins belong to servers, not arms; and skipping
+  verification instead would let anyone in the path impersonate the server.
+- Both are `client_only`: a stock quic-go server answers whatever name
+  arrives (`interop/TestTLSSNITransforms`).
+- Not implemented: the evolved programs' `xn--<label>-<4 chars>` variant
+  (`xn--cloudflare-9z0a.com`), which keeps the keyword and only looks like
+  Punycode. The paper's form hides the keyword, which is what a blocklist
+  matches.
 
 **Level.** No client ships glamour yet, so all of this is `glamour_v1.1`,
 and the first client release that carries glamour carries every operation
-here. The `transport.tls` knobs aren't built yet. They need to land before
-that release, or they cost a level bump later.
+here, the `transport.tls` knobs included.
 
 ## 4. The five existing mechanisms as specs
 
@@ -835,8 +853,8 @@ the quic-go fork our servers run:
 | ClientHello split across CRYPTO frames | ✗ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | `crypto`, client_only |
 | ACK frame before the CRYPTO frame | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ closes | `ack`, engine |
 | Decoy CRYPTO frame at a high offset | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ closes | `decoy`, engine |
-| Dual ClientHello: real without SNI, SNI in a gapped decoy | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ closes | `decoy` with `client_hello` content, plus `transport.tls.server_name: ""` |
-| SNI as fake punycode (`xn--` + hex) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | `transport.tls.server_name` |
+| Dual ClientHello: real without SNI, SNI in a gapped decoy | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ closes | `decoy` with `client_hello` content, plus `transport.tls.sni: none` |
+| SNI as fake punycode (`xn--` + hex) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | `transport.tls.sni: punycode_hex` |
 
 Reading the evolved programs (`censorship-scenarios/QUIC-SNI-Blocking/
 successful_programs/`) shows what two of the rows really do:
@@ -1631,7 +1649,7 @@ secondary metrics and help with diagnosis.
 
 | Phase | Work | Effort |
 |---|---|---|
-| 1 | `glamour` module: parser, compiler, op engine, injection family. Port junk and quicprelude as specs with golden tests. `hysteria2x` outbound `shaping` field (`pre_initial_junk` becomes sugar). Initial rewriting (§3.4): done except the `transport.tls` knobs, which must land before the first client release. | 2 wk + 1 wk |
+| 1 | `glamour` module: parser, compiler, op engine, injection family. Port junk and quicprelude as specs with golden tests. `hysteria2x` outbound `shaping` field (`pre_initial_junk` becomes sugar). Initial rewriting (§3.4), including the `transport.tls.sni` knob: done. | 2 wk + 1 wk |
 | 2 | Framing family: header fields, ciphers, pad, fragment, handshake. utpshape, Salamander and Gecko specs with golden and interop tests. warren `transport/hy2` switches to glamour. | 3 wk |
 | 3 | lantern-box `hysteria2x` inbound with the stateless Initial normalizer (§3.4), sing-quic VN/stateless-reset option, sharded peer table, server counters, SO_REUSEPORT sharding. Masquerade forwarder with flow table, byte budgets and rate limits; probe-comparison harness (§15 q2). | 3 wk |
 | 4 | lantern-cloud: `shaping` and `shaping_masquerade` flat keys, compile on create, pcfg injection, per-route key, capability and level gating, image gate. radiance advertises `glamour_v1.N`. | 2 wk |

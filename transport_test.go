@@ -1,6 +1,7 @@
 package glamour
 
 import (
+	"encoding/hex"
 	"reflect"
 	"strings"
 	"testing"
@@ -142,5 +143,61 @@ func TestQUICVersionsAndClientPorts(t *testing.T) {
 		if _, err := CompileJSON([]byte(`{"shaping":1,"transport":`+tr+`}`), CompileOptions{}); err == nil {
 			t.Errorf("%s: compiled", name)
 		}
+	}
+}
+
+func TestTLSSNI(t *testing.T) {
+	long := "a-rather-long-subdomain.blocked.example.com"
+	for _, tc := range []struct {
+		sni, name, want string
+		pin             bool
+	}{
+		{"", "cloudflare.com", "cloudflare.com", false},
+		{"keep", "cloudflare.com", "cloudflare.com", false},
+		{"none", "cloudflare.com", "", true},
+		// CircumVolve's own example (CCS 2026).
+		{"punycode_hex", "cloudflare.com", "xn--636c6f7564666c6172652e636f6d", true},
+	} {
+		p, err := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"`+tc.sni+`"}}}`), CompileOptions{})
+		if err != nil {
+			t.Fatalf("%q: %v", tc.sni, err)
+		}
+		tr := p.Transport(false)
+		if got := tr.ServerName(tc.name); got != tc.want || tr.RequirePin() != tc.pin {
+			t.Errorf("%q: %q pin %v, want %q pin %v", tc.sni, got, tr.RequirePin(), tc.want, tc.pin)
+		}
+	}
+	// A name too long for one label splits its hex across several, each a
+	// valid DNS label with its own prefix, and decodes back to the name.
+	p, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"punycode_hex"}}}`), CompileOptions{})
+	got := p.Transport(false).ServerName(long)
+	var hexed strings.Builder
+	for _, l := range strings.Split(got, ".") {
+		if len(l) > 63 || !strings.HasPrefix(l, "xn--") {
+			t.Fatalf("label %q", l)
+		}
+		hexed.WriteString(strings.TrimPrefix(l, "xn--"))
+	}
+	if dec, err := hex.DecodeString(hexed.String()); err != nil || string(dec) != long || strings.Contains(got, "blocked") {
+		t.Fatalf("%q decodes to %q (%v)", got, dec, err)
+	}
+	// 117 bytes transform to exactly 253; 118 would be 255, past the DNS
+	// limit, and fall back to no SNI rather than the real name.
+	for n, want := range map[int]int{117: 253, 118: 0} {
+		name := strings.Repeat("a", 60) + "." + strings.Repeat("b", n-61)
+		if got := p.Transport(false).ServerName(name); len(got) != want {
+			t.Errorf("%d-byte name: %d-byte SNI %q, want %d", n, len(got), got, want)
+		}
+	}
+	if _, err := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"rot13"}}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "tls.sni") {
+		t.Fatalf("unknown sni: %v", err)
+	}
+	a, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"none"}}}`), CompileOptions{})
+	b, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"punycode_hex"}}}`), CompileOptions{})
+	if a.Hash() == b.Hash() {
+		t.Fatal("different SNI transforms share a hash")
+	}
+	if !strings.Contains(b.Explain(), "sni=punycode_hex (pinned certificate)") {
+		t.Fatalf("Explain:\n%s", b.Explain())
 	}
 }
