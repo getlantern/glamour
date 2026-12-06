@@ -73,10 +73,12 @@ func (c *connPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	return n, c.peer, err
 }
 
+// WriteTo holds the recorder's lock across the wire write, so reading under
+// that lock sees both recorders at the same point.
 func (c *connPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
 	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
 	c.rec.out = append(c.rec.out, append([]byte(nil), b...))
-	c.rec.mu.Unlock()
 	return c.Write(b)
 }
 
@@ -320,10 +322,9 @@ func dialSeed(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version,
 	if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, msg) {
 		t.Fatalf("%v seed %d: echo: %v", v, seed, err)
 	}
-	// CloseWithError returns once quic-go's run loop has stopped, so no
-	// write is in flight between the two recorders when they are read.
-	conn.CloseWithError(0, "")
-	in, out := pc.rec.sent(), wire.sent()
+	pc.rec.mu.Lock()
+	in, out := pc.rec.out, wire.sent()
+	pc.rec.mu.Unlock()
 	if len(in) == 0 || len(out) != len(in) {
 		t.Fatalf("%d datagrams from quic-go, %d on the wire", len(in), len(out))
 	}
