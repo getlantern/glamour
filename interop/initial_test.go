@@ -215,13 +215,21 @@ func TestInitialRewriteAgainstStockQUIC(t *testing.T) {
 	}()
 	t.Run("stack cuts off", func(t *testing.T) {
 		t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
-		dialThroughInitialSplit(t, prog, ln.Addr(), false, true)
+		dialThroughInitialSplit(t, prog, ln.Addr(), stackCutsOff)
 	})
-	t.Run("stack default", func(t *testing.T) { dialThroughInitialSplit(t, prog, ln.Addr(), false, false) })
-	t.Run("chrome parrot", func(t *testing.T) { dialThroughInitialSplit(t, prog, ln.Addr(), true, false) })
+	t.Run("stack default", func(t *testing.T) { dialThroughInitialSplit(t, prog, ln.Addr(), stackDefault) })
+	t.Run("chrome parrot", func(t *testing.T) { dialThroughInitialSplit(t, prog, ln.Addr(), chromeParrot) })
 }
 
-func dialThroughInitialSplit(t *testing.T, prog *glamour.Program, srv net.Addr, parrot, checkSNI bool) {
+type stackMode int
+
+const (
+	stackCutsOff stackMode = iota
+	stackDefault
+	chromeParrot
+)
+
+func dialThroughInitialSplit(t *testing.T, prog *glamour.Program, srv net.Addr, mode stackMode) {
 	hints := prog.QUICHints(false)
 	sni := []byte("blocked.example.com")
 	whole := func(frames [][]byte) bool {
@@ -235,58 +243,35 @@ func dialThroughInitialSplit(t *testing.T, prog *glamour.Program, srv net.Addr, 
 	for _, v := range []quic.Version{quic.Version1, quic.Version2} {
 		rewritten := 0
 		for seed := byte(0); seed < 12; seed++ {
-			raw, err := net.DialUDP("udp4", nil, srv.(*net.UDPAddr))
-			if err != nil {
-				t.Fatal(err)
-			}
-			wire := &recorder{Conn: raw}
-			s := [32]byte{seed}
-			gc, err := prog.WrapConn(wire, glamour.Env{Role: glamour.RoleClient, Seed: &s})
-			if err != nil {
-				t.Fatal(err)
-			}
-			pc := &connPacketConn{Conn: gc, peer: srv}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			conn, err := quic.Dial(ctx, pc, srv,
-				&tls.Config{InsecureSkipVerify: true, ServerName: string(sni), NextProtos: []string{"glamour"}},
-				&quic.Config{Versions: []quic.Version{v}, InitialPacketSize: hints.InitialPacketSize, DisablePathMTUDiscovery: true, ChromeParrot: parrot})
-			if err != nil {
-				cancel()
-				t.Fatalf("%v seed %d: handshake: %v", v, seed, err)
-			}
-			st, err := conn.OpenStreamSync(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			msg := bytes.Repeat([]byte("glamour "), 4500)
-			go st.Write(msg)
-			got := make([]byte, len(msg))
-			if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, msg) {
-				t.Fatalf("%v seed %d: echo: %v", v, seed, err)
-			}
-			conn.CloseWithError(0, "")
-			cancel()
-			gc.Close()
-
-			inner, outer := pc.rec.sent(), wire.sent()
-			if len(inner) == 0 || len(outer) != len(inner) {
-				t.Fatalf("%d datagrams from quic-go, %d on the wire", len(inner), len(outer))
-			}
-			if checkSNI {
-				if !whole(cryptoFrames(t, v, inner[0])) {
+			inner, outer := dialSeed(t, prog, srv, v, seed, sni, hints.InitialPacketSize, mode == chromeParrot)
+			switch mode {
+			case stackCutsOff:
+				if !whole(cryptoFrames(t, v, inner)) {
 					t.Fatalf("%v seed %d: with its own cutting off, quic-go's first Initial should carry the SNI in one frame", v, seed)
 				}
-				if whole(cryptoFrames(t, v, outer[0])) {
+				if whole(cryptoFrames(t, v, outer)) {
 					t.Fatalf("%v seed %d: a CRYPTO frame on the wire still carries the whole SNI", v, seed)
 				}
+			case stackDefault:
+				// Proves the environment variable didn't leak from the
+				// subtest before: quic-go cut the SNI itself.
+				if whole(cryptoFrames(t, v, inner)) {
+					t.Fatalf("%v seed %d: quic-go's default first Initial carries the whole SNI", v, seed)
+				}
 			}
-			if !bytes.Equal(inner[0], outer[0]) {
+			if !bytes.Equal(inner, outer) {
 				rewritten++
-				if g := len(outer[0]) - len(inner[0]); g < 0 || g > 17 {
+				// initial-split cuts the ClientHello into 2–4 pieces.
+				if mode != chromeParrot {
+					if n, m := len(cryptoFrames(t, v, outer)), len(cryptoFrames(t, v, inner)); n < 2 || n < m {
+						t.Fatalf("%v seed %d: %d CRYPTO frames on the wire, %d from quic-go", v, seed, n, m)
+					}
+				}
+				if g := len(outer) - len(inner); g < 0 || g > 17 {
 					t.Fatalf("first Initial grew by %d bytes", g)
 				}
-				if len(outer[0]) > max(1232, len(inner[0])) {
-					t.Fatalf("first Initial is %d bytes (quic-go wrote %d), over the IPv6 minimum", len(outer[0]), len(inner[0]))
+				if len(outer) > max(1232, len(inner)) {
+					t.Fatalf("first Initial is %d bytes (quic-go wrote %d), over the IPv6 minimum", len(outer), len(inner))
 				}
 			}
 		}
@@ -295,4 +280,49 @@ func dialThroughInitialSplit(t *testing.T, prog *glamour.Program, srv net.Addr, 
 			t.Fatalf("%v: no first Initial was rewritten", v)
 		}
 	}
+}
+
+// dialSeed runs one handshake and echo through prog, and returns the first
+// datagram quic-go wrote and the first one that went on the wire.
+func dialSeed(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version, seed byte, sni []byte, size uint16, parrot bool) (inner, outer []byte) {
+	t.Helper()
+	raw, err := net.DialUDP("udp4", nil, srv.(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	wire := &recorder{Conn: raw}
+	s := [32]byte{seed}
+	gc, err := prog.WrapConn(wire, glamour.Env{Role: glamour.RoleClient, Seed: &s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gc.Close()
+	pc := &connPacketConn{Conn: gc, peer: srv}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := quic.Dial(ctx, pc, srv,
+		&tls.Config{InsecureSkipVerify: true, ServerName: string(sni), NextProtos: []string{"glamour"}},
+		&quic.Config{Versions: []quic.Version{v}, InitialPacketSize: size, DisablePathMTUDiscovery: true, ChromeParrot: parrot})
+	if err != nil {
+		t.Fatalf("%v seed %d: handshake: %v", v, seed, err)
+	}
+	defer conn.CloseWithError(0, "")
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline, _ := ctx.Deadline()
+	st.SetDeadline(deadline)
+	msg := bytes.Repeat([]byte("glamour "), 4500)
+	go st.Write(msg)
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("%v seed %d: echo: %v", v, seed, err)
+	}
+	in, out := pc.rec.sent(), wire.sent()
+	if len(in) == 0 || len(out) != len(in) {
+		t.Fatalf("%d datagrams from quic-go, %d on the wire", len(in), len(out))
+	}
+	return in[0], out[0]
 }

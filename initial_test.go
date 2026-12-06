@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -517,4 +519,44 @@ func FuzzInitialFrames(f *testing.F) {
 			}
 		}
 	})
+}
+
+// A large initial_packet_size takes room from the rewrite, which never grows
+// an Initial past 1232 bytes, so it is a note; only the size itself, plus
+// framing overhead, can be too big for the path.
+func TestInitialSizeNotes(t *testing.T) {
+	for _, tc := range []struct {
+		size        int
+		note, warns bool
+	}{
+		{1230, false, false},
+		{1231, true, false},
+		{1232, true, false},
+		{1233, true, true},
+	} {
+		js := fmt.Sprintf(`{"shaping": 1, "initial": {"ping": 2}, "transport": {"quic": {"initial_packet_size": %d}}}`, tc.size)
+		p, err := CompileJSON([]byte(js), CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		note := slices.ContainsFunc(p.Notes(), func(n string) bool { return strings.Contains(n, "Initial rewrites") })
+		if note != tc.note || (len(p.Warnings()) > 0) != tc.warns {
+			t.Errorf("size %d: notes %q, warnings %q", tc.size, p.Notes(), p.Warnings())
+		}
+	}
+}
+
+func TestInitialExplain(t *testing.T) {
+	p, err := Builtin("initial-split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"initial:     client Initials rewritten", "one cut inside the SNI", "order shuffle", "PING"} {
+		if !strings.Contains(p.Explain(), want) {
+			t.Errorf("Explain lacks %q:\n%s", want, p.Explain())
+		}
+	}
+	if p, _ := Builtin("pre-initial-junk"); strings.Contains(p.Explain(), "initial:     ") {
+		t.Errorf("pre-initial-junk explains an Initial rewrite:\n%s", p.Explain())
+	}
 }

@@ -188,10 +188,18 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 			hi = min(hi, p.lim.wire) - p.overhead // framed datagrams are held to the wire cap
 		}
 		out.InitialPacketSize = try("quic.initial_packet_size", q.InitialPacketSize, minPacketSize, hi)
-		if q.InitialPacketSize != nil && *q.InitialPacketSize+p.overhead+p.initialGrowth() > capPaddedNoDF {
+		if q.InitialPacketSize != nil && *q.InitialPacketSize+p.overhead > capPaddedNoDF {
 			p.warnings = append(p.warnings, fmt.Sprintf(
-				"transport.quic.initial_packet_size %d plus %d bytes of overhead and Initial growth exceeds the 1232-byte IPv6 minimum; paths with a smaller MTU will drop the Initial",
-				*q.InitialPacketSize, p.overhead+p.initialGrowth()))
+				"transport.quic.initial_packet_size %d plus %d bytes of overhead exceeds the 1232-byte UDP payload that fits a 1280-byte IPv6 MTU; paths with a smaller MTU will drop the Initial",
+				*q.InitialPacketSize, p.overhead))
+		}
+		// A rewrite never takes an Initial past max(1232, the size QUIC
+		// wrote), so a large initial_packet_size costs the rewrite its room,
+		// not the path its MTU.
+		if g := p.initialGrowth(); q.InitialPacketSize != nil && g > 0 && *q.InitialPacketSize+g > capPaddedNoDF {
+			p.notes = append(p.notes, fmt.Sprintf(
+				"transport.quic.initial_packet_size %d leaves Initial rewrites %d of the %d bytes they may add; an Initial whose rewrite doesn't fit goes out as QUIC wrote it",
+				*q.InitialPacketSize, max(0, capPaddedNoDF-*q.InitialPacketSize), g))
 		}
 		if q.DisablePathMTUDiscovery != nil {
 			out.DisablePathMTUDiscovery = *q.DisablePathMTUDiscovery

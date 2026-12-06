@@ -500,10 +500,15 @@ minimum. The normalizer is stateless, because the compiler bounds what the
 client may send:
 - a fake ACK's largest acknowledged is at least 65536, and no Initial packet
   number space gets that far;
-- decoy offsets are at least 8192, beyond any real ClientHello.
+- decoys go only into the Initial that carries the CRYPTO frame at offset 0,
+  at offsets of 8192 or more.
 
-So the server strips client-Initial ACKs at or above 65536 and CRYPTO frames
-at offset 8192 or more, and never confuses them with real ones.
+So the server strips client-Initial ACKs at or above 65536. It strips a CRYPTO
+frame only from a packet that also carries offset 0, and only when the frame
+starts at 8192 or more and at or past the end of the ClientHello, whose length
+the 4-byte handshake header at offset 0 gives. A ClientHello longer than 8 KiB
+(large post-quantum key shares or PSK identities) therefore keeps every frame,
+in its first packet and in the later ones, which never carry offset 0.
 
 **TLS knobs.** Two CircumVolve strategies are TLS settings, not packet
 rewrites, and belong in `transport` (proposed, not implemented):
