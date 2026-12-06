@@ -181,6 +181,14 @@ func TestTLSSNI(t *testing.T) {
 	if dec, err := hex.DecodeString(hexed.String()); err != nil || string(dec) != long || strings.Contains(got, "blocked") {
 		t.Fatalf("%q decodes to %q (%v)", got, dec, err)
 	}
+	// 117 bytes transform to exactly 253; 118 would be 255, past the DNS
+	// limit, and fall back to no SNI rather than the real name.
+	for n, want := range map[int]int{117: 253, 118: 0} {
+		name := strings.Repeat("a", 60) + "." + strings.Repeat("b", n-61)
+		if got := p.Transport(false).ServerName(name); len(got) != want {
+			t.Errorf("%d-byte name: %d-byte SNI %q, want %d", n, len(got), got, want)
+		}
+	}
 	if _, err := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"rot13"}}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "tls.sni") {
 		t.Fatalf("unknown sni: %v", err)
 	}

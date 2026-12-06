@@ -132,12 +132,18 @@ const (
 // maxLabelHex is the hex that fits one DNS label after the "xn--" prefix.
 const maxLabelHex = 63 - len("xn--")
 
+// maxHostname is the longest DNS name in text form (RFC 1035 §2.3.4).
+const maxHostname = 253
+
 // ServerName returns the name the client's ClientHello carries for a track
 // that dials name: name itself, "" for no SNI, or the punycode-hex form.
 // That form is "xn--" followed by the hex of name's bytes (CircumVolve,
 // CCS 2026: cloudflare.com becomes xn--636c6f7564666c6172652e636f6d). A
 // name longer than 29 bytes doesn't fit one 63-byte label, so its hex is
 // split across labels of at most 59 hex digits, each with its own prefix.
+// A name over 117 bytes would transform past the 253-byte DNS limit, so it
+// gets no SNI instead: never the real name, and the pin RequirePin demands
+// still authenticates the server.
 func (t Transport) ServerName(name string) string {
 	switch t.SNI {
 	case SNINone:
@@ -150,7 +156,10 @@ func (t Transport) ServerName(name string) string {
 			labels = append(labels, "xn--"+h[:n])
 			h = h[n:]
 		}
-		return strings.Join(labels, ".")
+		if out := strings.Join(labels, "."); len(out) <= maxHostname {
+			return out
+		}
+		return ""
 	}
 	return name
 }

@@ -569,7 +569,8 @@ applies the QUIC knobs.
     paper defines it (`cloudflare.com` becomes
     `xn--636c6f7564666c6172652e636f6d`). A name over 29 bytes doesn't fit
     one 63-byte label, so its hex is split across labels, each with its own
-    `xn--`;
+    `xn--`. A name over 117 bytes would come out past the 253-byte DNS
+    limit, so it gets no SNI instead, never the real name;
   - `none` sends no server_name extension, the real half of "dual
     ClientHello".
 - Anything but `keep` sets `Transport.RequirePin`. The server's certificate
