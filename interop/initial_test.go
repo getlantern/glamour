@@ -320,6 +320,9 @@ func dialSeed(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version,
 	if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, msg) {
 		t.Fatalf("%v seed %d: echo: %v", v, seed, err)
 	}
+	// CloseWithError returns once quic-go's run loop has stopped, so no
+	// write is in flight between the two recorders when they are read.
+	conn.CloseWithError(0, "")
 	in, out := pc.rec.sent(), wire.sent()
 	if len(in) == 0 || len(out) != len(in) {
 		t.Fatalf("%d datagrams from quic-go, %d on the wire", len(in), len(out))

@@ -501,7 +501,10 @@ client may send:
 - a fake ACK's largest acknowledged is at least 65536, and no Initial packet
   number space gets that far;
 - decoys go only into the Initial that carries the CRYPTO frame at offset 0,
-  at offsets of 8192 or more.
+  at offsets of 8192 or more and at or past the end of the ClientHello. A
+  drawn offset that falls inside a longer ClientHello moves to just past its
+  end; if the decoy then no longer fits under the 16 KiB crypto-stream cap,
+  it is left out.
 
 So the server strips client-Initial ACKs at or above 65536. It strips a CRYPTO
 frame only from a packet that also carries offset 0, and only when the frame
