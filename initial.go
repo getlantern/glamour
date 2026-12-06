@@ -20,6 +20,52 @@ type InitialSpec struct {
 	Crypto *InitialCryptoSpec `json:"crypto,omitempty"`
 	// Ping is how many PING frames to insert among the packet's frames.
 	Ping *Dist `json:"ping,omitempty"`
+
+	// Header, ACK and Decoy make the spec engine class: a stock QUIC
+	// server closes the connection on each, so the server runs the spec to
+	// undo them (normalizeInitial).
+	Header *InitialHeaderSpec `json:"header,omitempty"`
+	ACK    *InitialACKSpec    `json:"ack,omitempty"`
+	Decoy  []InitialDecoySpec `json:"decoy,omitempty"`
+}
+
+// InitialHeaderSpec changes long-header bits.
+type InitialHeaderSpec struct {
+	// ReservedBits is the value, 1–3, of the two reserved bits RFC 9000
+	// requires to be zero.
+	ReservedBits int `json:"reserved_bits"`
+}
+
+// InitialACKSpec puts an ACK frame for packets the server never sent ahead
+// of the CRYPTO frames.
+type InitialACKSpec struct {
+	// Largest is the Largest Acknowledged, at least 65536 so the server can
+	// tell it from a real ACK of its own Initials.
+	Largest *Dist `json:"largest"`
+	// Ranges is how many extra ACK ranges follow the first, 0–4.
+	Ranges *Dist `json:"ranges,omitempty"`
+}
+
+// InitialDecoySpec is a CRYPTO frame at an offset beyond any real
+// ClientHello.
+type InitialDecoySpec struct {
+	// Offset is at least 8192, so the server can tell decoys from real
+	// CRYPTO data.
+	Offset *Dist `json:"offset"`
+	// Size is the content length for random or zero content, 1–1024.
+	Size *Dist `json:"size,omitempty"`
+	// Fill is random (default) or zero.
+	Fill string `json:"fill,omitempty"`
+	// ClientHello makes the content a minimal ClientHello carrying only
+	// this server_name, in place of Size and Fill.
+	ClientHello *DecoyHelloSpec `json:"client_hello,omitempty"`
+	// At is first (default: before the real CRYPTO frames) or last.
+	At string `json:"at,omitempty"`
+}
+
+// DecoyHelloSpec is the server_name a decoy ClientHello carries.
+type DecoyHelloSpec struct {
+	SNI string `json:"sni"`
 }
 
 // InitialCryptoSpec says how the CRYPTO data of an Initial is carried.
@@ -46,6 +92,16 @@ const (
 	maxCryptoFrameHdr = 5
 	maxCryptoOffset   = 1<<14 - 1
 	capInitialFrames  = 32
+	capInitialDecoys  = 2
+	capDecoySize      = 1024
+	// Bounds that let the server's normalizer tell the engine operations
+	// from real frames without any state: no Initial packet number space
+	// reaches 65536 packets, and no ClientHello reaches 8192 bytes.
+	fakeACKMin     = 1 << 16
+	decoyOffsetMin = 8192
+	// capACKFrame is the largest fake ACK: type, 4-byte largest, delay,
+	// count, first range, and 2 bytes per extra range.
+	capACKFrame = 1 + 4 + 1 + 1 + 1 + 2*4
 )
 
 const (
@@ -55,18 +111,38 @@ const (
 )
 
 type initialCfg struct {
-	pieces   *dist // nil: leave CRYPTO frames whole
-	splitSNI bool
-	order    uint8
-	ping     *dist
-	growth   int
+	pieces    *dist // nil: leave CRYPTO frames whole
+	splitSNI  bool
+	order     uint8
+	ping      *dist
+	growth    int // what QUIC is asked to leave room for, at most capInitialGrowth
+	maxGrowth int // the most a rewrite can add; above growth only for engine specs, from PADDING
+
+	reserved   byte // 0 or the reserved-bits value
+	ackLargest *dist
+	ackRanges  *dist
+	decoys     []decoyCfg
+	engine     bool // any operation a stock server rejects
+}
+
+type decoyCfg struct {
+	offset *dist
+	size   *dist
+	zero   bool
+	hello  []byte // a decoy ClientHello; its random field is filled per packet
+	last   bool
 }
 
 func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 	if s == nil {
 		return nil
 	}
-	if s.Crypto == nil && s.Ping == nil {
+	if p.HasFraming() {
+		// The framing hides the Initial from the censor, and its overhead
+		// would come on top of the growth the IPv6 budget reserves.
+		return errors.New("initial: can't be combined with framing stages, which hide the Initial from the censor anyway")
+	}
+	if s.Crypto == nil && s.Ping == nil && s.Header == nil && s.ACK == nil && len(s.Decoy) == 0 {
 		return errors.New("initial: no operations")
 	}
 	c := &initialCfg{}
@@ -110,17 +186,149 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		}
 		c.ping, maxPings = d, d.hi
 	}
-	c.growth = int(maxPieces-1)*maxCryptoFrameHdr + int(maxPings)
-	if c.growth > capInitialGrowth {
-		return fmt.Errorf("initial: may grow an Initial by %d bytes, over the cap of %d", c.growth, capInitialGrowth)
+	maxEngine, err := c.compileEngine(s, nextID)
+	if err != nil {
+		return err
+	}
+	grow := int(maxPieces-1)*maxCryptoFrameHdr + int(maxPings) + maxEngine
+	c.growth, c.maxGrowth = min(grow, capInitialGrowth), grow
+	switch {
+	case grow > capInitialGrowth && !c.engine:
+		return fmt.Errorf("initial: a rewrite may add %d bytes, over the cap of %d that can be reserved from the Initial (§3.4)", grow, capInitialGrowth)
+	case grow > capInitialGrowth:
+		// A note, not a warning: the engine fallback is the designed answer,
+		// and every client_hello decoy is bigger than the reserve.
+		p.notes = append(p.notes, fmt.Sprintf(
+			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts and PINGs, and goes out unrewritten if the rest still doesn't fit",
+			grow, capInitialGrowth))
 	}
 	p.init = c
-	if p.HasFraming() {
-		// The framing hides the Initial from the censor, and its overhead
-		// would come on top of the growth the IPv6 budget reserves.
-		return errors.New("initial: can't be combined with framing stages, which hide the Initial from the censor anyway")
+	return nil
+}
+
+// compileEngine compiles the engine-class operations and returns the most
+// bytes they add to an Initial.
+func (c *initialCfg) compileEngine(s *InitialSpec, nextID func() int) (int, error) {
+	grow := 0
+	if h := s.Header; h != nil {
+		if h.ReservedBits < 1 || h.ReservedBits > 3 {
+			return 0, errors.New("initial.header.reserved_bits: must be 1–3")
+		}
+		c.reserved, c.engine = byte(h.ReservedBits), true
+	}
+	if a := s.ACK; a != nil {
+		d, err := compileDist(a.Largest, "initial.ack.largest", nextID(), false)
+		if err != nil {
+			return 0, err
+		}
+		if d.lo < fakeACKMin || d.hi >= 1<<30 {
+			return 0, fmt.Errorf("initial.ack.largest: values must be %d to 2^30−1", fakeACKMin)
+		}
+		c.ackLargest, c.engine = d, true
+		if a.Ranges != nil {
+			r, err := compileDist(a.Ranges, "initial.ack.ranges", nextID(), false)
+			if err != nil {
+				return 0, err
+			}
+			if r.lo < 0 || r.hi > 4 {
+				return 0, errors.New("initial.ack.ranges: values must be 0–4")
+			}
+			c.ackRanges = r
+		}
+		grow += capACKFrame
+	}
+	if len(s.Decoy) > capInitialDecoys {
+		return 0, fmt.Errorf("initial.decoy: %d decoys, over the cap of %d", len(s.Decoy), capInitialDecoys)
+	}
+	for i := range s.Decoy {
+		ds := &s.Decoy[i]
+		what := fmt.Sprintf("initial.decoy[%d]", i)
+		off, err := compileDist(ds.Offset, what+".offset", nextID(), false)
+		if err != nil {
+			return 0, err
+		}
+		dc := decoyCfg{offset: off}
+		maxLen := 0
+		if ds.ClientHello != nil {
+			if ds.Size != nil || ds.Fill != "" {
+				return 0, fmt.Errorf("%s: client_hello replaces size and fill", what)
+			}
+			if err := checkHostname(ds.ClientHello.SNI); err != nil {
+				return 0, fmt.Errorf("%s.client_hello.sni: %w", what, err)
+			}
+			dc.hello = decoyHello(ds.ClientHello.SNI)
+			maxLen = len(dc.hello)
+		} else {
+			if ds.Size == nil {
+				return 0, fmt.Errorf("%s: needs size or client_hello", what)
+			}
+			sz, err := compileDist(ds.Size, what+".size", nextID(), false)
+			if err != nil {
+				return 0, err
+			}
+			if sz.lo < 1 || sz.hi > capDecoySize {
+				return 0, fmt.Errorf("%s.size: values must be 1–%d", what, capDecoySize)
+			}
+			switch ds.Fill {
+			case "", "random":
+			case "zero":
+				dc.zero = true
+			default:
+				return 0, fmt.Errorf("%s.fill: unknown value %q", what, ds.Fill)
+			}
+			dc.size, maxLen = sz, int(sz.hi)
+		}
+		if off.lo < decoyOffsetMin || off.hi > int64(maxCryptoOffset-maxLen) {
+			return 0, fmt.Errorf("%s.offset: values must be %d or more, and offset plus content at most %d", what, decoyOffsetMin, maxCryptoOffset)
+		}
+		switch ds.At {
+		case "", "first":
+		case "last":
+			dc.last = true
+		default:
+			return 0, fmt.Errorf("%s.at: unknown value %q", what, ds.At)
+		}
+		c.decoys = append(c.decoys, dc)
+		c.engine = true
+		grow += maxCryptoFrameHdr + maxLen
+	}
+	return grow, nil
+}
+
+func checkHostname(h string) error {
+	if len(h) == 0 || len(h) > 253 {
+		return errors.New("must be 1–253 bytes")
+	}
+	for i := 0; i < len(h); i++ {
+		b := h[i]
+		if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.') {
+			return fmt.Errorf("byte %q is not a hostname character", b)
+		}
 	}
 	return nil
+}
+
+// decoyHello builds a minimal QUIC TLS 1.3 ClientHello: server_name,
+// supported_versions (TLS 1.3 only) and empty quic_transport_parameters, so
+// a parser that insists on a QUIC ClientHello still reads its SNI. Bytes
+// 6–37 are the random field, filled per packet.
+func decoyHello(sni string) []byte {
+	ext := binary.BigEndian.AppendUint16(nil, 0) // server_name
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(sni)+5))
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(sni)+3))
+	ext = append(ext, 0)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(sni)))
+	ext = append(ext, sni...)
+	ext = append(ext, 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04) // supported_versions: TLS 1.3
+	ext = append(ext, 0x00, 0x39, 0x00, 0x00)                   // quic_transport_parameters, empty
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0)                // legacy_session_id
+	body = append(body, 0, 2, 0x13, 0x01) // TLS_AES_128_GCM_SHA256
+	body = append(body, 1, 0)             // null compression
+	body = binary.BigEndian.AppendUint16(body, uint16(len(ext)))
+	body = append(body, ext...)
+	return append([]byte{0x01, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
 }
 
 // initialGrowth is the most a rewrite can grow an Initial.
@@ -143,6 +351,8 @@ type initialState struct {
 	crypto [capInitialFrames]iframe
 	pieces [capInitialFrames + capInitialPieces]iframe
 	cuts   [capInitialPieces]int
+	ack    [capACKFrame]byte
+	decoy  [capInitialDecoys][capDecoySize]byte
 	stream [capWire]byte
 	pos    [capWire]int
 }
@@ -221,7 +431,9 @@ func parseInitialHeader(p []byte) (h initialHeader, ok bool) {
 	}
 	h.lenOff, h.lenLen = o, n
 	o += n
-	if length > uint64(len(p)-o) || length < 20 {
+	// The packet must fit the scratch buffers too: a server's caller may
+	// read into a buffer larger than any QUIC datagram.
+	if length > uint64(len(p)-o) || length < 20 || o+int(length) > capWire {
 		return h, false
 	}
 	h.pnOff, h.end = o, o+int(length)
@@ -527,23 +739,43 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	if !ok || overlapping(s.frames[:nf]) {
 		return 0, false
 	}
-	items, ok := s.plan(c, s.frames[:nf], r, seed)
-	if !ok {
-		return 0, false
-	}
-
-	need := 0
-	for i := range items {
-		need += items[i].size()
-	}
 	// Growth is reserved out of the initial packet size QUIC is told to
 	// use (§6). A stack that ignores the hint, like Chrome parroting with
 	// its fixed 1250 bytes, gets no growth past 1232: the rewrite then
 	// spends only PADDING.
 	room := len(pt) + min(c.growth, max(0, capPaddedNoDF-len(pkt)))
-	if need > room {
-		// Only a packet with too little PADDING to spare gets here; send it
-		// as QUIC wrote it.
+	var items []iframe
+	need := 0
+	// The full plan first. If it is valid but doesn't fit and the spec has
+	// engine operations, the one without extra CRYPTO cuts and PINGs, which
+	// keeps them; without engine operations that plan would change nothing.
+	// A full plan that fails for any other reason (too few cut positions,
+	// the frame cap) leaves the packet alone.
+	// The fallback replays the full plan's draws, so it keeps the very
+	// engine operations the full plan chose rather than drawing new ones.
+	saved := *r
+	for _, full := range []bool{true, false} {
+		if !full && !c.engine {
+			break
+		}
+		if !full {
+			*r = saved
+		}
+		items, ok = s.plan(c, s.frames[:nf], r, seed, full)
+		if !ok {
+			break
+		}
+		need = 0
+		for i := range items {
+			need += items[i].size()
+		}
+		if need <= room {
+			break
+		}
+		ok = false
+	}
+	if !ok {
+		// Too little PADDING to spare: send the packet as QUIC wrote it.
 		return 0, false
 	}
 	newLen := max(need, len(pt))
@@ -568,6 +800,9 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 		return 0, false
 	}
 	nh := copy(hb[:], hdr[:h.lenOff])
+	if c.reserved != 0 {
+		hb[0] = hb[0]&^0x0c | c.reserved<<2
+	}
 	putVarintWidth(hb[nh:nh+h.lenLen], length)
 	nh += h.lenLen
 	nh += copy(hb[nh:], hdr[h.pnOff:h.pnOff+pnLen])
@@ -596,12 +831,19 @@ func putVarintWidth(b []byte, v int) {
 	}
 }
 
-// plan returns the frames to send: the packet's other frames first, in their
-// order, then the CRYPTO pieces, with PINGs scattered among them. It fails,
-// so the packet goes out as QUIC wrote it, rather than send fewer pieces or
-// PINGs than were drawn.
-func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64) ([]iframe, bool) {
+// plan returns the frames to send, in this order: a fake ACK, the
+// packet's other frames, decoys placed first, the CRYPTO pieces with PINGs
+// scattered among them, and decoys placed last. Without full it adds no
+// extra CRYPTO cuts and no PINGs. Either way it fails, so the packet goes out
+// as QUIC wrote it, rather than send fewer pieces or PINGs than that shape
+// calls for. Decoys follow DESIGN §3.4: only in the packet carrying the
+// ClientHello's header, past its end and clear of each other, and one that
+// then runs past the crypto stream's cap is left out.
+func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64, full bool) ([]iframe, bool) {
 	items := s.items[:0]
+	if c.ackLargest != nil {
+		items = append(items, s.fakeACK(c, r, seed))
+	}
 	crypto := s.crypto[:0]
 	for _, fr := range frames {
 		if fr.kind == 0x06 {
@@ -610,10 +852,47 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 			items = append(items, fr)
 		}
 	}
+	// Decoys go only into the Initial carrying the ClientHello's header,
+	// past both decoyOffsetMin and the ClientHello's end, which is where the
+	// normalizer looks for them. One that no longer fits the crypto stream
+	// is left out.
+	var last []iframe
+	end, first := helloEnd(crypto)
+	var spans [capInitialDecoys][2]int
+	placed := spans[:0]
+	for i := range c.decoys {
+		if !first {
+			break
+		}
+		d := s.decoyFrame(i, &c.decoys[i], r, seed)
+		d.off = max(d.off, end)
+		// No QUIC stack sends overlapping CRYPTO data, so a decoy that
+		// lands on an earlier one moves past it.
+		for moved := true; moved; {
+			moved = false
+			for _, p := range placed {
+				if d.off < p[1] && p[0] < d.off+len(d.data) {
+					d.off, moved = p[1], true
+				}
+			}
+		}
+		if d.off+len(d.data) > maxCryptoOffset {
+			continue
+		}
+		placed = append(placed, [2]int{d.off, d.off + len(d.data)})
+		if c.decoys[i].last {
+			last = append(last, d)
+		} else {
+			items = append(items, d)
+		}
+	}
 	lead := len(items)
-	pieces, ok := s.split(c, crypto, r, seed)
-	if !ok {
-		return nil, false
+	pieces := crypto
+	if full {
+		var ok bool
+		if pieces, ok = s.split(c, crypto, r, seed); !ok {
+			return nil, false
+		}
 	}
 	switch c.order {
 	case orderReverse:
@@ -626,13 +905,13 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 			pieces[i], pieces[j] = pieces[j], pieces[i]
 		}
 	}
-	if len(items)+len(pieces) > capInitialFrames {
+	if len(items)+len(pieces)+len(last) > capInitialFrames {
 		return nil, false
 	}
 	items = append(items, pieces...)
-	if c.ping != nil {
+	if c.ping != nil && full {
 		k := int(c.ping.sample(r, seed))
-		if len(items)+k > capInitialFrames {
+		if len(items)+len(last)+k > capInitialFrames {
 			return nil, false
 		}
 		for ; k > 0; k-- {
@@ -642,7 +921,64 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 			items[at] = iframe{kind: 0x01}
 		}
 	}
-	return items, true
+	return append(items, last...), true
+}
+
+// fakeACK builds an ACK frame for packets the server never sent: Largest
+// Acknowledged at least fakeACKMin, then small ranges below it.
+func (s *initialState) fakeACK(c *initialCfg, r *prng, seed uint64) iframe {
+	b := append(s.ack[:0], 0x02)
+	b = appendVarint(b, int(c.ackLargest.sample(r, seed)))
+	b = append(b, 0) // ACK Delay
+	n := 0
+	if c.ackRanges != nil {
+		n = int(c.ackRanges.sample(r, seed))
+	}
+	b = append(b, byte(n))             // ACK Range Count
+	b = append(b, byte(r.Uint64()%32)) // First ACK Range
+	for range n {
+		b = append(b, byte(r.Uint64()%32), byte(r.Uint64()%32)) // Gap, ACK Range Length
+	}
+	return iframe{kind: 0x02, data: b}
+}
+
+// helloEnd returns the stream offset where the ClientHello ends, when the
+// CRYPTO frames carry its 4-byte handshake header.
+func helloEnd(crypto []iframe) (int, bool) {
+	var h [4]byte
+	var seen int
+	for _, fr := range crypto {
+		if fr.kind != 0x06 {
+			continue
+		}
+		for j := 0; j < len(fr.data) && fr.off+j < len(h); j++ {
+			if fr.off+j >= 0 {
+				h[fr.off+j] = fr.data[j]
+				seen |= 1 << (fr.off + j)
+			}
+		}
+	}
+	if seen != 0xf || h[0] != 0x01 {
+		return 0, false
+	}
+	return 4 + (int(h[1])<<16 | int(h[2])<<8 | int(h[3])), true
+}
+
+func (s *initialState) decoyFrame(i int, d *decoyCfg, r *prng, seed uint64) iframe {
+	var b []byte
+	if d.hello != nil {
+		b = s.decoy[i][:len(d.hello)]
+		copy(b, d.hello)
+		r.fill(b[6:38])
+	} else {
+		b = s.decoy[i][:d.size.sample(r, seed)]
+		if d.zero {
+			clear(b)
+		} else {
+			r.fill(b)
+		}
+	}
+	return iframe{kind: 0x06, off: int(d.offset.sample(r, seed)), data: b}
 }
 
 // split cuts the CRYPTO frames into at least the configured number of
@@ -805,4 +1141,125 @@ func sniRange(m []byte) (lo, hi int, ok bool) {
 		return lo, lo + nl, true
 	}
 	return 0, 0, false
+}
+
+// normalize undoes the engine-class operations in a client Initial at the
+// start of d, in place, so a stock QUIC stack accepts it: fake ACKs and
+// decoy CRYPTO frames become PADDING of the same length, and the reserved
+// bits are cleared. The packet keeps its length, so neither the Length
+// field nor the datagram size changes. It needs no state, because the
+// compiler bounds what a client sends (fakeACKMin, decoyOffsetMin) and the
+// client puts decoys only into the packet carrying the ClientHello's
+// header, past its end; so CRYPTO frames are stripped only from such a
+// packet, at or past both bounds, and a ClientHello over 8 KiB keeps all
+// its frames. It reports whether it changed anything. A packet it can't parse is left for
+// QUIC to judge.
+func (s *initialState) normalize(d []byte) bool {
+	version, ok := longHeaderVersion(d)
+	if !ok {
+		return false
+	}
+	initialType, _, ok := packetTypes(version)
+	if !ok || longPacketType(d[0]) != initialType {
+		return false
+	}
+	h, ok := parseInitialHeader(d)
+	if !ok {
+		return false
+	}
+	keys, err := newInitialKeys(version, h.dcid)
+	if err != nil {
+		return false
+	}
+	hdr := s.out[:h.end]
+	copy(hdr, d[:h.end])
+	pt, pnLen, ok := keys.open(hdr, h, s.pt[:])
+	if !ok {
+		return false
+	}
+	changed := hdr[0]&0x0c != 0
+	// CRYPTO frames that may hold the ClientHello's header, and those far
+	// enough out to be decoys; which decoys to strip depends on the header.
+	heads, cand := s.crypto[:0], s.items[:0]
+	for i := 0; i < len(pt); {
+		start := i
+		t := pt[i]
+		i++
+		switch t {
+		case 0x00, 0x01:
+		case 0x02, 0x03:
+			largest, _, ok := readVarint(pt, i)
+			cnt, ok2 := ackRangeCount(pt, i)
+			if !ok || !ok2 {
+				return false
+			}
+			n := 4 + 2*int(cnt)
+			if t == 0x03 {
+				n += 3
+			}
+			if i, ok = skipVarints(pt, i, n); !ok {
+				return false
+			}
+			if largest >= fakeACKMin {
+				clear(pt[start:i])
+				changed = true
+			}
+		case 0x06:
+			off, m, ok := readVarint(pt, i)
+			if !ok {
+				return false
+			}
+			l, m2, ok := readVarint(pt, i+m)
+			if !ok || l > uint64(len(pt)-i-m-m2) {
+				return false
+			}
+			data := pt[i+m+m2 : i+m+m2+int(l)]
+			i += m + m2 + int(l)
+			switch {
+			case off < 4:
+				if len(heads) == cap(heads) {
+					return false
+				}
+				heads = append(heads, iframe{kind: 0x06, off: int(off), data: data})
+			case off >= decoyOffsetMin:
+				if len(cand) == cap(cand) {
+					return false
+				}
+				cand = append(cand, iframe{off: int(off), data: pt[start:i]})
+			}
+		case 0x1c:
+			var ok bool
+			if i, ok = skipVarints(pt, i, 2); !ok {
+				return false
+			}
+			rl, m, ok := readVarint(pt, i)
+			if !ok || rl > uint64(len(pt)-i-m) {
+				return false
+			}
+			i += m + int(rl)
+		default:
+			return false
+		}
+	}
+	if end, ok := helloEnd(heads); ok {
+		for _, c := range cand {
+			if c.off >= end {
+				clear(c.data)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	hdr[0] &^= 0x0c
+	var pn uint64
+	for _, b := range hdr[h.pnOff : h.pnOff+pnLen] {
+		pn = pn<<8 | uint64(b)
+	}
+	if n := keys.seal(s.np[:], hdr[:h.pnOff+pnLen], pnLen, pn, pt); n != h.end {
+		return false
+	}
+	copy(d, s.np[:h.end])
+	return true
 }

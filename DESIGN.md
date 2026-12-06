@@ -85,9 +85,9 @@ it:
 - **Initial rewriting** (§3.4) is a top-level `initial` section, not a fifth
   framing stage. Framing stages have exact inverses that the server runs, and
   the `client_only` operations have none. Implemented: `crypto` (pieces,
-  `split_sni`, order) and `ping`, with the `initial-split` built-in. Specified
-  but not built: the `engine` operations and their server normalizer, and
-  the `transport.tls` knobs.
+  `split_sni`, order), `ping`, `header`, `ack` and `decoy`, with the
+  `initial-split` and `initial-decoy` built-ins, and the server normalizer in
+  `PacketConn`'s unframed read path. Not built: the `transport.tls` knobs.
 - **Not here:** the lantern-box inbound and outbound, lantern-cloud and
   radiance changes (§8), the sing-quic VN option, SO_REUSEPORT sharding, the
   quic-go hook (§9.3), and the tshark harness (tshark is not installed on the
@@ -432,11 +432,21 @@ fingerprint are TLS settings (`transport.tls`, below) or need photon.
   },
   "ping": { "uniform": [0, 2] },       // PING frames scattered among the CRYPTO frames, 0–4
 
-  // engine: needs the server-side normalizer below (specified, not yet implemented)
-  "header": { "reserved_bits": 3 },                        // the two reserved long-header bits
-  "ack":    { "largest": { "uniform": [65536, 10000000] } }, // a leading ACK frame; largest must be ≥ 65536
-  "decoy":  [{ "offset": { "uniform": [8192, 12288] },     // a CRYPTO frame at offset ≥ 8192, before the real ones
-               "content": { "random": {} } }]              //   or { "client_hello": { "sni": "decoy.example" } }
+  // engine: needs the server-side normalizer below
+  "header": { "reserved_bits": 3 },          // the two reserved long-header bits, 1–3
+  "ack": {                                   // a leading ACK frame for packets never sent
+    "largest": { "uniform": [65536, 16777215] },  // ≥ 65536, < 2^30
+    "ranges":  { "uniform": [0, 2] }              // extra ACK ranges, 0–4
+  },
+  "decoy": [{                                // up to 2 CRYPTO frames, in the Initial carrying the ClientHello's start
+    "offset": { "uniform": [8192, 12288] },  // ≥ 8192; offset + content ≤ 16383; moved past a longer ClientHello
+    "size": { "uniform": [1, 8] },           // content length, 1–1024
+    "fill": "zero",                          // random (default) or zero
+    "at": "first"                            // first (default, before the real CRYPTO) or last
+  }, {
+    "offset": 12288,
+    "client_hello": { "sni": "allowed.example" }  // a minimal QUIC TLS 1.3 ClientHello carrying this SNI
+  }]
 }
 ```
 
@@ -445,13 +455,33 @@ with JSON-pointer edits.
 
 **Size.** The rewrite first spends the PADDING QUIC put in the packet. When
 that isn't enough (a packet QUIC filled with CRYPTO data, as with a large
-ML-KEM key share), it may grow the packet by at most the spec's *growth*:
-5 bytes per extra CRYPTO frame (type, plus 2-byte offset and length
-varints), and 1 byte per PING. The compiler rejects growth above 32 bytes.
-`QUICHints` subtracts the growth from the initial packet size (§6), so a
-grown Initial still fits 1232 bytes. A stack that ignores the hint, such as
-quic-go parroting Chrome's fixed 1250-byte Initials, gets no growth past
-1232: the rewrite spends only PADDING there.
+ML-KEM key share), it may grow the packet. The most a rewrite can add is:
+- 5 bytes per extra CRYPTO frame (type, plus 2-byte offset and length
+  varints);
+- 1 byte per PING;
+- 16 bytes for a fake ACK;
+- 5 bytes plus the content for each decoy.
+
+Up to 32 bytes of that (the *growth*) is reserved. `QUICHints` subtracts it
+from the initial packet size (§6), so a grown Initial still fits 1232 bytes.
+A `client_only` spec that may add more doesn't compile. An `engine` spec
+compiles with a note: the excess must come from PADDING, and the fallback
+below keeps its engine operations when it isn't there. For a `client_only`
+spec the limit binds before the per-field ranges do: `pieces` 8 alone needs
+35 bytes, so its most is 7 pieces with up to 2 PINGs, or 6 with up to 4.
+
+When the full plan doesn't fit and the spec has `engine` operations, the
+rewrite tries again without the extra CRYPTO cuts and PINGs, keeping the
+engine operations. That second shape sends the CRYPTO frames as QUIC cut them
+(still reordered), so a `split_sni` cut is lost with it. If it doesn't fit
+either, or the spec is `client_only`, the packet goes out as QUIC wrote it. A decoy ClientHello (about
+70 bytes plus the SNI) therefore applies only to Initials with PADDING to
+spare. `initial-decoy` keeps its worst case at 29 bytes, so it always fits a
+packet QUIC sized by the hint.
+
+A stack that ignores the hint, such as quic-go parroting Chrome's fixed
+1250-byte Initials, gets no growth past 1232: the rewrite spends only
+PADDING there.
 
 **When it leaves a packet alone.** It sends the datagram as QUIC wrote it
 when:
@@ -465,8 +495,9 @@ when:
 - the CRYPTO data has too few cut positions for the drawn `pieces`;
 - there isn't enough room.
 
-It never applies a weaker rewrite than was drawn: fewer pieces or PINGs
-would be a different, unplanned shape.
+Apart from that engine fallback, which drops the cuts and PINGs entirely, it
+never applies a weaker rewrite than was drawn: fewer pieces or PINGs than
+drawn would be a different, unplanned shape.
 
 Censors look at the first Initial, and those are the ones that always
 qualify. Coalesced packets after the Initial are copied byte for byte.
@@ -495,10 +526,12 @@ way framing stages do:
     (`frameSorter.HasMoreData` is just `len(queue) > 0`) and closes with
     PROTOCOL_VIOLATION (`crypto_stream.go:65`).
 
-**The server-side normalizer** (part of the phase 3 inbound) undoes the
-`engine` operations before quic-go sees them. It decrypts each client
-Initial and overwrites the decoy and fake-ACK frames with PADDING bytes of
-the same length. It clears the reserved bits and seals the packet again. The
+**The server-side normalizer** undoes the `engine` operations before
+quic-go sees them. It runs in `PacketConn.ReadFrom` for engine-class
+`initial` specs, so the phase 3 inbound gets it by wrapping its listener,
+and `Stats.InitialsNormalized` counts it. It decrypts each client Initial
+and overwrites the decoy and fake-ACK frames with PADDING bytes of the same
+length. It clears the reserved bits and seals the packet again. The
 length doesn't change, so neither does the Length field nor the 1200-byte
 minimum. The normalizer is stateless, because the compiler bounds what the
 client may send:
@@ -507,15 +540,23 @@ client may send:
 - decoys go only into the Initial that carries the CRYPTO frame at offset 0,
   at offsets of 8192 or more and at or past the end of the ClientHello. A
   drawn offset that falls inside a longer ClientHello moves to just past its
-  end; if the decoy then no longer fits under the 16 KiB crypto-stream cap,
-  it is left out.
+  end, and one that lands on an earlier decoy moves past that one, since no
+  QUIC stack sends overlapping CRYPTO data. If the decoy then no longer fits
+  under the 16 KiB crypto-stream cap, it is left out.
 
 So the server strips client-Initial ACKs at or above 65536. It strips a CRYPTO
 frame only from a packet that also carries offset 0, and only when the frame
 starts at 8192 or more and at or past the end of the ClientHello, whose length
 the 4-byte handshake header at offset 0 gives. A ClientHello longer than 8 KiB
 (large post-quantum key shares or PSK identities) therefore keeps every frame,
-in its first packet and in the later ones, which never carry offset 0.
+in its first packet and in the later ones, which never carry offset 0. A
+packet it can't parse, or one whose keys don't match its connection ID (a
+later Initial), passes through untouched for quic-go to judge. The client
+skips the same packets, so the two sides agree.
+
+`interop/TestInitialDecoyNeedsNormalizer` checks both halves. A stock quic-go
+server rejects each operation with exactly the errors above. The same server
+behind glamour's inbound completes every handshake.
 
 **TLS knobs.** Two CircumVolve strategies are TLS settings, not packet
 rewrites, and belong in `transport` (proposed, not implemented):
@@ -525,9 +566,10 @@ rewrites, and belong in `transport` (proposed, not implemented):
 - `transport.tls.verify_name` or a certificate pin keeps certificate checks
   off the SNI.
 
-**Level.** No client ships glamour yet, so all of this is `glamour_v1.1`. The
-`engine` operations must land in the same first client release as the rest.
-Otherwise adding them later is a level bump, which means another release.
+**Level.** No client ships glamour yet, so all of this is `glamour_v1.1`,
+and the first client release that carries glamour carries every operation
+here. The `transport.tls` knobs aren't built yet. They need to land before
+that release, or they cost a level bump later.
 
 ## 4. The five existing mechanisms as specs
 
@@ -1573,11 +1615,13 @@ secondary metrics and help with diagnosis.
     the GFW sees it, which makes the knob a no-op? That's measurable: the server
     can compare the source port it observes with the one the client bound.
 
-11. **Initial normalizer timing.** The `engine` Initial operations (§3.4)
-    beat Pakistan and Kazakhstan, which the `client_only` ones don't. They
-    must ship in the first client release that carries glamour, or adding
-    them later means a level bump and another release. Do we hold that
-    release for them, or ship `client_only` first and accept the bump?
+11. **Engine Initial specs need the inbound.** The `engine` Initial
+    operations (§3.4) beat Pakistan and Kazakhstan, which the `client_only`
+    ones don't. Both halves are built, so clients can carry them from the
+    first release. Before lantern-cloud can assign `initial-decoy` to a
+    track, though, the track's servers must run the phase 3 `hysteria2x`
+    inbound wrapped by `WrapPacketConn`. Until then only `initial-split` is
+    deployable.
 12. **CircumVolve against the TSPU.** None of the §4.8 strategies were
     measured in Russia. The TSPU inspects Initials anywhere in a flow, and
     whether it reassembles split ClientHellos was never tested (§4.7), so
@@ -1587,7 +1631,7 @@ secondary metrics and help with diagnosis.
 
 | Phase | Work | Effort |
 |---|---|---|
-| 1 | `glamour` module: parser, compiler, op engine, injection family. Port junk and quicprelude as specs with golden tests. `hysteria2x` outbound `shaping` field (`pre_initial_junk` becomes sugar). Initial rewriting (§3.4): `client_only` operations done; `engine` operations and `transport.tls` knobs to finish before the first client release. | 2 wk + 1 wk |
+| 1 | `glamour` module: parser, compiler, op engine, injection family. Port junk and quicprelude as specs with golden tests. `hysteria2x` outbound `shaping` field (`pre_initial_junk` becomes sugar). Initial rewriting (§3.4): done except the `transport.tls` knobs, which must land before the first client release. | 2 wk + 1 wk |
 | 2 | Framing family: header fields, ciphers, pad, fragment, handshake. utpshape, Salamander and Gecko specs with golden and interop tests. warren `transport/hy2` switches to glamour. | 3 wk |
 | 3 | lantern-box `hysteria2x` inbound with the stateless Initial normalizer (§3.4), sing-quic VN/stateless-reset option, sharded peer table, server counters, SO_REUSEPORT sharding. Masquerade forwarder with flow table, byte budgets and rate limits; probe-comparison harness (§15 q2). | 3 wk |
 | 4 | lantern-cloud: `shaping` and `shaping_masquerade` flat keys, compile on create, pcfg injection, per-route key, capability and level gating, image gate. radiance advertises `glamour_v1.N`. | 2 wk |

@@ -37,6 +37,10 @@ type Stats struct {
 	// MasqOversizeDrop counts target replies over the wire cap, dropped
 	// regardless of budget.
 	MasqOversizeDrop atomic.Uint64
+	// InitialsNormalized counts client Initials whose engine-class
+	// operations (fake ACK, decoy CRYPTO, reserved bits) were undone
+	// before QUIC saw them (§3.4).
+	InitialsNormalized atomic.Uint64
 }
 
 const nShards = 16
@@ -73,6 +77,7 @@ type PacketConn struct {
 	rbuf []byte
 	obuf []byte // original bytes of a datagram that may be forwarded
 	rsc  scratch
+	norm *initialState // for engine-class initial specs, allocated on the first Initial
 
 	replies replyLimiter
 	batches sync.Pool
@@ -373,6 +378,16 @@ func (c *PacketConn) readPassthrough(b []byte) (int, net.Addr, error) {
 			continue
 		}
 		break
+	}
+	if in := c.codec.p.init; in != nil && in.engine && n > 0 && b[0]&0x80 != 0 {
+		c.rmu.Lock()
+		if c.norm == nil {
+			c.norm = new(initialState)
+		}
+		if c.norm.normalize(b[:n]) {
+			c.stats.InitialsNormalized.Add(1)
+		}
+		c.rmu.Unlock()
 	}
 	if ap, ok := toAddrPort(addr); ok {
 		now := c.clock()

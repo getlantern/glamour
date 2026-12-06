@@ -100,26 +100,34 @@ func cryptoFrame(off int, data []byte) []byte {
 // openInitial decrypts a client Initial and returns its frames.
 func openInitial(t testing.TB, version uint32, d []byte) []iframe {
 	t.Helper()
+	fr, err := tryOpenInitial(version, d)
+	if err != "" {
+		t.Fatal(err)
+	}
+	return fr
+}
+
+func tryOpenInitial(version uint32, d []byte) ([]iframe, string) {
 	h, ok := parseInitialHeader(d)
 	if !ok {
-		t.Fatal("unparseable Initial")
+		return nil, "unparseable Initial"
 	}
 	k, _ := newInitialKeys(version, h.dcid)
 	cp := append([]byte(nil), d...)
 	pt, _, ok := k.open(cp, h, make([]byte, capWire))
 	if !ok {
-		t.Fatal("rewritten Initial does not decrypt")
+		return nil, "rewritten Initial does not decrypt"
 	}
 	var s initialState
 	n, ok := s.parseFrames(pt)
 	if !ok {
-		t.Fatal("rewritten Initial has unparseable frames")
+		return nil, "rewritten Initial has unparseable frames"
 	}
 	out := make([]iframe, n)
 	for i, fr := range s.frames[:n] {
 		out[i] = iframe{kind: fr.kind, off: fr.off, data: append([]byte(nil), fr.data...)}
 	}
-	return out
+	return out, ""
 }
 
 func stream(t testing.TB, frames []iframe) []byte {
@@ -139,7 +147,7 @@ func stream(t testing.TB, frames []iframe) []byte {
 
 func clientFlow(t testing.TB, spec string, seed byte) *flow {
 	t.Helper()
-	p, err := CompileJSON([]byte(spec), CompileOptions{Strict: true})
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,13 +425,41 @@ func TestInitialCompileErrors(t *testing.T) {
 		{`{"crypto": {"pieces": {"uniform": [1, 3]}, "split_sni": true}}`, "at least 2"},
 		{`{"crypto": {"order": "sideways"}}`, "unknown value"},
 		{`{"ping": 5}`, "0–4"},
-		{`{"crypto": {"pieces": 8}}`, "over the cap"},
-		{`{"crypto": {"pieces": 2}, "decoy": {}}`, "unknown field"},
+		{`{"crypto": {"pieces": 2}, "bogus": {}}`, "unknown field"},
+		{`{"header": {"reserved_bits": 0}}`, "1–3"},
+		{`{"header": {"reserved_bits": 4}}`, "1–3"},
+		{`{"ack": {"largest": 1000}}`, "65536"},
+		{`{"ack": {"largest": 100000, "ranges": 5}}`, "0–4"},
+		{`{"decoy": [{"offset": 100, "size": 8}]}`, "8192 or more"},
+		{`{"decoy": [{"offset": 16380, "size": 8}]}`, "at most 16383"},
+		{`{"decoy": [{"offset": {"uniform": [9000, 9223372036854775807]}, "size": 8}]}`, "at most 16383"},
+		{`{"decoy": [{"offset": 9000}]}`, "needs size or client_hello"},
+		{`{"decoy": [{"offset": 9000, "size": 8, "client_hello": {"sni": "a.example"}}]}`, "replaces size"},
+		{`{"decoy": [{"offset": 9000, "client_hello": {"sni": "a b"}}]}`, "hostname"},
+		{`{"decoy": [{"offset": 9000, "size": 8, "fill": "ones"}]}`, "unknown value"},
+		{`{"decoy": [{"offset": 9000, "size": 8, "at": "middle"}]}`, "unknown value"},
+		{`{"decoy": [{"offset": 9000, "size": 8}, {"offset": 9000, "size": 8}, {"offset": 9000, "size": 8}]}`, "over the cap"},
 	} {
 		_, err := CompileJSON([]byte(`{"shaping": 1, "initial": `+tc.initial+`}`), CompileOptions{})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %v, want %q", tc.initial, err, tc.want)
 		}
+	}
+	// More growth than can be reserved is an error for a client_only spec,
+	// and a note for an engine one, whose fallback keeps its engine
+	// operations: the rest must come from PADDING.
+	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 8}}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "over the cap") {
+		t.Errorf("client_only pieces 8: %v", err)
+	}
+	engine8 := `{"shaping": 1, "initial": {"crypto": {"pieces": 8}, "header": {"reserved_bits": 1}}}`
+	if p, err := CompileJSON([]byte(engine8), CompileOptions{Strict: true}); err != nil || !slices.ContainsFunc(p.Notes(), func(n string) bool { return strings.Contains(n, "PADDING") }) {
+		t.Errorf("engine pieces 8, strict: %v", err)
+	}
+	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 9}}, "framing": {"stages": [{"header": [{"kind": "random", "bytes": 8}]}, {"cipher": "blake2b256-xor"}]}, "key": {"kdf": "raw"}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "framing") {
+		t.Errorf("bad pieces with framing: %v", err)
+	}
+	if p, err := CompileJSON([]byte(engine8), CompileOptions{}); err != nil || p.initialGrowth() != capInitialGrowth || !strings.Contains(p.Explain(), "at most 35 bytes, 32 of them reserved") {
+		t.Errorf("engine pieces 8: %v", err)
 	}
 	if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"ping": 1},
 		"framing": {"stages": [{"header": [{"kind": "random", "bytes": 8}]}, {"cipher": "blake2b256-xor"}]}, "key": {"kdf": "raw"}}`), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "framing") {
@@ -562,7 +598,8 @@ func TestInitialExplain(t *testing.T) {
 }
 
 // A packet that can't take every drawn piece and PING goes out as QUIC wrote
-// it, rather than with a weaker rewrite than the spec asked for.
+// it, rather than with a weaker rewrite than the spec asked for; only an
+// engine spec falls back, to a plan with no cuts or PINGs at all.
 func TestInitialAllOrNothing(t *testing.T) {
 	pings := `{"shaping": 1, "initial": {"crypto": {"pieces": 2}, "ping": 2}}`
 	nearCap := buildInitial(t, quicVersion1, append(bytes.Repeat([]byte{0x01}, capInitialFrames-3), cryptoFrame(0, testClientHello(300))...), 1252)
@@ -581,5 +618,422 @@ func TestInitialAllOrNothing(t *testing.T) {
 	got := openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, pings, 0), fits))
 	if n := countKind(got, 0x01); n != capInitialFrames-4+2 {
 		t.Fatalf("%d PINGs, want %d", n, capInitialFrames-4+2)
+	}
+}
+
+const engineSpec = `{"shaping": 1, "initial": {
+	"header": {"reserved_bits": 3},
+	"ack": {"largest": {"uniform": [65536, 10000000]}, "ranges": {"uniform": [0, 2]}},
+	"decoy": [{"offset": {"uniform": [8192, 12000]}, "client_hello": {"sni": "allowed.example"}},
+	          {"offset": 12288, "size": {"uniform": [1, 64]}, "fill": "zero", "at": "last"}],
+	"crypto": {"pieces": {"uniform": [2, 3]}, "split_sni": true, "order": "shuffle"}
+}}`
+
+// firstByte returns an Initial's first byte with header protection removed.
+func firstByte(t testing.TB, version uint32, d []byte) byte {
+	t.Helper()
+	h, _ := parseInitialHeader(d)
+	k, _ := newInitialKeys(version, h.dcid)
+	cp := append([]byte(nil), d...)
+	if _, _, ok := k.open(cp, h, make([]byte, capWire)); !ok {
+		t.Fatal("does not decrypt")
+	}
+	return cp[0]
+}
+
+// TestInitialEngineRoundTrip: the client adds a fake ACK, decoys and
+// reserved bits; the server's normalizer turns the packet back into one a
+// stock QUIC stack accepts, carrying the same CRYPTO stream.
+func TestInitialEngineRoundTrip(t *testing.T) {
+	p, err := CompileJSON([]byte(engineSpec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Class() != Engine {
+		t.Fatalf("class %v", p.Class())
+	}
+	ch := testClientHello(300)
+	for _, version := range []uint32{quicVersion1, quicVersion2} {
+		for seed := byte(0); seed < 32; seed++ {
+			pkt := buildInitial(t, version, cryptoFrame(0, ch), 1252)
+			got := append([]byte(nil), encodeOne(t, clientFlow(t, engineSpec, seed), pkt)...)
+			if len(got) != len(pkt) {
+				t.Fatalf("length %d, want %d", len(got), len(pkt))
+			}
+			if firstByte(t, version, got)&0x0c != 0x0c {
+				t.Fatal("reserved bits not set")
+			}
+			fr := openInitial(t, version, got)
+			if fr[0].kind != 0x02 {
+				t.Fatalf("first frame %#x, want the fake ACK", fr[0].kind)
+			}
+			if largest, _, _ := readVarint(fr[0].data, 1); largest < fakeACKMin {
+				t.Fatalf("fake ACK largest %d", largest)
+			}
+			var decoys, sawDecoySNI int
+			for _, f := range fr {
+				if f.kind == 0x06 && f.off >= decoyOffsetMin {
+					decoys++
+					if lo, hi, ok := sniRange(f.data); ok && string(f.data[lo:hi]) == "allowed.example" {
+						sawDecoySNI++
+					}
+				}
+			}
+			if decoys != 2 || sawDecoySNI != 1 {
+				t.Fatalf("%d decoys, %d decoy ClientHellos", decoys, sawDecoySNI)
+			}
+			if fr[len(fr)-1].kind != 0x06 || fr[len(fr)-1].off != 12288 {
+				t.Fatal("the last decoy isn't last")
+			}
+
+			var s initialState
+			norm := append([]byte(nil), got...)
+			if !s.normalize(norm) {
+				t.Fatal("normalizer changed nothing")
+			}
+			if len(norm) != len(got) {
+				t.Fatal("normalizer changed the length")
+			}
+			if firstByte(t, version, norm)&0x0c != 0 {
+				t.Fatal("reserved bits survived")
+			}
+			nf := openInitial(t, version, norm)
+			for _, f := range nf {
+				if f.kind == 0x02 || (f.kind == 0x06 && f.off >= decoyOffsetMin) {
+					t.Fatalf("frame %#x at %d survived normalization", f.kind, f.off)
+				}
+			}
+			if !bytes.Equal(stream(t, nf), ch) {
+				t.Fatal("CRYPTO stream changed")
+			}
+			if s.normalize(norm) {
+				t.Fatal("normalizing twice changed something")
+			}
+		}
+	}
+}
+
+// The normalizer leaves real frames alone: an ACK of the server's own
+// Initials and an ordinary CRYPTO frame.
+func TestNormalizeLeavesRealInitials(t *testing.T) {
+	ch := testClientHello(300)
+	realACK := []byte{0x02, 0x01, 0x00, 0x00, 0x01}
+	for name, pkt := range map[string][]byte{
+		"plain":    buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252),
+		"real ack": buildInitial(t, quicVersion1, append(append([]byte{}, realACK...), cryptoFrame(0, ch)...), 1252),
+		"short":    {0x41, 1, 2, 3},
+		"garbage":  bytes.Repeat([]byte{0xc0}, 1200),
+	} {
+		var s initialState
+		cp := append([]byte(nil), pkt...)
+		if s.normalize(cp) || !bytes.Equal(cp, pkt) {
+			t.Errorf("%s: changed", name)
+		}
+	}
+}
+
+// A first Initial QUIC filled with CRYPTO data has no PADDING for the
+// decoy ClientHello; the engine operations that fit still apply, or the
+// packet goes out as QUIC wrote it, never with frames lost.
+func TestInitialEngineFullPacket(t *testing.T) {
+	// QUIC honoured the size hint, so the packet leaves room to grow.
+	ch := testClientHello(1040)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
+	if len(pkt) > 1232-28 {
+		t.Fatalf("test packet is %d bytes", len(pkt))
+	}
+	// An ACK and reserved bits fit the reserved growth, so they always
+	// apply; the decoy-heavy spec never fits and goes out untouched.
+	light := `{"shaping": 1, "initial": {"header": {"reserved_bits": 1}, "ack": {"largest": {"uniform": [65536, 100000]}},
+		"crypto": {"pieces": 3}, "ping": 2}}`
+	for _, tc := range []struct {
+		spec      string
+		rewritten bool
+	}{{light, true}, {engineSpec, false}} {
+		for seed := byte(0); seed < 16; seed++ {
+			got := encodeOne(t, clientFlow(t, tc.spec, seed), pkt)
+			if bytes.Equal(got, pkt) == tc.rewritten {
+				t.Fatalf("seed %d: rewritten %v, want %v", seed, !bytes.Equal(got, pkt), tc.rewritten)
+			}
+			if !tc.rewritten {
+				continue
+			}
+			if len(got) > len(pkt)+capInitialGrowth {
+				t.Fatalf("grew %d bytes", len(got)-len(pkt))
+			}
+			var s initialState
+			norm := append([]byte(nil), got...)
+			if !s.normalize(norm) || !bytes.Equal(stream(t, openInitial(t, quicVersion1, norm)), ch) {
+				t.Fatal("normalized CRYPTO stream changed")
+			}
+		}
+	}
+}
+
+func FuzzNormalize(f *testing.F) {
+	ch := testClientHello(300)
+	f.Add([]byte{0x02, 0xc0, 0, 0, 0, 0, 1, 0, 0, 0, 0}, cryptoFrame(0, ch))
+	f.Add(cryptoFrame(9000, []byte("decoy")), cryptoFrame(0, ch))
+	f.Fuzz(func(t *testing.T, a, b []byte) {
+		frames := append(append([]byte{}, a...), b...)
+		if len(frames) > 1150 {
+			return
+		}
+		pkt := buildInitial(t, quicVersion1, frames, 1252)
+		var s initialState
+		norm := append([]byte(nil), pkt...)
+		if !s.normalize(norm) {
+			if !bytes.Equal(norm, pkt) {
+				t.Fatal("reported no change but changed the packet")
+			}
+			return
+		}
+		if len(norm) != len(pkt) {
+			t.Fatal("length changed")
+		}
+		// The test parser caps frames; judge only packets it can read.
+		if _, err := tryOpenInitial(quicVersion1, pkt); err != "" {
+			return
+		}
+		end, first := helloEnd(openInitial(t, quicVersion1, pkt))
+		for _, fr := range openInitial(t, quicVersion1, norm) {
+			if fr.kind == 0x02 {
+				if l, _, _ := readVarint(fr.data, 1); l >= fakeACKMin {
+					t.Fatal("fake ACK survived")
+				}
+			}
+			if fr.kind == 0x06 && fr.off >= decoyOffsetMin && first && fr.off >= end {
+				t.Fatal("decoy survived")
+			}
+		}
+		// Without the ClientHello's header, no CRYPTO frame is touched.
+		if !first && !slices.EqualFunc(cryptoOffsets(openInitial(t, quicVersion1, pkt)), cryptoOffsets(openInitial(t, quicVersion1, norm)), func(a, b int) bool { return a == b }) {
+			t.Fatal("CRYPTO frames stripped from a packet without the ClientHello's header")
+		}
+	})
+}
+
+// longHello is the start of a ClientHello whose header claims n bytes in all.
+func longHello(n, carried int) []byte {
+	b := make([]byte, carried)
+	b[0], b[1], b[2], b[3] = 0x01, byte((n-4)>>16), byte((n-4)>>8), byte(n-4)
+	return b
+}
+
+// A ClientHello over 8 KiB keeps every CRYPTO frame: those past 8192 in its
+// first packet, and those in later packets, which lack its header.
+func TestNormalizeLongClientHello(t *testing.T) {
+	first := buildInitial(t, quicVersion1, append(cryptoFrame(0, longHello(10000, 600)), cryptoFrame(9000, bytes.Repeat([]byte{7}, 100))...), 1252)
+	later := buildInitial(t, quicVersion1, cryptoFrame(9000, bytes.Repeat([]byte{7}, 900)), 1252)
+	for name, pkt := range map[string][]byte{"first packet": first, "later packet": later} {
+		var s initialState
+		cp := append([]byte(nil), pkt...)
+		if s.normalize(cp) || !bytes.Equal(cp, pkt) {
+			t.Errorf("%s: a real ClientHello frame was stripped", name)
+		}
+	}
+	// Past the ClientHello's end, a frame is a decoy again.
+	decoyed := buildInitial(t, quicVersion1, append(cryptoFrame(0, longHello(10000, 600)), cryptoFrame(10000, []byte{0, 0})...), 1252)
+	var s initialState
+	if !s.normalize(decoyed) || slices.Contains(cryptoOffsets(openInitial(t, quicVersion1, decoyed)), 10000) {
+		t.Error("decoy past the ClientHello's end survived")
+	}
+}
+
+// The client puts a decoy past a long ClientHello's end, where the
+// normalizer looks, leaves it out when it no longer fits the crypto stream,
+// and adds none to a packet without the ClientHello's header.
+func TestInitialDecoyPlacement(t *testing.T) {
+	spec := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 4}]}}`
+	decoyAt := func(pkt []byte) []int {
+		var offs []int
+		for _, o := range cryptoOffsets(openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt))) {
+			if o >= decoyOffsetMin {
+				offs = append(offs, o)
+			}
+		}
+		return offs
+	}
+	for _, tc := range []struct {
+		name string
+		pkt  []byte
+		want []int
+	}{
+		{"short ClientHello", buildInitial(t, quicVersion1, cryptoFrame(0, testClientHello(300)), 1252), []int{9000}},
+		{"long ClientHello", buildInitial(t, quicVersion1, cryptoFrame(0, longHello(10000, 600)), 1252), []int{10000}},
+		{"no room left", buildInitial(t, quicVersion1, cryptoFrame(0, longHello(16381, 600)), 1252), nil},
+		{"later packet", buildInitial(t, quicVersion1, cryptoFrame(600, make([]byte, 600)), 1252), nil},
+	} {
+		if got := decoyAt(tc.pkt); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: decoys at %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// tightInitial returns an unpadded Initial that leaves the rewrite between
+// lo and hi bytes of growth below 1232.
+func tightInitial(t *testing.T, lo, hi int) ([]byte, []byte) {
+	t.Helper()
+	for extra := 900; extra < 1200; extra++ {
+		ch := testClientHello(extra)
+		pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
+		if r := capPaddedNoDF - len(pkt); r >= lo && r <= hi {
+			return pkt, ch
+		}
+	}
+	t.Fatal("no fixture in range")
+	return nil, nil
+}
+
+// When the full plan needs more room than the packet has, an engine spec
+// still applies its engine operations with QUIC's own CRYPTO frames and no
+// PINGs; a client_only spec sends the packet as QUIC wrote it.
+func TestInitialEngineFallback(t *testing.T) {
+	pkt, ch := tightInitial(t, 26, 30)
+	engine := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 20}], "crypto": {"pieces": 3}, "ping": 2}}`
+	// Reversing QUIC's two frames would show a fallback; there must be none.
+	clientOnly := `{"shaping": 1, "initial": {"crypto": {"pieces": 7, "order": "reverse"}}}`
+	_, ch2 := tightInitial(t, 12, 16)
+	two := buildInitial(t, quicVersion1, append(cryptoFrame(0, ch2[:500]), cryptoFrame(500, ch2[500:])...), 0)
+	if capPaddedNoDF-len(two) >= 5*3 {
+		t.Fatalf("two-frame fixture is %d bytes, leaving room for 5 more pieces", len(two))
+	}
+	for seed := byte(0); seed < 8; seed++ {
+		got := encodeOne(t, clientFlow(t, engine, seed), pkt)
+		fr := openInitial(t, quicVersion1, got)
+		if offs := cryptoOffsets(fr); !slices.Equal(offs, []int{9000, 0}) {
+			t.Fatalf("seed %d: CRYPTO frames at %v, want the decoy and QUIC's one frame", seed, offs)
+		}
+		if n := countKind(fr, 0x01); n != 0 {
+			t.Fatalf("seed %d: %d PINGs in the fallback plan", seed, n)
+		}
+		if !bytes.Equal(stream(t, fr[len(fr)-1:]), ch) {
+			t.Fatalf("seed %d: CRYPTO stream changed", seed)
+		}
+		if got := encodeOne(t, clientFlow(t, clientOnly, seed), two); !bytes.Equal(got, two) {
+			t.Fatalf("seed %d: client_only spec rewritten without its cuts", seed)
+		}
+	}
+}
+
+// An Initial longer than the scratch buffers is left alone, not read past
+// their end: a server may read into a buffer larger than any datagram.
+func TestInitialOversized(t *testing.T) {
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, testClientHello(2100)), 0)
+	if len(pkt) <= capWire {
+		t.Fatalf("fixture is %d bytes", len(pkt))
+	}
+	if _, ok := parseInitialHeader(pkt); ok {
+		t.Fatal("parsed an Initial longer than capWire")
+	}
+	var s initialState
+	cp := append([]byte(nil), pkt...)
+	if s.normalize(cp) || !bytes.Equal(cp, pkt) {
+		t.Fatal("normalized an oversized Initial")
+	}
+}
+
+func TestInitialEngineExplain(t *testing.T) {
+	p, err := CompileJSON([]byte(engineSpec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"reserved bits 3", "fake ACK of uniform", "decoy CRYPTO at uniform", "-byte ClientHello, first)", "(zero, last)"} {
+		if !strings.Contains(p.Explain(), want) {
+			t.Errorf("Explain lacks %q:\n%s", want, p.Explain())
+		}
+	}
+}
+
+// The engine fallback is for a valid plan that doesn't fit; a plan that
+// fails for too few cut positions leaves the packet alone.
+func TestInitialFallbackOnlyForRoom(t *testing.T) {
+	spec := `{"shaping": 1, "initial": {"crypto": {"pieces": 6}, "decoy": [{"offset": 9000, "size": 4}]}}`
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, []byte{0x01, 0, 0, 0}), 1252)
+	for seed := byte(0); seed < 8; seed++ {
+		if got := encodeOne(t, clientFlow(t, spec, seed), pkt); !bytes.Equal(got, pkt) {
+			t.Fatalf("seed %d: a 4-byte ClientHello can't take 6 pieces, but the packet was rewritten", seed)
+		}
+	}
+}
+
+// Decoys never overlap: a later one landing on an earlier one moves past it.
+func TestInitialDecoysDontOverlap(t *testing.T) {
+	spec := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 64}, {"offset": 9010, "size": 8}]}}`
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, testClientHello(300)), 1252)
+	fr := openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt))
+	if offs := cryptoOffsets(fr); !slices.Equal(offs, []int{9000, 9064, 0}) {
+		t.Fatalf("CRYPTO frames at %v, want 9000, 9064 and the ClientHello", offs)
+	}
+	if overlapping(fr) {
+		t.Fatal("overlapping CRYPTO frames")
+	}
+}
+
+// The decoy ClientHello parses as a QUIC TLS 1.3 one carrying its SNI.
+func TestDecoyHelloShape(t *testing.T) {
+	h := decoyHello("allowed.example")
+	if lo, hi, ok := sniRange(h); !ok || string(h[lo:hi]) != "allowed.example" {
+		t.Fatal("SNI not found")
+	}
+	if int(h[1])<<16|int(h[2])<<8|int(h[3]) != len(h)-4 {
+		t.Fatal("handshake length wrong")
+	}
+	for _, ext := range [][]byte{{0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04}, {0x00, 0x39, 0x00, 0x00}} {
+		if !bytes.Contains(h, ext) {
+			t.Errorf("missing extension % x", ext[:2])
+		}
+	}
+}
+
+// Engine Initial specs leave the Initial readable, so they get the v1 note.
+func TestInitialEngineV1Note(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"header": {"reserved_bits": 1}}, "transport": {"quic": {"versions": ["v1", "v2"]}}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(p.Notes(), func(n string) bool { return strings.Contains(n, "starts with v1") }) {
+		t.Fatalf("no v1 note: %q", p.Notes())
+	}
+}
+
+// The engine fallback keeps the engine operations the full plan drew: here
+// the decoy's per-packet size is the one the full plan picked.
+func TestInitialFallbackKeepsDraws(t *testing.T) {
+	pkt, ch := tightInitial(t, 26, 30)
+	spec := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": {"uniform": [1, 20]}}], "crypto": {"pieces": 3}, "ping": 2}}`
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seed := byte(0); seed < 32; seed++ {
+		var k [32]byte
+		k[0] = seed
+		var full initialState
+		items, ok := full.plan(p.init, []iframe{{kind: 0x06, data: ch}}, newPRNG(k), 7, true)
+		if !ok {
+			t.Fatal("full plan failed")
+		}
+		want := -1
+		for _, it := range items {
+			if it.kind == 0x06 && it.off >= decoyOffsetMin {
+				want = len(it.data)
+			}
+		}
+		var s initialState
+		cp := append([]byte(nil), pkt...)
+		n, ok := s.rewrite(p.init, quicVersion1, cp, newPRNG(k), 7)
+		if !ok {
+			continue // the decoy alone didn't fit
+		}
+		got := -1
+		for _, fr := range openInitial(t, quicVersion1, s.out[:n]) {
+			if fr.kind == 0x06 && fr.off >= decoyOffsetMin {
+				got = len(fr.data)
+			}
+		}
+		if countKind(openInitial(t, quicVersion1, s.out[:n]), 0x01) == 0 && got != want {
+			t.Fatalf("seed %d: fallback decoy is %d bytes, the full plan drew %d", seed, got, want)
+		}
 	}
 }

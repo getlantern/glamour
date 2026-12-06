@@ -198,7 +198,7 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 		// not the path its MTU.
 		if g := p.initialGrowth(); q.InitialPacketSize != nil && g > 0 && *q.InitialPacketSize+g > capPaddedNoDF {
 			p.notes = append(p.notes, fmt.Sprintf(
-				"transport.quic.initial_packet_size %d leaves Initial rewrites %d of the %d bytes they may add; an Initial whose rewrite doesn't fit goes out as QUIC wrote it",
+				"transport.quic.initial_packet_size %d leaves Initial rewrites %d of the %d bytes reserved for them; an Initial whose rewrite doesn't fit goes out as QUIC wrote it",
 				*q.InitialPacketSize, max(0, capPaddedNoDF-*q.InitialPacketSize), g))
 		}
 		if q.DisablePathMTUDiscovery != nil {

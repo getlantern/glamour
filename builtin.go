@@ -114,7 +114,31 @@ func (p *Program) Explain() string {
 		if c.ping != nil {
 			fmt.Fprintf(&b, ", %s PINGs", distString(c.ping))
 		}
-		fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
+		if c.reserved != 0 {
+			fmt.Fprintf(&b, ", reserved bits %d", c.reserved)
+		}
+		if c.ackLargest != nil {
+			fmt.Fprintf(&b, ", fake ACK of %s", distString(c.ackLargest))
+		}
+		for _, d := range c.decoys {
+			what := "random"
+			switch {
+			case d.hello != nil:
+				what = fmt.Sprintf("a %d-byte ClientHello", len(d.hello))
+			case d.zero:
+				what = "zero"
+			}
+			where := "first"
+			if d.last {
+				where = "last"
+			}
+			fmt.Fprintf(&b, ", decoy CRYPTO at %s (%s, %s)", distString(d.offset), what, where)
+		}
+		if c.maxGrowth > c.growth {
+			fmt.Fprintf(&b, "; grows an Initial by at most %d bytes, %d of them reserved and the rest from PADDING\n", c.maxGrowth, c.growth)
+		} else {
+			fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
+		}
 	}
 	for i, l := range p.layers {
 		kind := "header"

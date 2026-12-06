@@ -330,3 +330,130 @@ func dialSeed(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version,
 	}
 	return in[0], out[0]
 }
+
+// echoServer runs a quic-go echo server on pc.
+func echoServer(t *testing.T, pc net.PacketConn) *quic.Listener {
+	t.Helper()
+	ln, err := quic.Listen(pc, &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"glamour"}},
+		&quic.Config{Versions: []quic.Version{quic.Version1, quic.Version2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			go func() {
+				s, err := conn.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				io.Copy(s, s)
+				s.Close()
+			}()
+		}
+	}()
+	return ln
+}
+
+// dialEcho dials srv through prog and runs a 35 KB echo.
+func dialEcho(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version, seed byte, timeout time.Duration) error {
+	raw, err := net.DialUDP("udp4", nil, srv.(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := [32]byte{seed}
+	gc, err := prog.WrapConn(raw, glamour.Env{Role: glamour.RoleClient, Seed: &s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gc.Close()
+	pc := &connPacketConn{Conn: gc, peer: srv}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := quic.Dial(ctx, pc, srv,
+		&tls.Config{InsecureSkipVerify: true, ServerName: "blocked.example.com", NextProtos: []string{"glamour"}},
+		&quic.Config{Versions: []quic.Version{v}, InitialPacketSize: prog.QUICHints(false).InitialPacketSize, DisablePathMTUDiscovery: true})
+	if err != nil {
+		return err
+	}
+	defer conn.CloseWithError(0, "")
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	if err := st.SetDeadline(deadline); err != nil {
+		return err
+	}
+	msg := bytes.Repeat([]byte("glamour "), 4500)
+	go st.Write(msg)
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(st, got); err != nil {
+		return err
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatal("echo corrupted")
+	}
+	return nil
+}
+
+// TestInitialDecoyNeedsNormalizer is the engine-class claim, both halves:
+//   - A stock quic-go server (what sing-quic's hysteria2 inbound runs) closes
+//     the connection on CircumVolve's fake-ACK and decoy-CRYPTO Initials,
+//     which is why these specs are engine class.
+//   - The same server behind glamour's inbound, which normalizes Initials
+//     before quic-go reads them, completes every handshake.
+func TestInitialDecoyNeedsNormalizer(t *testing.T) {
+	prog := program(t, "initial-decoy")
+	if prog.Class() != glamour.Engine {
+		t.Fatalf("class %v", prog.Class())
+	}
+	reserved, err := glamour.CompileJSON([]byte(`{"shaping": 1, "initial": {"header": {"reserved_bits": 3}}}`), glamour.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoy, err := glamour.CompileJSON([]byte(`{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 4}]}}`), glamour.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := map[string]*glamour.Program{"initial-decoy": prog, "reserved bits": reserved, "decoy only": decoy}
+	t.Run("stock server rejects", func(t *testing.T) {
+		stock := echoServer(t, udp(t))
+		for name, p := range specs {
+			for seed := byte(0); seed < 4; seed++ {
+				err := dialEcho(t, p, stock.Addr(), quic.Version1, seed, 2*time.Second)
+				if seed == 0 {
+					t.Logf("%s: %v", name, err)
+				}
+				if err == nil {
+					t.Fatalf("%s seed %d: a stock server accepted it; the spec wouldn't need to be engine class", name, seed)
+				}
+			}
+		}
+	})
+	t.Run("glamour inbound accepts", func(t *testing.T) {
+		for name, p := range specs {
+			gpc, err := p.WrapPacketConn(udp(t), glamour.Env{Role: glamour.RoleServer}, glamour.ServerLimits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := echoServer(t, gpc)
+			for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+				for seed := byte(0); seed < 12; seed++ {
+					if err := dialEcho(t, p, srv.Addr(), v, seed, 10*time.Second); err != nil {
+						t.Fatalf("%s %v seed %d: %v", name, v, seed, err)
+					}
+				}
+			}
+			if n := gpc.Stats().InitialsNormalized.Load(); n < 24 {
+				t.Fatalf("%s: %d Initials normalized for 24 connections", name, n)
+			} else {
+				t.Logf("%s: %d Initials normalized for 24 connections", name, n)
+			}
+		}
+	})
+}
