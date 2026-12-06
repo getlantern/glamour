@@ -467,9 +467,11 @@ from the initial packet size (§6), so a grown Initial still fits 1232 bytes.
 A spec that may add more compiles with a warning: the excess must come from
 PADDING.
 
-When the full plan doesn't fit, the rewrite tries again without the extra
-CRYPTO cuts and PINGs, keeping the engine operations. If that doesn't fit
-either, the packet goes out as QUIC wrote it. A decoy ClientHello (about
+When the full plan doesn't fit and the spec has `engine` operations, the
+rewrite tries again without the extra CRYPTO cuts and PINGs, keeping the
+engine operations. That second shape sends the CRYPTO frames as QUIC cut them
+(still reordered), so a `split_sni` cut is lost with it. If it doesn't fit
+either, or the spec is `client_only`, the packet goes out as QUIC wrote it. A decoy ClientHello (about
 60 bytes plus the SNI) therefore applies only to Initials with PADDING to
 spare. `initial-decoy` keeps its worst case at 29 bytes, so it always fits a
 packet QUIC sized by the hint.
@@ -490,8 +492,9 @@ when:
 - the CRYPTO data has too few cut positions for the drawn `pieces`;
 - there isn't enough room.
 
-It never applies a weaker rewrite than was drawn: fewer pieces or PINGs
-would be a different, unplanned shape.
+Apart from that engine fallback, which drops the cuts and PINGs entirely, it
+never applies a weaker rewrite than was drawn: fewer pieces or PINGs than
+drawn would be a different, unplanned shape.
 
 Censors look at the first Initial, and those are the ones that always
 qualify. Coalesced packets after the Initial are copied byte for byte.

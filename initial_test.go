@@ -589,7 +589,8 @@ func TestInitialExplain(t *testing.T) {
 }
 
 // A packet that can't take every drawn piece and PING goes out as QUIC wrote
-// it, rather than with a weaker rewrite than the spec asked for.
+// it, rather than with a weaker rewrite than the spec asked for; only an
+// engine spec falls back, to a plan with no cuts or PINGs at all.
 func TestInitialAllOrNothing(t *testing.T) {
 	pings := `{"shaping": 1, "initial": {"crypto": {"pieces": 2}, "ping": 2}}`
 	nearCap := buildInitial(t, quicVersion1, append(bytes.Repeat([]byte{0x01}, capInitialFrames-3), cryptoFrame(0, testClientHello(300))...), 1252)
@@ -856,6 +857,80 @@ func TestInitialDecoyPlacement(t *testing.T) {
 	} {
 		if got := decoyAt(tc.pkt); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: decoys at %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// tightInitial returns an unpadded Initial that leaves the rewrite between
+// lo and hi bytes of growth below 1232.
+func tightInitial(t *testing.T, lo, hi int) ([]byte, []byte) {
+	t.Helper()
+	for extra := 900; extra < 1200; extra++ {
+		ch := testClientHello(extra)
+		pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
+		if r := capPaddedNoDF - len(pkt); r >= lo && r <= hi {
+			return pkt, ch
+		}
+	}
+	t.Fatal("no fixture in range")
+	return nil, nil
+}
+
+// When the full plan needs more room than the packet has, an engine spec
+// still applies its engine operations with QUIC's own CRYPTO frames and no
+// PINGs; a client_only spec sends the packet as QUIC wrote it.
+func TestInitialEngineFallback(t *testing.T) {
+	pkt, ch := tightInitial(t, 26, 30)
+	engine := `{"shaping": 1, "initial": {"decoy": [{"offset": 9000, "size": 20}], "crypto": {"pieces": 3}, "ping": 2}}`
+	// Reversing QUIC's two frames would show a fallback; there must be none.
+	clientOnly := `{"shaping": 1, "initial": {"crypto": {"pieces": 8, "order": "reverse"}}}`
+	two := buildInitial(t, quicVersion1, append(cryptoFrame(0, ch[:500]), cryptoFrame(500, ch[500:])...), 0)
+	if capPaddedNoDF-len(two) >= 7*maxCryptoFrameHdr {
+		t.Fatalf("two-frame fixture is %d bytes, leaving room for 8 pieces", len(two))
+	}
+	for seed := byte(0); seed < 8; seed++ {
+		got := encodeOne(t, clientFlow(t, engine, seed), pkt)
+		fr := openInitial(t, quicVersion1, got)
+		if offs := cryptoOffsets(fr); !slices.Equal(offs, []int{9000, 0}) {
+			t.Fatalf("seed %d: CRYPTO frames at %v, want the decoy and QUIC's one frame", seed, offs)
+		}
+		if n := countKind(fr, 0x01); n != 0 {
+			t.Fatalf("seed %d: %d PINGs in the fallback plan", seed, n)
+		}
+		if !bytes.Equal(stream(t, fr[len(fr)-1:]), ch) {
+			t.Fatalf("seed %d: CRYPTO stream changed", seed)
+		}
+		if got := encodeOne(t, clientFlow(t, clientOnly, seed), two); !bytes.Equal(got, two) {
+			t.Fatalf("seed %d: client_only spec rewritten without its cuts", seed)
+		}
+	}
+}
+
+// An Initial longer than the scratch buffers is left alone, not read past
+// their end: a server may read into a buffer larger than any datagram.
+func TestInitialOversized(t *testing.T) {
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, testClientHello(2100)), 0)
+	if len(pkt) <= capWire {
+		t.Fatalf("fixture is %d bytes", len(pkt))
+	}
+	if _, ok := parseInitialHeader(pkt); ok {
+		t.Fatal("parsed an Initial longer than capWire")
+	}
+	var s initialState
+	cp := append([]byte(nil), pkt...)
+	if s.normalize(cp) || !bytes.Equal(cp, pkt) {
+		t.Fatal("normalized an oversized Initial")
+	}
+}
+
+func TestInitialEngineExplain(t *testing.T) {
+	p, err := CompileJSON([]byte(engineSpec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"reserved bits 3", "fake ACK of uniform", "decoy CRYPTO at uniform", "-byte ClientHello, first)", "(zero, last)"} {
+		if !strings.Contains(p.Explain(), want) {
+			t.Errorf("Explain lacks %q:\n%s", want, p.Explain())
 		}
 	}
 }

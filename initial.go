@@ -421,7 +421,9 @@ func parseInitialHeader(p []byte) (h initialHeader, ok bool) {
 	}
 	h.lenOff, h.lenLen = o, n
 	o += n
-	if length > uint64(len(p)-o) || length < 20 {
+	// The packet must fit the scratch buffers too: a server's caller may
+	// read into a buffer larger than any QUIC datagram.
+	if length > uint64(len(p)-o) || length < 20 || o+int(length) > capWire {
 		return h, false
 	}
 	h.pnOff, h.end = o, o+int(length)
@@ -734,9 +736,13 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	room := len(pt) + min(c.growth, max(0, capPaddedNoDF-len(pkt)))
 	var items []iframe
 	need := 0
-	// The full plan first; if it doesn't fit, the one without extra CRYPTO
-	// cuts and PINGs, which keeps the engine operations.
+	// The full plan first. If it doesn't fit and the spec has engine
+	// operations, the one without extra CRYPTO cuts and PINGs, which keeps
+	// them; without engine operations that plan would change nothing.
 	for _, full := range []bool{true, false} {
+		if !full && !c.engine {
+			break
+		}
 		items, ok = s.plan(c, s.frames[:nf], r, seed, full)
 		if !ok {
 			continue
@@ -909,6 +915,9 @@ func helloEnd(crypto []iframe) (int, bool) {
 	var h [4]byte
 	var seen int
 	for _, fr := range crypto {
+		if fr.kind != 0x06 {
+			continue
+		}
 		for j := 0; j < len(fr.data) && fr.off+j < len(h); j++ {
 			if fr.off+j >= 0 {
 				h[fr.off+j] = fr.data[j]

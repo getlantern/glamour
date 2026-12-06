@@ -385,6 +385,10 @@ func dialEcho(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version,
 	if err != nil {
 		return err
 	}
+	deadline, _ := ctx.Deadline()
+	if err := st.SetDeadline(deadline); err != nil {
+		return err
+	}
 	msg := bytes.Repeat([]byte("glamour "), 4500)
 	go st.Write(msg)
 	got := make([]byte, len(msg))
