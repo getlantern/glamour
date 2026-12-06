@@ -188,10 +188,10 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 			hi = min(hi, p.lim.wire) - p.overhead // framed datagrams are held to the wire cap
 		}
 		out.InitialPacketSize = try("quic.initial_packet_size", q.InitialPacketSize, minPacketSize, hi)
-		if q.InitialPacketSize != nil && *q.InitialPacketSize+p.overhead > capPaddedNoDF {
+		if q.InitialPacketSize != nil && *q.InitialPacketSize+p.overhead+p.initialGrowth() > capPaddedNoDF {
 			p.warnings = append(p.warnings, fmt.Sprintf(
-				"transport.quic.initial_packet_size %d plus %d bytes of overhead exceeds the 1232-byte IPv6 minimum; paths with a smaller MTU will drop the Initial",
-				*q.InitialPacketSize, p.overhead))
+				"transport.quic.initial_packet_size %d plus %d bytes of overhead and Initial growth exceeds the 1232-byte IPv6 minimum; paths with a smaller MTU will drop the Initial",
+				*q.InitialPacketSize, p.overhead+p.initialGrowth()))
 		}
 		if q.DisablePathMTUDiscovery != nil {
 			out.DisablePathMTUDiscovery = *q.DisablePathMTUDiscovery

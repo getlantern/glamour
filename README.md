@@ -32,7 +32,9 @@ keepalive, initial packet size, Brutal rates, BBR profile, hop interval,
 Chrome parrot, QUIC versions, client source ports) in a `transport` section
 (§3.3), so tuning a track needs no client release. §4.7 summarises what the
 GFW and Russia's TSPU measurably do to QUIC, and which specs and knobs evade
-each. `prog.Transport(df)` returns the values to apply over
+each. An `initial` section (§3.4) rewrites the frames inside the client's
+own QUIC Initials, the strategies §4.8 collects from CircumVolve.
+`prog.Transport(df)` returns the values to apply over
 hysteria2's `ClientOptions`/`ServiceOptions`.
 
 If a spec fails to compile, the outbound should be built dead
@@ -50,6 +52,7 @@ Built-in specs (`glamour.Builtin(name)`, files in [`specs/`](specs)):
 | `utp-bt` | engine | warren utpshape (§4.5) |
 | `webrtc-dtls` | engine | STUN preludes + DTLS 1.2 framing (§4.6) |
 | `h3-tagged` | engine | short-header QUIC look, tagged, masquerade-eligible (§5.1) |
+| `initial-split` | client_only | ClientHello cut into shuffled CRYPTO frames with PINGs, inside the client's own Initial (§3.4) |
 
 The CLI prints what a spec compiles to:
 
@@ -75,6 +78,10 @@ library, `x/crypto` and `x/sys`. It checks:
 - Full hysteria2 through warren's `hy2.Options.Shaper` for every framing spec.
 - Stock Salamander and utpshape servers against glamour clients, and the
   reverse.
+- `initial-split` against a stock quic-go server, for QUIC v1 and v2, with
+  quic-go's own ClientHello cutting off, on, and under Chrome parroting. An
+  independent decryptor checks that no CRYPTO frame on the wire holds the
+  whole SNI.
 - Preludes against a stock hysteria2 server: junk draws no reply, and the
   quicprelude default draws Version Negotiation, which is the §4.2 finding.
 

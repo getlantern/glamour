@@ -1,0 +1,298 @@
+package interop
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"io"
+	"math/big"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/getlantern/glamour"
+	"github.com/sagernet/quic-go"
+)
+
+// selfSigned returns an ECDSA P-256 certificate: Chrome's
+// signature_algorithms, which ChromeParrot sends, has no Ed25519.
+func selfSigned(t *testing.T) tls.Certificate {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"server.example"}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k}
+}
+
+// recorder keeps a copy of every datagram written through it.
+type recorder struct {
+	net.Conn
+	mu  sync.Mutex
+	out [][]byte
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	r.mu.Lock()
+	r.out = append(r.out, append([]byte(nil), b...))
+	r.mu.Unlock()
+	return r.Conn.Write(b)
+}
+
+func (r *recorder) sent() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]byte(nil), r.out...)
+}
+
+// connPacketConn presents a connected glamour.Conn to quic-go as the
+// net.PacketConn it dials over, recording what quic-go itself wrote.
+type connPacketConn struct {
+	*glamour.Conn
+	peer net.Addr
+	rec  recorder
+}
+
+func (c *connPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := c.Conn.Read(b)
+	return n, c.peer, err
+}
+
+func (c *connPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	c.rec.mu.Lock()
+	c.rec.out = append(c.rec.out, append([]byte(nil), b...))
+	c.rec.mu.Unlock()
+	return c.Conn.Write(b)
+}
+
+// cryptoFrames decrypts a client Initial independently of glamour's own
+// code and returns the data of each CRYPTO frame, so the test checks what a
+// censor decrypting the packet would see.
+func cryptoFrames(t *testing.T, v quic.Version, d []byte) [][]byte {
+	t.Helper()
+	salt, _ := hexBytes("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+	prefix := "quic "
+	if v == quic.Version2 {
+		salt, _ = hexBytes("0dede3def700a6db819381be6e269dcbf9bd2ed9")
+		prefix = "quicv2 "
+	}
+	label := func(secret []byte, l string, n int) []byte {
+		full := "tls13 " + l
+		info := binary.BigEndian.AppendUint16(nil, uint16(n))
+		info = append(append(append(info, byte(len(full))), full...), 0)
+		out, err := hkdf.Expand(sha256.New, secret, string(info), n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	dcid := d[6 : 6+int(d[5])]
+	o := 6 + len(dcid)
+	o += 1 + int(d[o])
+	tl, n := varint(d[o:])
+	o += n + int(tl)
+	length, n := varint(d[o:])
+	o += n
+	pnOff, end := o, o+int(length)
+	prk, _ := hkdf.Extract(sha256.New, dcid, salt)
+	client := label(prk, "client in", 32)
+	kb, _ := aes.NewCipher(label(client, prefix+"key", 16))
+	aead, _ := cipher.NewGCM(kb)
+	iv := label(client, prefix+"iv", 12)
+	hb, _ := aes.NewCipher(label(client, prefix+"hp", 16))
+	p := append([]byte(nil), d[:end]...)
+	mask := make([]byte, 16)
+	hb.Encrypt(mask, p[pnOff+4:pnOff+20])
+	p[0] ^= mask[0] & 0x0f
+	pnLen := int(p[0]&3) + 1
+	nonce := append([]byte(nil), iv...)
+	for i := 0; i < pnLen; i++ {
+		p[pnOff+i] ^= mask[1+i]
+		nonce[12-pnLen+i] ^= p[pnOff+i]
+	}
+	pt, err := aead.Open(nil, nonce, p[pnOff+pnLen:], p[:pnOff+pnLen])
+	if err != nil {
+		t.Fatalf("Initial does not decrypt: %v", err)
+	}
+	var out [][]byte
+	for i := 0; i < len(pt); {
+		switch pt[i] {
+		case 0x00, 0x01:
+			i++
+		case 0x06:
+			i++
+			_, n := varint(pt[i:])
+			i += n
+			l, n := varint(pt[i:])
+			i += n
+			out = append(out, pt[i:i+int(l)])
+			i += int(l)
+		default:
+			t.Fatalf("unexpected frame %#x in a first Initial", pt[i])
+		}
+	}
+	return out
+}
+
+func varint(b []byte) (uint64, int) {
+	n := 1 << (b[0] >> 6)
+	v := uint64(b[0] & 0x3f)
+	for _, c := range b[1:n] {
+		v = v<<8 | uint64(c)
+	}
+	return v, n
+}
+
+func hexBytes(s string) ([]byte, error) {
+	b := make([]byte, len(s)/2)
+	for i := range b {
+		var v byte
+		for _, c := range s[2*i : 2*i+2] {
+			v <<= 4
+			switch {
+			case c >= '0' && c <= '9':
+				v |= byte(c - '0')
+			default:
+				v |= byte(c-'a') + 10
+			}
+		}
+		b[i] = v
+	}
+	return b, nil
+}
+
+// TestInitialRewriteAgainstStockQUIC dials a stock quic-go server (the
+// sagernet fork sing-quic's hysteria2 inbound runs) through the
+// initial-split spec, for QUIC v1 and v2, and checks the handshake and an
+// echo survive Initials whose ClientHello is cut, shuffled and interleaved
+// with PINGs. This is the claim class client_only makes: no server change.
+//
+// The fork already cuts the ClientHello inside the SNI by default, and
+// applies Chrome's chaos protection when parroting Chrome (DESIGN.md §8.1).
+// "stack cuts off" isolates glamour's effect; the other two check that
+// glamour's rewrite composes with what the stack does.
+func TestInitialRewriteAgainstStockQUIC(t *testing.T) {
+	prog := program(t, "initial-split")
+	if prog.Class() != glamour.ClientOnly {
+		t.Fatalf("class %v", prog.Class())
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"glamour"}},
+		&quic.Config{Versions: []quic.Version{quic.Version1, quic.Version2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			go func() {
+				s, err := conn.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				io.Copy(s, s)
+				s.Close()
+			}()
+		}
+	}()
+	t.Run("stack cuts off", func(t *testing.T) {
+		t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
+		dialThroughInitialSplit(t, prog, ln.Addr(), false, true)
+	})
+	t.Run("stack default", func(t *testing.T) { dialThroughInitialSplit(t, prog, ln.Addr(), false, false) })
+	t.Run("chrome parrot", func(t *testing.T) { dialThroughInitialSplit(t, prog, ln.Addr(), true, false) })
+}
+
+func dialThroughInitialSplit(t *testing.T, prog *glamour.Program, srv net.Addr, parrot, checkSNI bool) {
+	hints := prog.QUICHints(false)
+	sni := []byte("blocked.example.com")
+	whole := func(frames [][]byte) bool {
+		for _, f := range frames {
+			if bytes.Contains(f, sni) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+		rewritten := 0
+		for seed := byte(0); seed < 12; seed++ {
+			raw, err := net.DialUDP("udp4", nil, srv.(*net.UDPAddr))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := &recorder{Conn: raw}
+			s := [32]byte{seed}
+			gc, err := prog.WrapConn(wire, glamour.Env{Role: glamour.RoleClient, Seed: &s})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pc := &connPacketConn{Conn: gc, peer: srv}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			conn, err := quic.Dial(ctx, pc, srv,
+				&tls.Config{InsecureSkipVerify: true, ServerName: string(sni), NextProtos: []string{"glamour"}},
+				&quic.Config{Versions: []quic.Version{v}, InitialPacketSize: hints.InitialPacketSize, DisablePathMTUDiscovery: true, ChromeParrot: parrot})
+			if err != nil {
+				cancel()
+				t.Fatalf("%v seed %d: handshake: %v", v, seed, err)
+			}
+			st, err := conn.OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := bytes.Repeat([]byte("glamour "), 4500)
+			go st.Write(msg)
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, msg) {
+				t.Fatalf("%v seed %d: echo: %v", v, seed, err)
+			}
+			conn.CloseWithError(0, "")
+			cancel()
+			gc.Close()
+
+			inner, outer := pc.rec.sent(), wire.sent()
+			if len(inner) == 0 || len(outer) != len(inner) {
+				t.Fatalf("%d datagrams from quic-go, %d on the wire", len(inner), len(outer))
+			}
+			if checkSNI {
+				if !whole(cryptoFrames(t, v, inner[0])) {
+					t.Fatalf("%v seed %d: with its own cutting off, quic-go's first Initial should carry the SNI in one frame", v, seed)
+				}
+				if whole(cryptoFrames(t, v, outer[0])) {
+					t.Fatalf("%v seed %d: a CRYPTO frame on the wire still carries the whole SNI", v, seed)
+				}
+			}
+			if !bytes.Equal(inner[0], outer[0]) {
+				rewritten++
+				if g := len(outer[0]) - len(inner[0]); g < 0 || g > 17 {
+					t.Fatalf("first Initial grew by %d bytes", g)
+				}
+				if len(outer[0]) > max(1232, len(inner[0])) {
+					t.Fatalf("first Initial is %d bytes (quic-go wrote %d), over the IPv6 minimum", len(outer[0]), len(inner[0]))
+				}
+			}
+		}
+		t.Logf("%v: %d of 12 first Initials rewritten", v, rewritten)
+		if rewritten == 0 {
+			t.Fatalf("%v: no first Initial was rewritten", v)
+		}
+	}
+}
