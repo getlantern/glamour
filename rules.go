@@ -650,10 +650,12 @@ func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64)
 			if it.copy {
 				// Handshake messages go out with the first unit sent,
 				// whichever it is; they belong to the flow, not the copy.
+				// encodeData pushes all of them, then the data, when it
+				// reports opened.
 				if o {
 					n0 += len(f.p.hsInit)
 				}
-				for _, d := range out.d[min(n0, len(out.d)):] {
+				for _, d := range out.d[n0:] {
 					f.injBytes += len(d.B)
 				}
 			}
