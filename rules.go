@@ -101,6 +101,10 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 	for i := range rs {
 		r, err := p.compileRule(&rs[i], nfields, nextID)
 		if err != nil {
+			if sp := p.spans[i]; sp != "" {
+				// Paths count steps after expansion; say where they came from.
+				return fmt.Errorf("rules[%d]: %w (after expanding defs: %s)", i, err, sp)
+			}
 			return fmt.Errorf("rules[%d]: %w", i, err)
 		}
 		r.index = i

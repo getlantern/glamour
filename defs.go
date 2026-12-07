@@ -1,12 +1,11 @@
 package glamour
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
-	"strconv"
+	"strings"
 )
 
 // Def caps (§5).
@@ -21,36 +20,61 @@ func validName(s string) bool { return len(s) <= 32 && snakeCase(s) }
 
 // expandDefs returns s with each use step replaced by its def's steps, params
 // substituted, and no defs: the spec Compile hashes and compiles (§17.3). s is
-// left as it was. The notes name defs no rule uses.
-func expandDefs(s *Spec) (*Spec, []string, error) {
+// left as it was. The notes name defs no rule uses, and spans says, for each
+// rule with a use, where its expanded steps came from.
+func expandDefs(s *Spec) (out *Spec, notes []string, spans map[int]string, err error) {
 	if err := checkDefs(s.Defs); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	e := expander{defs: s.Defs, used: map[string]bool{}}
-	out := *s
-	out.Defs = nil
-	if s.Rules != nil {
-		out.Rules = make([]RuleSpec, len(s.Rules))
-		for i := range s.Rules {
-			n := 0
-			do, err := e.list(s.Rules[i].Do, fmt.Sprintf("rules[%d].do", i), &n)
-			if err != nil {
-				return nil, nil, err
-			}
-			out.Rules[i] = RuleSpec{On: s.Rules[i].On, Do: do}
+	// Caps that bound expansion's work are checked before it runs.
+	if len(s.Rules) > capRules {
+		return nil, nil, nil, fmt.Errorf("rules: %d rules, over the cap of %d", len(s.Rules), capRules)
+	}
+	e := expander{defs: s.Defs, used: map[string]bool{}, body: map[string][]byte{}}
+	for name, d := range s.Defs {
+		if e.body[name], err = json.Marshal(d.Do); err != nil {
+			return nil, nil, nil, err
 		}
 	}
-	// Every param left is outside a def, wherever a distribution goes.
-	if err := strayParams(&out); err != nil {
-		return nil, nil, err
+	x := *s
+	x.Defs = nil
+	if s.Rules != nil {
+		x.Rules = make([]RuleSpec, len(s.Rules))
+		for i := range s.Rules {
+			e.spans = nil
+			n := 0
+			r := s.Rules[i]
+			if r.Do, err = e.list(s.Rules[i].Do, fmt.Sprintf("rules[%d].do", i), "do", &n); err != nil {
+				return nil, nil, nil, err
+			}
+			x.Rules[i] = r
+			if len(e.spans) > 0 {
+				if spans == nil {
+					spans = map[int]string{}
+				}
+				sp := e.spans
+				if len(sp) > 4 {
+					sp = append(sp[:4:4], fmt.Sprintf("and %d more uses", len(sp)-4))
+				}
+				spans[i] = strings.Join(sp, ", ")
+			}
+		}
 	}
-	var notes []string
+	// Any param left is outside a def.
+	if err := walkDists(reflect.ValueOf(&x).Elem(), "", func(path string, d *Dist) error {
+		if d.Param != "" {
+			return fmt.Errorf("%s: param %q is outside a def", path, d.Param)
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
 	for _, name := range sortedKeys(s.Defs) {
 		if !e.used[name] {
 			notes = append(notes, fmt.Sprintf("defs.%s is never used", name))
 		}
 	}
-	return &out, notes, nil
+	return &x, notes, spans, nil
 }
 
 func checkDefs(defs map[string]DefSpec) error {
@@ -84,12 +108,17 @@ func checkDefs(defs map[string]DefSpec) error {
 			return fmt.Errorf("%s.do: %d steps, over the cap of %d", at, n, capRuleSteps)
 		}
 		refs := map[string]bool{}
-		if _, err := mapParams(d.Do, func(p string) (any, error) {
-			if _, ok := d.Params[p]; !ok {
-				return nil, fmt.Errorf("%s.do: param %q isn't declared in params", at, p)
+		if err := walkDists(reflect.ValueOf(d.Do), at+".do", func(path string, x *Dist) error {
+			switch {
+			case x.Param == "":
+			case !x.paramAlone():
+				return fmt.Errorf("%s: a param stands alone", path)
+			case !hasKey(d.Params, x.Param):
+				return fmt.Errorf("%s: param %q isn't declared in params", path, x.Param)
+			default:
+				refs[x.Param] = true
 			}
-			refs[p] = true
-			return nil, nil
+			return nil
 		}); err != nil {
 			return err
 		}
@@ -100,6 +129,14 @@ func checkDefs(defs map[string]DefSpec) error {
 		}
 	}
 	return nil
+}
+
+func hasKey[V any](m map[string]V, k string) bool { _, ok := m[k]; return ok }
+
+// paramAlone reports whether a param is the distribution's only form, as
+// Parse requires; a Dist built in Go could set more.
+func (d *Dist) paramAlone() bool {
+	return d.Fixed == nil && d.Uniform == nil && d.Choice == nil && d.Normal == nil && !d.MatchNext && !d.PerFlow
 }
 
 // noUse rejects use and with in a def's body: a def never expands another,
@@ -140,14 +177,18 @@ func countSteps(ss []StepSpec) int {
 }
 
 type expander struct {
-	defs map[string]DefSpec
-	used map[string]bool
+	defs  map[string]DefSpec
+	body  map[string][]byte // each def's steps as JSON, marshalled once
+	used  map[string]bool
+	bytes int      // JSON bytes the uses so far have added
+	spans []string // the current rule's expanded steps, by the use they came from
 }
 
-// list copies a rule's step list with every use expanded. n counts the
-// rule's steps so far, and expansion stops at the cap rather than build
-// a tree the compiler would reject.
-func (e *expander) list(ss []StepSpec, path string, n *int) ([]StepSpec, error) {
+// list copies a rule's step list with every use expanded. path is the list
+// as written and xpath as expanded, relative to its rule. n counts the
+// rule's steps so far: expansion stops at the step cap, and at the spec
+// size cap, rather than build what the compiler would reject.
+func (e *expander) list(ss []StepSpec, path, xpath string, n *int) ([]StepSpec, error) {
 	if ss == nil {
 		return nil, nil
 	}
@@ -163,21 +204,23 @@ func (e *expander) list(ss []StepSpec, path string, n *int) ([]StepSpec, error) 
 			if *n > capRuleSteps {
 				return nil, fmt.Errorf("%s: over the cap of %d steps", at, capRuleSteps)
 			}
+			xat := fmt.Sprintf("%s[%d]", xpath, len(out))
 			if st.Choose != nil {
 				ch := make([]ChoiceSpec, len(st.Choose))
 				for j, c := range st.Choose {
-					do, err := e.list(c.Do, fmt.Sprintf("%s.choose[%d].do", at, j), n)
+					do, err := e.list(c.Do, fmt.Sprintf("%s.choose[%d].do", at, j), fmt.Sprintf("%s.choose[%d].do", xat, j), n)
 					if err != nil {
 						return nil, err
 					}
-					ch[j] = ChoiceSpec{Weight: c.Weight, Do: do}
+					c.Do = do
+					ch[j] = c
 				}
 				st.Choose = ch
 			}
 			if st.Branches != nil {
 				br := make([][]StepSpec, len(st.Branches))
 				for j, b := range st.Branches {
-					l, err := e.list(b, fmt.Sprintf("%s.branches[%d]", at, j), n)
+					l, err := e.list(b, fmt.Sprintf("%s.branches[%d]", at, j), fmt.Sprintf("%s.branches[%d]", xat, j), n)
 					if err != nil {
 						return nil, err
 					}
@@ -201,123 +244,131 @@ func (e *expander) list(ss []StepSpec, path string, n *int) ([]StepSpec, error) 
 		if !ok {
 			return nil, fmt.Errorf("%s: use %q: no such def", at, st.Use)
 		}
-		vals := make(map[string]Dist, len(d.Params))
-		for k, v := range d.Params {
-			vals[k] = v
+		vals := make(map[string][]byte, len(d.Params))
+		for _, k := range sortedKeys(d.Params) {
+			v := d.Params[k]
+			if w, ok := st.With[k]; ok {
+				v = w
+			}
+			b, err := json.Marshal(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s: use %q: %w", at, st.Use, err)
+			}
+			vals[k] = b
 		}
 		for _, k := range sortedKeys(st.With) {
-			if _, ok := d.Params[k]; !ok {
+			if !hasKey(d.Params, k) {
 				return nil, fmt.Errorf("%s.with.%s: def %q has no such param", at, k, st.Use)
 			}
 			if st.With[k].Param != "" {
 				return nil, fmt.Errorf("%s.with.%s: a value is a distribution, not a param", at, k)
 			}
-			vals[k] = st.With[k]
 		}
-		steps, err := substitute(d.Do, vals)
+		if *n += countSteps(d.Do); *n > capRuleSteps {
+			return nil, fmt.Errorf("%s: use %q expands past the cap of %d steps", at, st.Use, capRuleSteps)
+		}
+		steps, err := e.substitute(st.Use, vals)
 		if err != nil {
 			return nil, fmt.Errorf("%s: use %q: %w", at, st.Use, err)
 		}
-		if *n += countSteps(steps); *n > capRuleSteps {
-			return nil, fmt.Errorf("%s: use %q expands past the cap of %d steps", at, st.Use, capRuleSteps)
+		if e.bytes > capSpecBytes {
+			return nil, fmt.Errorf("%s: use %q expands the spec past the %d-byte cap", at, st.Use, capSpecBytes)
 		}
 		e.used[st.Use] = true
+		first := len(out)
 		out = append(out, steps...)
+		if len(steps) == 1 {
+			e.spans = append(e.spans, fmt.Sprintf("%s[%d] is use %q at %s", xpath, first, st.Use, at))
+		} else {
+			e.spans = append(e.spans, fmt.Sprintf("%s[%d] to %s[%d] are use %q at %s", xpath, first, xpath, len(out)-1, st.Use, at))
+		}
 	}
 	return out, nil
 }
 
-// substitute copies a def's body with each param replaced by its value. It
-// works on the JSON: a param can only stand where a distribution does, and
-// decoding the result strictly gives a copy that shares nothing with the def.
-func substitute(do []StepSpec, vals map[string]Dist) ([]StepSpec, error) {
-	v, err := mapParams(do, func(p string) (any, error) {
-		return toJSONValue(vals[p])
-	})
-	if err != nil {
-		return nil, err
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
+// substitute decodes a fresh copy of a def's steps, which shares nothing
+// with the def, and puts each param's value in its place. It counts the
+// bytes this adds to the spec.
+func (e *expander) substitute(name string, vals map[string][]byte) ([]StepSpec, error) {
+	body := e.body[name]
+	e.bytes += len(body)
 	var out []StepSpec
-	if err := strictUnmarshal(b, &out); err != nil {
+	if err := strictUnmarshal(body, &out); err != nil {
 		return nil, err
 	}
-	return out, nil
-}
-
-// mapParams marshals v and calls f on each {"param": name} in it, putting
-// what f returns in its place when that isn't nil.
-func mapParams(v any, f func(name string) (any, error)) (any, error) {
-	j, err := toJSONValue(v)
-	if err != nil {
-		return nil, err
-	}
-	return walkParams(j, "", func(_, name string) (any, error) { return f(name) })
-}
-
-func toJSONValue(v any) (any, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.UseNumber()
-	var out any
-	if err := d.Decode(&out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// walkParams visits every {"param": name} object in a decoded JSON value.
-// No other spec object has a lone "param" key.
-func walkParams(v any, path string, f func(path, name string) (any, error)) (any, error) {
-	switch x := v.(type) {
-	case map[string]any:
-		if len(x) == 1 {
-			if name, ok := x["param"].(string); ok {
-				r, err := f(path, name)
-				if err != nil || r == nil {
-					return v, err
-				}
-				return r, nil
-			}
+	err := walkDists(reflect.ValueOf(out), "", func(_ string, d *Dist) error {
+		if d.Param == "" {
+			return nil
 		}
-		for _, k := range sortedKeys(x) {
-			at := k
-			if path != "" {
-				at = path + "." + k
-			}
-			r, err := walkParams(x[k], at, f)
-			if err != nil {
-				return nil, err
-			}
-			x[k] = r
+		v := vals[d.Param]
+		e.bytes += len(v)
+		var x Dist
+		if err := json.Unmarshal(v, &x); err != nil {
+			return err
 		}
-	case []any:
-		for i := range x {
-			r, err := walkParams(x[i], path+"["+strconv.Itoa(i)+"]", f)
-			if err != nil {
-				return nil, err
-			}
-			x[i] = r
-		}
-	}
-	return v, nil
-}
-
-func strayParams(s *Spec) error {
-	j, err := toJSONValue(s)
-	if err != nil {
-		return err
-	}
-	_, err = walkParams(j, "", func(path, name string) (any, error) {
-		return nil, fmt.Errorf("%s: param %q is outside a def", path, name)
+		*d = x
+		return nil
 	})
-	return err
+	return out, err
+}
+
+var distType = reflect.TypeOf(Dist{})
+
+// walkDists calls f on every Dist in v, a spec value, with its JSON path.
+// It sees typed fields only, never the raw JSON some fields hold. A Dist
+// in a map is passed as a copy, so f can change only those it can reach
+// by address.
+func walkDists(v reflect.Value, path string, f func(path string, d *Dist) error) error {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if v.IsNil() {
+			return nil
+		}
+		return walkDists(v.Elem(), path, f)
+	case reflect.Struct:
+		if v.Type() == distType {
+			if v.CanAddr() {
+				return f(path, v.Addr().Interface().(*Dist))
+			}
+			d := v.Interface().(Dist)
+			return f(path, &d)
+		}
+		t := v.Type()
+		for i := 0; i < t.NumField(); i++ {
+			sf := t.Field(i)
+			name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+			if !sf.IsExported() || name == "-" {
+				continue
+			}
+			if name == "" {
+				name = sf.Name
+			}
+			if path != "" {
+				name = path + "." + name
+			}
+			if err := walkDists(v.Field(i), name, f); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			return nil // raw JSON and bytes
+		}
+		for i := 0; i < v.Len(); i++ {
+			if err := walkDists(v.Index(i), fmt.Sprintf("%s[%d]", path, i), f); err != nil {
+				return err
+			}
+		}
+	case reflect.Map:
+		keys := v.MapKeys()
+		sort.Slice(keys, func(i, j int) bool { return fmt.Sprint(keys[i]) < fmt.Sprint(keys[j]) })
+		for _, k := range keys {
+			if err := walkDists(v.MapIndex(k), fmt.Sprintf("%s.%v", path, k), f); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func sortedKeys[V any](m map[string]V) []string {

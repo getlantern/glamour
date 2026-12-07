@@ -3,6 +3,7 @@ package glamour
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -166,7 +167,74 @@ func TestDefsExpandPastSpecCap(t *testing.T) {
 		t.Fatalf("the spec as written is %d bytes", len(js))
 	}
 	_, err := CompileJSON([]byte(js), CompileOptions{})
-	if err == nil || !strings.Contains(err.Error(), "over the 16384-byte cap") {
+	if err == nil || !strings.Contains(err.Error(), `rules[11].do[0]: use "d" expands the spec past the 16384-byte cap`) {
+		t.Fatalf("got %v", err)
+	}
+	// Expansion that stays within its budget can still take a large spec
+	// past the cap; the canonical JSON is checked too.
+	rules = strings.TrimSuffix(strings.Repeat(`{"on":{`+iniOut+`},"do":[{"use":"d"}]},`, 6), ",")
+	js = `{"shaping":1,"test":"` + strings.Repeat("x", 9000) + `","defs":{"d":{"do":[` + keep + `]}},"rules":[` + rules + `]}`
+	if len(js) > capSpecBytes {
+		t.Fatalf("the spec as written is %d bytes", len(js))
+	}
+	_, err = CompileJSON([]byte(js), CompileOptions{})
+	if err == nil || !strings.Contains(err.Error(), "the spec expands to") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// A large def used often is refused before expansion costs much: the rule
+// cap comes first, and the byte budget stops the rest.
+func TestDefsExpansionIsCheap(t *testing.T) {
+	set := strings.TrimSuffix(strings.Repeat(`{"byte":0,"or":1},`, 400), ",")
+	uses := strings.TrimSuffix(strings.Repeat(`{"use":"d"},`, capRuleSteps), ",")
+	for _, nrules := range []int{capRules, capRules + 4} {
+		rules := strings.TrimSuffix(strings.Repeat(`{"on":{`+dgOut+`},"do":[`+uses+`]},`, nrules), ",")
+		js := `{"shaping":1,"defs":{"d":{"do":[{"inject":{"size":40,"content":{"random":{}},"set":[` + set + `]}}]}},"rules":[` + rules + `]}`
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := CompileJSON([]byte(js), CompileOptions{})
+		runtime.ReadMemStats(&after)
+		if err == nil {
+			t.Fatalf("%d rules: compiled", nrules)
+		}
+		if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; mb > 8 {
+			t.Fatalf("%d rules: compiling allocated %d MB before it refused: %v", nrules, mb, err)
+		}
+	}
+}
+
+// Params live only where a distribution does: raw JSON is never read for
+// them, so an opaque test field compiles and a param written in one isn't
+// a parameter.
+func TestDefsParamsAreTyped(t *testing.T) {
+	compileSpec(t, `{"shaping":1,"test":{"param":"x"}}`)
+	_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"d":{"params":{"q":16},"do":[{"inject":{"size":40,"content":{"dns_query":{"qtype":{"param":"q"}}}}}]}},
+	  "rules":[{"on":{`+dgOut+`},"do":[{"use":"d","with":{"q":28}}]}]}`), CompileOptions{})
+	if err == nil || !strings.Contains(err.Error(), "params.q: declared but never used") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// A spec built in Go gets the same rule Parse applies: a param stands alone.
+func TestDefsGoBuiltParam(t *testing.T) {
+	one := int64(1)
+	for _, d := range []Dist{{Param: "n", PerFlow: true}, {Param: "n", Fixed: &one}} {
+		s := &Spec{Shaping: 1, Defs: map[string]DefSpec{"d": {
+			Params: map[string]Dist{"n": {Fixed: &one}},
+			Do:     []StepSpec{{Insert: &InsertSpec{Frame: "ping", Count: &d}}},
+		}}}
+		if _, err := Compile(s, CompileOptions{}); err == nil || !strings.Contains(err.Error(), "a param stands alone") {
+			t.Fatalf("%+v: got %v", d, err)
+		}
+	}
+}
+
+// An error inside an expanded tree says where its steps came from.
+func TestDefsErrorSpans(t *testing.T) {
+	_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"d":{"do":[{"inject":{"size":40,"content":{"random":{}}}},{"inject":{"size":40,"content":{"random":{}}}}]}},
+	  "rules":[{"on":{`+dgOut+`},"do":[{"use":"d"},{"delay":{"ms":5}}]}]}`), CompileOptions{})
+	if err == nil || !strings.Contains(err.Error(), `do[2]`) || !strings.Contains(err.Error(), `(after expanding defs: do[0] to do[1] are use "d" at rules[0].do[0])`) {
 		t.Fatalf("got %v", err)
 	}
 }

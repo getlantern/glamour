@@ -2008,10 +2008,10 @@ That makes growth safe:
   ones. A def can't use another, so there is no recursion, and an expansion
   counts toward the bounds. The compiler expands defs before it hashes:
   the canonical JSON holds neither `defs` nor `use`, a spec and its
-  expansion are one arm, and defs need no newer client. lantern-cloud
-  sends clients that canonical JSON, never the spec as written, which also
-  keeps each client's `Parse` under the 16 KiB cap (§5) however much
-  expansion adds. New named strategies ship as defs, so a named strategy
+  expansion are one arm, and defs need no newer client, provided
+  lantern-cloud sends clients that canonical JSON, never the spec as
+  written. The compiler holds the canonical JSON to the 16 KiB cap (§5),
+  so a client's `Parse` accepts it however much expansion adds. New named strategies ship as defs, so a named strategy
   is a library spec, never a code path; today's builtins (`initial-split`,
   `initial-decoy`, §4) move there in `"shaping": 2` (§17.2). A shipped def
   is a registry entry like any other, with a level. G1 ships none: shipped

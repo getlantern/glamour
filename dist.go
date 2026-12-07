@@ -35,12 +35,12 @@ type NormalSpec struct {
 func (d Dist) MarshalJSON() ([]byte, error) {
 	o := map[string]any{}
 	switch {
+	case d.Param != "":
+		return json.Marshal(map[string]string{"param": d.Param})
 	case d.Fixed != nil:
 		return json.Marshal(*d.Fixed)
 	case d.MatchNext:
 		return json.Marshal("match_next")
-	case d.Param != "":
-		return json.Marshal(map[string]string{"param": d.Param})
 	case d.Uniform != nil:
 		o["uniform"] = d.Uniform
 	case d.Choice != nil:
