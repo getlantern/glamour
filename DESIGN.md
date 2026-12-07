@@ -889,6 +889,8 @@ What this changes for Lantern:
   fingerprint away from the censor's parser.
 - **Russia is untested.** The TSPU inspects Initials anywhere in a flow
   (§4.7), and none of these strategies were measured against it.
+- **CircumVolve will emit specs.** §17 maps all of its evolved programs onto
+  glamour and sets the primitives, components and evaluator that requires.
 
 ## 5. Safety
 
@@ -1659,3 +1661,134 @@ secondary metrics and help with diagnosis.
 Phases 1–2 can ship to clients on their own with `client_only` and
 `stock_compatible` specs, before any server work. Phase 3 is what unlocks
 `engine` specs on VPS tracks.
+
+## 17. Evolving specs with CircumVolve
+
+CircumVolve (§4.8) will emit glamour specs instead of Python programs. Two
+goals follow:
+- **Breadth.** The primitives must be broad enough that evolution has as
+  much room as its Python had. A strategy CircumVolve finds should be a spec,
+  not a feature request.
+- **Real traffic.** A candidate counts only if a real connection works
+  through it, not just its first packet (§17.5).
+
+Breadth comes from composing primitives, never from a VM. The compiler still
+proves every bound in §5 and §7, so any spec evolution emits is one we can
+deploy. Whatever the primitives can't express goes to the v2 `wasm` stage
+(§12), behind its own capability level.
+
+### 17.1 What the evolved programs use
+
+All 159 programs in the CircumVolve repository
+(`censorship-scenarios/*/successful_programs/`) were read, 2026-12-07:
+
+| Scenario | Programs | What they change | Fits a template plus mutations? |
+|---|---|---|---|
+| QUIC | 6 | Initial frame layout (PADDING placement, ACK, decoy CRYPTO, splits), header bits, varint widths, a few ClientHello edits | Yes |
+| TLS | 3 | ClientHello content: SNI with a trailing dot, the handshake split across 2 records, an 8 KB padding extension before the SNI | Yes |
+| HTTP | 29 | Request text: Host on a continuation line, absolute-form target with another Host, LF-only line ends, whitespace and case, one h2c request | Yes |
+| DNS | 110 | One UDP message: 0x20 case, odd flags and opcodes, extra questions (duplicate, decoy, non-IN class), compression pointers and chains up to 16 deep, counts that disagree with the records, malformed EDNS0, trailing bytes | Yes, with raw bytes at symbolic offsets |
+| TCP/IP | 8 | Per-connection packet editing: splits and overlaps, decoy segments with bad checksums, extra SYNs, delays, dropping incoming RST and FIN | No: stateful, reacts to responses, needs root |
+
+Every program builds its own messages, including a fixed fake ClientHello,
+and none completes a handshake. Their success labels are noisy: a completely
+standard DNS query (`b6d3635e`) is labelled a China success, and an HTTP 400
+scores 0.5.
+
+### 17.2 Principles for primitives
+
+1. **Primitives, not strategies.** A named strategy, such as `initial-decoy`,
+   is a spec built from primitives, never its own code path.
+2. **Carriage apart from content.** Carriage is how bytes travel:
+   segmentation, frame layout, PADDING, decoys, injected datagrams, timing of
+   injected datagrams. It is glamour's core and doesn't depend on the stack.
+   Content is what the peer parses: ClientHello extensions, DNS message
+   structure, HTTP text. It belongs to protocol components (§17.4), which
+   glamour configures through a schema and which have pluggable backends.
+   Only content changes need the receiver's tolerance, and we own our
+   servers.
+3. **Every choice is a distribution** (§3), including structural ones:
+   whether a frame is present, its position, its encoding width.
+4. **Raw bytes at symbolic offsets.** A spec may place bytes at "label 2 of
+   the qname" or "after the question", and may set length and count fields
+   independently of what follows them, as the DNS programs do. Typed fields
+   cover the common case; raw bytes cover the rest.
+5. **One decoy and split vocabulary.** Every scenario uses decoys (QUIC
+   CRYPTO frames, DNS questions, HTTP headers, TCP segments) and splits. The
+   components share their names and parameters, so CircumVolve's search space
+   stays consistent across protocols.
+6. **The compiler keeps the bounds.** Growth, amplification and state stay
+   provable. A primitive that can't be bounded statically doesn't go in.
+7. **A generic normalizer.** Today the server's normalizer recognises each
+   engine operation by its own rule (§3.4), so every new engine primitive
+   needs server code. The target rule is generic: keep the CRYPTO frames
+   that build the real stream from offset 0, turn every other frame into
+   PADDING, and clear the header bits. New engine primitives then need no
+   server change.
+
+### 17.3 QUIC Initial gaps
+
+Mapping the 6 QUIC programs onto §3.4:
+
+| Gap | Programs | Class | Change |
+|---|---|---|---|
+| PADDING placement: leading, between frames, trailing | 5 of 6 | client_only | a `padding` layout primitive |
+| Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | lower the floor to "at or past the ClientHello's end", once a HelloRetryRequest test proves the normalizer still safe |
+| Non-minimal varints in frame and header fields | reserved bits | client_only | an encoding-width choice for each varint field |
+| Keyword-keeping fake punycode SNI (`xn--cloudflare-9z0a.com`) | punycode | client_only | `transport.tls.sni: punycode_keyword` |
+| ClientHello edits: an unknown extension holding a decoy name, extension order, non-minimal transport parameters | punycode, reserved bits | content | the TLS component (§17.4) |
+
+### 17.4 Protocol components
+
+- **TLS.** A description of the ClientHello: extension list and order,
+  padding extension, unknown extensions with arbitrary content, SNI encoding
+  (including a trailing dot), splitting the handshake across records. A
+  backend (uTLS, or photon owning QUIC and TLS together) builds it. The
+  §3.4 transcript rule then holds by construction, because the stack hashes
+  what it built.
+- **DNS.** A message builder: typed questions, flags, opcode and RCODE,
+  counts set independently, OPT records with options, compression pointers
+  with symbolic targets, raw bytes, and per-letter case. One UDP datagram,
+  no state. It extends the `dns_query` prelude (§3.1) and is the easiest
+  first component.
+- **HTTP.** A request template with mutations: line endings, whitespace,
+  header case, order and folding, the request target's form, decoy headers.
+- **TCP.** Only what an unprivileged client can do: splitting a write
+  across segments (`TCP_NODELAY` and separate writes) and delays between
+  them. Overlapping segments would need a userspace TCP stack. Bad
+  checksums, raw injection and dropping incoming RSTs need root, which
+  Lantern's clients don't have, so they stay out of scope.
+
+### 17.5 Evaluator contract
+
+CircumVolve's evaluator must judge a candidate the way a user would:
+1. **Compile first.** The candidate must compile with glamour
+   (`cmd/glamour`, or the library). An invalid spec is rejected before any
+   network test, and a compile note counts against it.
+2. **The real stack on both ends.** The client is the glamour-wrapped
+   transport a Lantern client runs, and the server is a glamour inbound
+   (§8.2), so engine specs get their normalizer.
+3. **A full handshake.** A blocked or failed handshake scores zero.
+4. **A data transfer.** After the handshake, the connection carries a
+   random 50–100 KB, checked byte for byte. This catches:
+   - censors that let the first packet through and drop later ones, as the
+     GFW does (§4.7);
+   - censors that throttle or freeze a connection after its first few tens
+     of KB;
+   - specs that break the stack after the handshake.
+
+   A stall or a mismatch scores zero.
+5. **Repeats.** Each candidate runs several times, from fresh sockets and
+   ports, because single runs are noisy (§17.1).
+
+### 17.6 Roadmap
+
+| Phase | Work |
+|---|---|
+| C1 | QUIC Initial gaps (§17.3): `padding` layout, varint widths, `punycode_keyword`, the decoy floor with a HelloRetryRequest test. All six QUIC programs, minus their ClientHello edits, become specs |
+| C2 | The generic normalizer (§17.2 item 7), then frame primitives in place of the named Initial operations: insert from a template, duplicate or overlap a CRYPTO range, split, reorder, set a header field, split across packets. Today's operations become specs over them |
+| C3 | The component interface, then the DNS builder, then the TLS component on its first backend |
+| C4 | CircumVolve emits specs; the evaluator harness of §17.5 |
+
+C1 and C3's DNS builder don't depend on the lantern-box integration (§16
+phases 1, 3 and 4). Nothing evolved reaches users before those ship.
