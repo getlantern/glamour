@@ -86,9 +86,8 @@ func (p *Program) Explain() string {
 		fmt.Fprintf(&b, "warning:     %s\n", w)
 	}
 	trig := []string{"flow_start", "client_hello", "every_packets", "after_idle_ms", "periodic_ms"}
-	content := []string{"random", "hex", "template", "quic_invalid_initial", "dns_query", "stun_binding_request", "utp_syn"}
 	for i, pr := range p.preludes {
-		fmt.Fprintf(&b, "prelude[%d]:  on %s, %s × %s", i, trig[pr.trig], distString(pr.count), content[pr.content])
+		fmt.Fprintf(&b, "prelude[%d]:  on %s, %s × %s", i, trig[pr.trig], distString(pr.count), contentNames[pr.content])
 		if pr.size != nil {
 			fmt.Fprintf(&b, ", size %s", distString(pr.size))
 		}
@@ -139,6 +138,9 @@ func (p *Program) Explain() string {
 		} else {
 			fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
 		}
+	}
+	for i, r := range p.rules {
+		fmt.Fprintf(&b, "rule[%d]:     %s; %s; at most %d injected, %d ms blocking\n", i, r.trigger(), stepsString(r.do), r.maxInjected, r.maxBlockMS)
 	}
 	for i, l := range p.layers {
 		kind := "header"
@@ -205,6 +207,8 @@ func writeOps(b *strings.Builder, l *layer, indent string) {
 		b.WriteString("\n")
 	}
 }
+
+var contentNames = []string{"random", "hex", "template", "quic_invalid_initial", "dns_query", "stun_binding_request", "utp_syn"}
 
 func distString(d *dist) string {
 	switch d.kind {

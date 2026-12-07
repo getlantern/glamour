@@ -38,6 +38,17 @@ certificate and refuse to dial without one. §4.7 summarises what the
 GFW and Russia's TSPU measurably do to QUIC, and which specs and knobs evade
 each. An `initial` section (§3.4) rewrites the frames inside the client's
 own QUIC Initials, the strategies §4.8 collects from CircumVolve.
+A `rules` list (§17.2) holds Geneva-style rules, the form CircumVolve will
+emit: each pairs a trigger (a unit such as `quic.datagram` with predicates
+like `flow_start`, `nth`, `every_packets` and a percent chance `p`, or a
+`periodic_ms` timer) with an action tree of `inject`, `duplicate`, `drop`,
+`delay` (on created units only) and `choose` steps. The compiler bounds
+every tree (16 rules, 32 steps, depth 4, 8 units out, 16 injected). In a
+spec with rules, a write may block for at most 200 ms, counting prelude gaps, its rule's gaps
+and delays, and a timer tick it may have to wait out. A tree applies whole
+or not at all, and every unit it creates counts against the per-flow
+budget.
+A spec with rules needs `glamour_v1.2`.
 `prog.Transport(df)` returns the values to apply over
 hysteria2's `ClientOptions`/`ServiceOptions`.
 
@@ -97,6 +108,9 @@ library, `x/crypto` and `x/sys`. It checks:
   wrong one fails.
 - Preludes against a stock hysteria2 server: junk draws no reply, and the
   quicprelude default draws Version Negotiation, which is the §4.2 finding.
+- Rules that inject, duplicate and delay, drop and fire on a timer, against a
+  stock quic-go server for QUIC v1 and v2: every handshake and 36 KB echo
+  completes.
 
 `TestThroughput` there prints the §13 table. On an M-series laptop over
 loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its

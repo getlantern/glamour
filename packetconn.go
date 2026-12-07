@@ -356,6 +356,11 @@ func (c *PacketConn) matchPrelude(d []byte) *prelude {
 			return pr
 		}
 	}
+	for _, pr := range c.codec.p.ruleInjects {
+		if pr.tagged() && pr.matchTemplate(d, c.codec.k) {
+			return pr
+		}
+	}
 	return nil
 }
 

@@ -387,7 +387,7 @@ func (f *flow) rewriteInitial(out *Batch, pkt []byte) []byte {
 	if !ok {
 		return pkt
 	}
-	b := out.buf()
+	b := out.claim()
 	return b[:copy(b, f.ini.out[:n])]
 }
 
