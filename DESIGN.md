@@ -1754,8 +1754,8 @@ holds the ClientHello's complete 4-byte header at offset 0, the packet
 §3.4's decoys go into. On `quic.datagram`, today's prelude triggers are
 predicates: `flow_start`, `every_packets`, `after_idle_ms` (the datagram
 that resumes the flow) and `client_hello`, §3.1's header-only test. A
-trigger may instead name the timer event `periodic_ms`, which carries no
-unit, so its tree can only inject.
+trigger may instead name the timer event `periodic_ms`, with §3.1's
+`while_active_ms`, which carries no unit, so its tree can only inject.
 
 **Action trees.** `do` is a list of steps. Most steps change the unit and
 pass it on. A branching step turns one unit into several and must end its
@@ -1774,7 +1774,7 @@ its unit, and `drop` sends nothing. The first actions are:
 | `pad` | places padding: PADDING bytes, a padding extension, whitespace | 1 |
 | `reorder` | reorders sub-units: keep, reverse, shuffle, or a drawn permutation | 1 |
 | `delay` | holds a unit a rule created (injected, duplicated, or a `segment` piece after the first) or a TCP write piece, for a drawn time within §5's caps. Never a real QUIC packet beyond `inject`'s gap: timing real QUIC packets fights its pacing (§12) | 1 |
-| `inject` | sends extra units built from a §3.1 content kind before or after the unit, with a prelude's parameters (§3.1, §4.2): `count`, `gap_ms` (which may hold the real unit, within §5's 200 ms), `size` with `match_next` and `size_fallback`, and `set` | 1, plus up to 16 injected |
+| `inject` | sends extra units built from a §3.1 content kind before or after the unit, with a prelude's parameters (§3.1, §4.2): `count`, `gap_ms` (which may hold the real unit, within §5's 200 ms), `size` with `match_next` (only before the unit, measured after the tree's other steps) and `size_fallback`, and `set` | 1, plus up to 16 injected |
 | `drop` | sends nothing | 0 |
 | `choose` | runs one of several step lists, picked by weight | — |
 
@@ -1791,10 +1791,13 @@ rules with the same JSON-pointer edits as everything else.
    ClientHello inside a TCP write. Today's pipeline runs first, as it does
    now: the preludes, then the `initial` rewrite. Rules then run on what it
    produced, inner units first, and rules on an outer unit see the inner
-   rewrite's result. Injected units aren't matched again. For each unit the
-   first rule in order whose trigger fires runs. A rule whose `p` draws no
-   falls through to the next; a rule whose tree doesn't fit doesn't, and
-   the unit goes out as the earlier stages left it. The compiler notes a
+   rewrite's result. Rules match only units built from what QUIC wrote:
+   prelude datagrams and units any rule injects are never matched, and
+   don't count toward `nth` or `every_packets`. For each unit the first
+   rule in order whose trigger fires runs. A rule whose `p` draws no falls
+   through to the next; a rule whose tree doesn't fit doesn't, and the unit
+   goes out as the earlier stages left it if item 3's fallback doesn't fit
+   either. The compiler notes a
    rule an earlier one shadows. A spec can't have both `initial` and a
    `quic.initial` rule, so an Initial is never rewritten twice. Timer
    events fire every rule that names them.
@@ -1814,8 +1817,10 @@ rules with the same JSON-pointer edits as everything else.
    message, before the stack hashes it (§3.4, §17.6). Carriage units
    (`quic.datagram`, `quic.initial`, `tcp.write`) are rewritten where QUIC
    or the socket writes them, inside the framing stages (§3.2).
-6. **Framing.** Framing wraps what rules produce, within the same 1232-byte
-   budget. The compiler sums a `quic.initial` tree's growth and the framing
+6. **Framing.** Framing wraps the units built from what QUIC wrote,
+   within the same 1232-byte budget. Injected units bypass it, as prelude
+   datagrams do today (§3.1), so a framed server never passes them to
+   QUIC. The compiler sums a `quic.initial` tree's growth and the framing
    overhead against it, which is why `initial` and framing can't be
    combined today (§3.4).
 
@@ -1923,8 +1928,10 @@ That makes growth safe:
 - **Stable meanings.** Within a major version an entry's or shipped def's
   meaning never changes. Parameters are only added, with defaults that keep
   the old behaviour. A changed meaning is a new name. That keeps §3's arm
-  hash, taken over the spec as written, meaning the same bytes across
-  client versions.
+  hash, over the spec's canonical JSON, meaning the same bytes across
+  client versions. New spec fields (`rules`, `defs`, added parameters) are
+  left out of the canonical JSON at their defaults, so adding them changes
+  no existing spec's hash.
 - **A machine-readable vocabulary.** `glamour vocab --level N` prints every
   entry with its parameters, ranges, classes and bounds as a JSON schema.
   CircumVolve's mutation and crossover work over that schema, so a new
@@ -2045,8 +2052,9 @@ A primitive below is any vocabulary entry of §17.3.
 ### 17.5 QUIC Initial gaps
 
 Mapping the 6 QUIC programs onto §3.4. C1a (PR #9) implements the
-PADDING, varint-width and punycode rows in `initial`; as rules they are
-`pad`, `encode` and the SNI transform (§17.2):
+PADDING and varint-width rows in `initial`, as rules `pad` and `encode`
+(§17.2), and the punycode row as the transport knob
+`transport.tls.sni: punycode_keyword`:
 
 | Gap | Programs | Class | Change |
 |---|---|---|---|
