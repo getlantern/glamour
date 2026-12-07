@@ -345,6 +345,54 @@ func TestInitialRuleAllOrNothing(t *testing.T) {
 	}
 }
 
+// QUIC may already cut the server name between two adjacent frames. An SNI
+// cut on that boundary would add an empty CRYPTO frame at the next frame's
+// offset; split skips it, and PADDING placed before the split stays single.
+func TestInitialRuleSNIAcrossFrames(t *testing.T) {
+	ch := testClientHello(300)
+	at := bytes.Index(ch, []byte(testSNI)) + len(testSNI)/2
+	frames := append(cryptoFrame(0, ch[:at]), cryptoFrame(at, ch[at:])...)
+	pkt := buildInitial(t, quicVersion1, frames, 1252)
+	spec := iniSpec(iniRule("", `[{"pad":{"lead":50}},{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}}]`))
+	for seed := byte(0); seed < 255; seed++ {
+		got, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, spec, seed), pkt)))
+		pad := 0
+		for _, f := range got {
+			pad += f.pad
+			if f.kind == 0x06 && len(f.data) == 0 {
+				t.Fatalf("seed %d: an empty CRYPTO frame", seed)
+			}
+		}
+		if pad != 50 || got[0].pad != 50 {
+			t.Fatalf("seed %d: %d PADDING bytes placed, %d first; want 50 first", seed, pad, got[0].pad)
+		}
+	}
+}
+
+// Pieces go back to the frame they came from, even when an empty CRYPTO
+// frame shares the next one's offset: PADDING and widths aren't copied
+// onto another frame's pieces.
+func TestInitialRuleSplitEmptyFrame(t *testing.T) {
+	ch := testClientHello(300)
+	frames := append(cryptoFrame(0, nil), cryptoFrame(0, ch)...)
+	pkt := buildInitial(t, quicVersion1, frames, 1252)
+	spec := iniSpec(iniRule("", `[{"pad":{"lead":50}},{"encode":{"field":"crypto.offset","width":4}},{"split":{"field":"crypto","pieces":4}}]`))
+	got, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt)))
+	if len(got) != 4 || len(got[0].data) != 0 {
+		t.Fatalf("%d frames, the first with %d bytes", len(got), len(got[0].data))
+	}
+	pad := 0
+	for _, f := range got {
+		pad += f.pad
+		if f.ow != 4 {
+			t.Fatalf("offset width %d", f.ow)
+		}
+	}
+	if pad != 50 || got[0].pad != 50 {
+		t.Fatalf("%d PADDING bytes placed, %d first", pad, got[0].pad)
+	}
+}
+
 func TestInitialRuleChoose(t *testing.T) {
 	spec := iniSpec(iniRule("", `[{"choose":[
 		{"weight":1,"do":[{"split":{"field":"crypto","pieces":2}}]},

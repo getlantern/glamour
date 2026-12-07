@@ -309,7 +309,9 @@ func (s *initialState) runList(l []step, items []iframe, r *prng, seed uint64) (
 
 // splitItems cuts the CRYPTO frames among items into the drawn number of
 // pieces. Each frame's pieces take its place in the list, keep its varint
-// widths, and the first keeps the PADDING before it.
+// widths, and the first keeps the PADDING before it. split records which
+// frame each piece came from, so an empty frame or two frames at one offset
+// can't take another frame's pieces.
 func (s *initialState) splitItems(st *step, items []iframe, r *prng, seed uint64) ([]iframe, bool) {
 	crypto := s.crypto[:0]
 	for _, it := range items {
@@ -327,23 +329,23 @@ func (s *initialState) splitItems(st *step, items []iframe, r *prng, seed uint64
 	if len(items)-len(crypto)+len(pieces) > capInitialFrames {
 		return nil, false
 	}
-	// split emits each frame's pieces together, in the frames' order.
 	out := s.rebuilt[:0]
-	pi := 0
+	pi, k := 0, 0
 	for _, it := range items {
 		if it.kind != 0x06 {
 			out = append(out, it)
 			continue
 		}
-		for pi < len(pieces) && pieces[pi].off >= it.off && pieces[pi].off < it.off+max(len(it.data), 1) {
+		for first := true; pi < len(pieces) && int(s.src[pi]) == k; first = false {
 			pc := pieces[pi]
 			pc.ow, pc.lw = it.ow, it.lw
-			if pc.off == it.off {
+			if first {
 				pc.pad = it.pad
 			}
 			out = append(out, pc)
 			pi++
 		}
+		k++
 	}
 	if pi != len(pieces) {
 		return nil, false

@@ -16,6 +16,9 @@ func FuzzCompile(f *testing.F) {
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[1,3]},"p":50},"do":[{"inject":{"count":2,"size":100,"content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":2,"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":5}}]]}]}]}]},{"on":{"periodic_ms":1000,"while_active_ms":2000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"},"p":80},"do":[{"split":{"field":"crypto","pieces":{"uniform":[2,5]},"at":["tls.sni.middle"]}},{"choose":[{"weight":1,"do":[{"reorder":{"field":"frames","order":"shuffle"}},{"insert":{"frame":"ping","count":{"uniform":[0,3]}}}]},{"weight":1,"do":[{"pad":{"lead":{"uniform":[0,300]},"between":7}},{"encode":{"field":"crypto.length","width":{"uniform":[1,8]}}}]}]}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":3,"at":["tls.sni.middle"]}},{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}},{"insert":{"frame":"ping","count":4,"at":"end"}},{"reorder":{"field":"frames","order":"reverse"}}]}]}`))
+	// A tagged prelude needs the key, so the Initial check builds its flow
+	// with one.
+	f.Add([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"fuzz"},"prelude":[{"when":"flow_start","size":40,"content":{"template":[{"name":"a","bytes":4,"kind":"random"},{"name":"t","bytes":8,"kind":"tag"}]}}],"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":2}}]}]}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := CompileJSON(b, CompileOptions{})
 		if err != nil {
@@ -50,7 +53,7 @@ func FuzzCompile(f *testing.F) {
 			}{{cryptoFrame(0, ch), 0}, {cryptoFrame(0, ch), 1252}, {multi, 0}, {multi, 1252}} {
 				pkt := buildInitial(t, quicVersion1, c.frames, c.size)
 				var s [32]byte
-				c, err := p.newFlow(Env{Role: RoleClient, Seed: &s}, clock{}, false)
+				c, err := p.newFlow(Env{Key: testKey, Role: RoleClient, Seed: &s}, clock{}, false)
 				if err != nil {
 					t.Fatal(err)
 				}

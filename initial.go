@@ -472,6 +472,7 @@ type initialState struct {
 	crypto  [capInitialFrames]iframe
 	pieces  [capInitialFrames + capInitialPieces]iframe
 	rebuilt [capInitialFrames]iframe
+	src     [capInitialFrames + capInitialPieces]uint8 // the CRYPTO frame each of split's pieces came from
 	cuts    [capInitialPieces]int
 	ack     [capACKFrame]byte
 	decoy   [capInitialDecoys][capDecoySize]byte
@@ -1209,7 +1210,12 @@ func (s *initialState) split(pieces *dist, splitSNI bool, crypto []iframe, r *pr
 	cuts := s.cuts[:0]
 	if splitSNI {
 		if lo, hi, ok := s.findSNI(crypto); ok && hi-lo >= 2 {
-			cuts = append(cuts, lo+1+int(r.Uint64()%uint64(hi-lo-1)))
+			// findSNI accepts a name across two frames that sit next to
+			// each other in the stream. A cut on their boundary would make
+			// an empty frame; the name is already cut there.
+			if cut := lo + 1 + int(r.Uint64()%uint64(hi-lo-1)); !boundary(crypto, cut) {
+				cuts = append(cuts, cut)
+			}
 		}
 	}
 	if extra <= 0 && len(cuts) == 0 {
@@ -1230,14 +1236,16 @@ func (s *initialState) split(pieces *dist, splitSNI bool, crypto []iframe, r *pr
 	sortInts(cuts)
 	out := s.pieces[:0]
 	base, ci := 0, 0
-	for _, fr := range crypto {
+	for j, fr := range crypto {
 		start := 0
 		for ci < len(cuts) && cuts[ci] < base+len(fr.data) {
 			at := cuts[ci] - base
+			s.src[len(out)] = uint8(j)
 			out = append(out, iframe{kind: 0x06, off: fr.off + start, data: fr.data[start:at]})
 			start = at
 			ci++
 		}
+		s.src[len(out)] = uint8(j)
 		out = append(out, iframe{kind: 0x06, off: fr.off + start, data: fr.data[start:]})
 		base += len(fr.data)
 	}
