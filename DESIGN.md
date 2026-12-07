@@ -1734,7 +1734,7 @@ scores 0.5.
    sends itself (a real ACK of the server's Initial has Largest
    Acknowledged below 65536), turn only engine-built frames into PADDING,
    and clear the reserved bits. Decoys keep today's floor: offset at least
-   8192 and past the ClientHello's end. A real Initial stays unchanged, as
+   8192 and at or past the ClientHello's end. A real Initial stays unchanged, as
    it does today. Whether a new primitive needs normalizer code depends on
    its class:
    - a `client_only` primitive needs none. The quic-go our servers run
@@ -1745,10 +1745,13 @@ scores 0.5.
      the normalizer already undoes. A new frame form, a new header edit
      or a lower decoy floor needs normalizer code.
 
-   Either way the primitive needs its own level (§8.4), because servers
-   compile every spec (§8.2). The level gates both sides: lantern-cloud
-   assigns a spec only to clients that advertise the level and to tracks
-   whose server image supports it, extending §8.3's image gate.
+   Either way the primitive needs its own level (§8.4), because clients
+   and lantern-cloud parse specs strictly and an older build rejects a
+   field it doesn't know. lantern-cloud assigns a spec only to clients that
+   advertise the level. An `engine` primitive is also compiled by the
+   `hysteria2x` inbound (§8.2), so its spec also goes only to tracks whose
+   server image supports the level, extending §8.3's image gate. A
+   `client_only` spec runs against a stock inbound, which never sees it.
 
    The normalizer decides from the packet's bytes alone, so it stays
    stateless only under these limits:
@@ -1758,17 +1761,19 @@ scores 0.5.
      can be split across packets, that header must stay whole in the decoy
      packet. A primitive that puts decoys elsewhere needs per-connection
      reassembly state, bounded under §5, and is a separate decision;
-   - every other frame form an `engine` primitive inserts has a byte-level
-     test that tells it from anything a QUIC stack sends, on a field the
-     normalizer can parse: a field value, as Largest Acknowledged ≥ 65536
+   - every other frame form an `engine` primitive inserts has a layout the
+     normalizer can parse, so it can find where the frame ends and turn it
+     into PADDING, and a byte-level test that tells it from anything a
+     QUIC stack sends: a field value, as Largest Acknowledged ≥ 65536
      is for fake ACKs, or the decoded frame type, for a type RFC 9000
      §12.4 doesn't permit in an Initial. The compiler proves every value
      the spec can draw passes the test, as §3.4's bound on `ack.largest`
      does. An `engine` insertion from a template is limited to such
      forms. A form with no such test goes in only as `client_only`, and
-     only if our servers' quic-go accepts it. A CONNECTION_CLOSE doesn't
-     go in at all: its error code and reason are free, so no field tells
-     it from a real one, and a receiver closes on it;
+     only if our servers' quic-go accepts it. A transport CONNECTION_CLOSE
+     (0x1c) doesn't go in at all: it is permitted in an Initial, its error
+     code and reason are free, so no field tells it from a real one, and a
+     receiver closes on it;
    - overlapping CRYPTO data must be byte-identical. With conflicting
      copies, nothing in one packet says which is real, and a receiver keeps
      whichever arrives first;
