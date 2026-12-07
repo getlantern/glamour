@@ -917,6 +917,11 @@ What this changes for Lantern:
   fingerprint away from the censor's parser.
 - **Russia is untested.** The TSPU inspects Initials anywhere in a flow
   (§4.7), and none of these strategies were measured against it.
+- **CircumVolve will emit specs.** §17 defines them: Geneva-style rules, a
+  trigger and an action tree over a protocol layer's fields, compiled at
+  runtime. It maps the evolved programs onto them (QUIC onto this engine;
+  TLS, DNS and HTTP onto planned layers), says how the vocabulary grows, and
+  sets the evaluator contract.
 
 ## 5. Safety
 
@@ -926,9 +931,10 @@ but never loosen them.
 | Limit | Value | Why |
 |---|---|---|
 | Spec JSON size / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
+| Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
+| `delay` per unit; blocking per write, total: the write's prelude `gap_ms`, its rules' gaps and delays, and any timer tick it waits out (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
-| Prelude datagrams / bytes per flow | 64 / 64 KiB | stops a bad spec from becoming a flood |
-| Blocking `gap_ms` per write, total | 200 ms | it stalls quic-go's send loop |
+| Prelude datagrams / bytes per flow, and units any rule creates (§17.2) | 64 / 64 KiB | stops a bad spec from becoming a flood |
 | `periodic_ms` minimum | 1000 ms | battery and radio (§10) |
 | Framing overhead (header bytes + tags) | 32 for QUIC transports (warren's `hy2` refuses more) | IPv6 minimum MTU (§6) |
 | Padding ceiling plus framing overhead | 1232 unless DF-verified PMTUD | IPv6 minimum MTU (§6) |
@@ -1374,8 +1380,9 @@ in `config/fetcher.go:95`. `track.go:1316` already gates spark tracks on
 
 - The client advertises one monotonic capability, `glamour_v1.N`, where N
   is the highest feature level its glamour build supports. Level 1 is
-  everything in this document. `ip_ttl` would be level 2, a DTLS handshake
-  template level 3, and so on.
+  §3–§16. Rules (§17) are level 2, and each later vocabulary entry, such as
+  `ip_ttl` or a DTLS handshake template, gets the next level when it ships
+  (§17.3).
 - `Program.Level()` computes the lowest level a spec needs. lantern-cloud
   assigns a track only if the client's N ≥ level. Clients that predate the
   capability advertise nothing and are excluded, which is the safe direction.
@@ -1687,3 +1694,503 @@ secondary metrics and help with diagnosis.
 Phases 1–2 can ship to clients on their own with `client_only` and
 `stock_compatible` specs, before any server work. Phase 3 is what unlocks
 `engine` specs on VPS tracks.
+
+## 17. Evolving specs with CircumVolve
+
+CircumVolve (§4.8) will emit glamour specs instead of Python programs. What
+it emits is a set of **rules**, in the spirit of Geneva (Bock et al., CCS
+2019), alongside framing in the spirit of Proteus (§17.2). Each rule pairs
+a trigger, which picks the packets or messages it applies to, with an
+action tree, which says how to modify them.
+Rules are configuration, not code: lantern-cloud delivers them, and clients
+and servers compile them at runtime, so a new strategy is a new spec, never
+a release. Three goals follow:
+- **Breadth.** Rules compose a small set of actions over every field a
+  protocol layer exposes. Evolution gets at least the room its Python had,
+  and finds combinations nobody wrote down as a strategy.
+- **Extensibility.** New triggers, actions, fields and protocol layers can
+  be added later without changing the grammar (§17.3). Each addition ships
+  once, in a release. Every strategy built from it afterwards is
+  configuration.
+- **Real traffic.** A candidate counts only if a real connection works
+  through it, not just its first packet (§17.7).
+
+Rules compose, and nothing else runs: there is no VM, no loop and no code in
+a spec. The compiler proves every bound in §5 and §7 for any rule set, so
+any spec evolution emits is safe to run. Bounds don't make it work, though:
+a rule that drops every datagram is within them. Only §17.7's evaluator
+decides that a spec is deployable. Whatever rules can't express
+goes to the v2 `wasm` stage (§12), behind its own capability level.
+
+### 17.1 What the evolved programs use
+
+All 156 evolved programs in the CircumVolve repository
+(`censorship-scenarios/*/successful_programs/`, leaving out three helper
+files in the TCP folder) were read, 2026-12-07. Only the QUIC ones apply to
+glamour's transport today. The others say what the protocol layers of §17.6
+need:
+
+| Scenario | Programs | What they change | Fits a template plus mutations? |
+|---|---|---|---|
+| QUIC | 6 | Initial frame layout (PADDING placement, ACK, decoy CRYPTO, splits), header bits, varint widths, a few ClientHello edits | Yes |
+| TLS (over TCP) | 3 | ClientHello content: SNI with a trailing dot, the handshake split across 2 records, an 8 KB padding extension before the SNI | Yes, but Go's server rejects a trailing dot (§17.6) |
+| HTTP | 29 | Request text: Host on a continuation line, absolute-form target with another Host, LF-only line ends, whitespace and case, one h2c request | Yes |
+| DNS | 110 | One UDP message: 0x20 case, odd flags and opcodes, extra questions (duplicate, decoy, non-IN class), compression pointers and chains up to 16 deep, counts that disagree with the records, malformed EDNS0, trailing bytes | Yes, with raw bytes at symbolic offsets |
+| TCP/IP | 8 | Per-connection packet editing: splits and overlaps, decoy segments with bad checksums, extra SYNs, delays, dropping incoming RST and FIN | No: stateful, reacts to responses, needs root |
+
+Every program builds its own messages, including a fixed fake ClientHello,
+and none completes a handshake. Their success labels are noisy: a completely
+standard DNS query (`b6d3635e`) is labelled a China success, and an HTTP 400
+scores 0.5.
+
+### 17.2 The rule grammar
+
+A spec gains a `rules` list. A rule is a trigger (`on`) and an action tree
+(`do`):
+
+```jsonc
+"rules": [{
+  "on": {
+    "unit": "quic.initial",                 // what the rule sees: one unit of a protocol layer
+    "dir": "out",                           // out (client to server) or in
+    "where": { "carries": "client_hello" }, // predicates on the unit's fields
+    "p": 100                                // percent chance it fires on a matching unit, 0–100
+  },
+  "do": [                                   // steps, applied to the unit in order
+    { "split":   { "field": "crypto", "pieces": { "uniform": [2, 4] }, "at": ["tls.sni.middle"] } },
+    { "reorder": { "field": "frames", "order": "shuffle" } },
+    { "insert":  { "frame": "ping", "count": { "uniform": [0, 2] }, "at": "random" } }
+  ]
+}]
+```
+
+**Units and fields.** A protocol layer (§17.6) defines the units a rule can
+see and a typed schema for each: integers and varints, bit fields, byte
+strings, and lists of sub-units such as frames, questions or records. QUIC
+starts with two units: `quic.datagram`, the bytes QUIC writes, and
+`quic.initial`, a client Initial decrypted into its header and frame list
+(§3.4). A path names a field (`header.reserved_bits`, `frames`, `crypto`)
+or a symbolic position in one (`tls.sni.middle`, `crypto.end`,
+`question[1].qname.label[2]`), and a position may add a drawn offset. The
+schema also says which fields a rule may write: the CRYPTO bytes of a real
+ClientHello never are, because the stack has hashed them (§3.4).
+
+**Triggers.** `unit` and `dir` pick a unit; `where` narrows it with
+predicates over its fields (equals, in a range, present, the n-th such unit
+in the flow, the flow's phase); `p` is the percent chance the rule fires,
+an integer distribution over 0–100, sampled per unit or per flow (§3,
+`resample`). On `quic.initial`, `carries: client_hello` means the unit
+holds the ClientHello's complete 4-byte header at offset 0, the packet
+§3.4's decoys go into. On `quic.datagram`, today's prelude triggers are
+predicates: `flow_start`, `every_packets`, `after_idle_ms` (the datagram
+that resumes the flow) and `client_hello`, §3.1's header-only test. A
+trigger may instead name the timer event `periodic_ms`, with §3.1's
+`while_active_ms`, which carries no unit, so its tree can only inject.
+
+**Action trees.** `do` is a list of steps. Most steps change the unit and
+pass it on. A branching step turns one unit into several and must end its
+list: it carries one step list per output in `branches`, and the last list
+also serves any outputs beyond the ones listed. A list that runs out sends
+its unit, and `drop` sends nothing. The first actions are:
+
+| Action | What it does | Outputs |
+|---|---|---|
+| `split` | cuts a field into pieces at drawn or symbolic positions: CRYPTO data into frames, a ClientHello into TLS records | 1 |
+| `segment` | cuts the unit itself into several: one TCP write into several writes, one TLS record into two. Not a QUIC packet: each piece would need its own packet number, which needs per-connection translation and a stateful normalizer, a separate decision (§17.4) | several |
+| `duplicate` | copies the unit | 2 |
+| `insert` | adds a sub-unit built from a template at a position: a PING, fake ACK or decoy CRYPTO frame, a DNS question, an HTTP header | 1 |
+| `tamper` | sets, adds to, ORs or corrupts a field | 1 |
+| `encode` | picks a field's encoding: varint width, letter case, line ending | 1 |
+| `pad` | places padding: PADDING bytes, a padding extension, whitespace | 1 |
+| `reorder` | reorders sub-units: keep, reverse, shuffle, or a drawn permutation | 1 |
+| `delay` | holds a unit a rule created (a `duplicate`'s copy, or a `segment` piece after the first) or a TCP write piece, for a drawn time within §5's caps. Never a real QUIC packet beyond `inject`'s gap: timing real QUIC packets fights its pacing (§12). A copy counts as the real packet when an earlier output may drop its unit, because then the copy may be the only one sent | 1 |
+| `inject` | sends extra units built from a §3.1 content kind before or after the unit, with a prelude's parameters (§3.1, §4.2): `count`, `gap_ms` (which may hold the real unit, within §5's 200 ms), `size` with `match_next` (only before a unit, in a list that can't drop every unit; it matches the unit as rules see it, before framing, as a prelude's does) and `size_fallback`, and `set` | 1, plus up to 16 injected |
+| `drop` | sends nothing | 0 |
+| `choose` | runs one of several step lists, picked by weight | — |
+
+Every parameter is a §3 distribution, so evolution and the bandit mutate
+rules with the same JSON-pointer edits as everything else.
+
+**Semantics.**
+1. **Where rules run.** On the client, on outbound units. `dir: in` is
+   reserved: inbound QUIC packets past the Initials are encrypted with keys
+   glamour lacks, and dropping or delaying them is the root-only behaviour
+   §17.6 excludes, so an inbound action needs its own entry saying what it
+   can see. Servers run framing and the normalizer, not rules.
+2. **Matching.** Units nest: an Initial sits inside a datagram, a
+   ClientHello inside a TCP write. Today's pipeline runs first, as it does
+   now: the preludes, then the `initial` rewrite. Rules then run on what it
+   produced, inner units first, and rules on an outer unit see the inner
+   rewrite's result. Rules match only units built from what the
+   transport's own stack wrote: on QUIC, the datagrams and Initials QUIC
+   wrote; on TLS over TCP, each message the TLS backend builds (a content
+   unit, item 5) and each socket write the transport makes (`tcp.write`);
+   on DNS, each query the resolver sends. Prelude datagrams and units any
+   rule injects, copies or segments are never matched, and don't count
+   toward `nth` or `every_packets`: `nth` counts what the stack wrote, per
+   unit kind. An inner tree passes exactly one unit outward, the one its
+   first output carries: the unit itself, rewritten, or a `segment`'s
+   first piece. Its copies, its other pieces and the units it injects are
+   created units, so they go out as the inner tree left them and no outer
+   rule sees them; if the first output drops its unit, no outer rule
+   runs. An outer rule therefore runs at most once per write at its level,
+   and the levels' costs add rather than multiply: the write's outputs,
+   injected units and blocking are the sum of each level's, §5's caps
+   apply to that sum, and the compiler bounds it by the costliest rule at
+   each level, summed.
+   For each unit the first
+   rule in order whose trigger fires runs. A rule whose `p` draws no falls
+   through to the next; a rule whose tree doesn't fit doesn't, and the unit
+   goes out as the earlier stages left it if item 3's fallback doesn't fit
+   either. The compiler notes a
+   rule an earlier one shadows. A spec can't have both `initial` and a
+   `quic.initial` rule, so an Initial is never rewritten twice. Timer
+   events fire every rule that names them.
+3. **Whole trees.** All of a tree's draws are made first, in tree order,
+   from the flow's PRNG, then the tree applies as drawn or not at all,
+   which keeps §3.4's rule against unplanned shapes. Fillers (`pad`,
+   `encode`) trim to the room instead. For a tree with `engine` steps that
+   doesn't fit, the fallback drops its `client_only` cuts and inserts and
+   reuses every draw, so the `engine` steps keep the values the full tree
+   chose. A `choose` draws its branch first; each branch's draws follow.
+   Today's `initial` keeps its own draw order (§3.4).
+4. **Budgets.** Every unit a rule creates (`inject`, `duplicate`,
+   `segment`) counts against §5's per-flow budget of 64 datagrams and
+   64 KiB, not only preludes, so no rule turns into a flood.
+5. **Content units.** A content unit such as `tls.client_hello` is never
+   rewritten on the wire: its rules go to the backend that builds the
+   message, before the stack hashes it (§3.4, §17.6). Carriage units
+   (`quic.datagram`, `quic.initial`, `tcp.write`) are rewritten where QUIC
+   or the socket writes them, inside the framing stages (§3.2).
+6. **Framing.** Framing wraps the units built from what QUIC wrote,
+   within the same 1232-byte budget. Injected units bypass it, as prelude
+   datagrams do today (§3.1), so a framed server never passes them to
+   QUIC. In v1, `quic.initial` rules can't be combined with framing, for
+   the reasons `initial` can't (§3.4): framing already hides the Initial
+   from the censor, and the server's normalizer runs only on the unframed
+   path. Lifting that would also need the compiler to sum a tree's growth
+   and the framing overhead against the budget.
+
+**Geneva and Proteus.** glamour needs both kinds of programmability.
+Geneva (Bock et al., CCS 2019) makes one-sided changes to a real protocol's
+packets, and the peer runs a stock stack; that is what rules are. Proteus
+(Wails et al., FOCI 2023) describes a whole protocol that both ends run from
+the same specification file: message formats, field semantics such as
+length, payload and fixed strings, a sequence of messages by role and
+phase, and its crypto. That is what glamour's framing stages (§3.2) already
+are: the symmetric layer both ends undo. The two compose: framing wraps
+what rules produce. Three things from Proteus shape this design:
+- **One format language.** Proteus declares a message as typed fields with
+  semantics. Framing's header fields (§3.2) and the field schemas of rule
+  units (§17.3) should be one type system, so a field kind added for one is
+  usable by the other, and a protocol glamour runs on both ends can be
+  declared in a spec, with no code (§17.3).
+- **Phases.** Proteus sequences messages by role and phase, handshake then
+  data. A trigger's `where` can name the flow's phase as framing defines
+  it, so a rule can target the first data message rather than a count.
+- **Safety by restriction.** The Proteus paper describes a small Rust-like
+  language run in a bounded runtime. The example files in its repository
+  today are purely declarative segments (formats, semantics, sequence,
+  crypto). glamour starts at the declarative end: configuration with
+  compiler-proven bounds, no language.
+
+Proteus's server can hold several specification files at once and keeps the
+one that parses a client's first messages, which lets a protocol change
+while older clients still connect. glamour gets the same from levels
+(§17.3), and an `engine` inbound could select among several specs by their
+keyed tag (§3.2) rather than by trial parsing, which needs no compatibility
+between them.
+
+**Today's sections stay.** `prelude` (§3.1) and `initial` (§3.4) keep
+their own code, so every existing spec keeps sending the same bytes and
+keeps its bandit arm (§3's hash). The grammar can express each of them, and
+§17.3's shipped defs are where they go, but retiring them into rules changes
+the bytes they send. That is a major-version change (`"shaping": 2`, §8.4),
+not part of v1. Their operations map onto actions this way:
+`crypto.pieces` and `split_sni` become `split`, `order` becomes `reorder`,
+`ping`, `ack` and `decoy` become `insert`, `header.reserved_bits` becomes
+`tamper`, `padding` becomes `pad`, and the varint widths become
+`encode`, and a prelude is a `quic.datagram` rule that injects before the
+unit. As a rule, the shipped `initial-decoy` (§4.8) would be:
+
+```jsonc
+{ "on": { "unit": "quic.initial", "dir": "out" },
+  "do": [
+    { "insert": { "frame": "ack", "largest": { "uniform": [65536, 16777215] },
+                  "ranges": { "uniform": [0, 2] }, "at": "start" } },
+    { "insert": { "frame": "crypto", "offset": { "uniform": [8192, 12288] },
+                  "size": { "uniform": [1, 8] }, "fill": "zero", "at": "before_crypto" } }
+  ] }
+```
+
+The ACK goes first and the decoy just before the real CRYPTO frames, the
+order §3.4 sends them in, and a decoy CRYPTO frame goes only into the
+Initial holding the ClientHello's complete 4-byte header at offset 0, as
+`insert`'s entry requires. The Pakistan program adds leading PADDING and
+puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
+range, once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from
+§17.1 needs no new grammar, only the TLS and TCP layers:
+
+```jsonc
+{ "on": { "unit": "tls.client_hello", "dir": "out" },
+  "do": [
+    { "pad": { "field": "extensions", "before": "server_name", "size": 8192 } },
+    { "split": { "field": "record", "pieces": 2, "at": ["server_name.middle"] } }
+  ] },
+{ "on": { "unit": "tcp.write", "dir": "out", "where": { "nth": 1 } },
+  "do": [{ "segment": { "at": [{ "uniform": [1, 40] }] },
+           "branches": [[], [{ "delay": { "ms": { "uniform": [10, 50] } } }]] }] }
+```
+
+### 17.3 Extending the grammar
+
+The grammar's shape is fixed: a rule is a trigger and an action tree, and
+each step is one action. Everything else is vocabulary, kept in registries:
+- protocol layers, their units and field schemas;
+- shipped defs;
+- trigger events and predicates;
+- actions;
+- templates, the things `insert` and `inject` build;
+- symbolic positions.
+
+Adding a new rule, or a new tree over existing vocabulary, is configuration
+at any time. Adding vocabulary is code, once, apart from layers declared in
+the format language (below). Each registry entry declares, next to its Go
+code:
+1. its name and parameters, every number a distribution;
+2. the units it applies to;
+3. its class on each unit: `client_only`, `engine` (with its normalizer
+   test, §17.4 item 7) or content;
+4. its bound: the worst-case growth, extra units and state it adds. The
+   compiler sums growth and blocking along every path of a tree. Outputs
+   are counted over the whole tree: a branching step's outputs are the sum
+   of its branches' outputs, and a `choose`'s are its largest branch's, so
+   four nested `duplicate`s that each copy both branches count 16, and §5's
+   cap of 8 outputs per unit applies to that total;
+5. how it fits the room: exact or trimmable;
+6. the level it was added in.
+
+That makes growth safe:
+- **Gating.** `Program.Level()` is the highest level of any entry or
+  shipped def a spec uses. lantern-cloud gives a spec only to clients at
+  that level, and an `engine` spec only to tracks whose server image
+  supports its whole level, since the inbound parses every entry in it
+  (§8.3, §8.4). An older build never receives a name it doesn't know.
+- **Stable meanings.** Within a major version an entry's or shipped def's
+  meaning never changes. Parameters are only added, with defaults that keep
+  the old behaviour. A changed meaning is a new name. That keeps §3's arm
+  hash, over the spec's canonical JSON, meaning the same bytes across
+  client versions. New spec fields (`rules`, `defs`, added parameters) are
+  left out of the canonical JSON at their defaults, so adding them changes
+  no existing spec's hash.
+- **A machine-readable vocabulary.** `glamour vocab --level N` prints every
+  entry with its parameters, ranges, classes and bounds as a JSON schema.
+  CircumVolve's mutation and crossover work over that schema, so a new
+  action becomes searchable as soon as clients at its level exist, with no
+  change to CircumVolve. lantern-cloud validates specs against the same
+  output.
+- **Declared layers.** A protocol glamour runs on both ends, a framing
+  in the §3.2 sense, can be declared in a spec in the format language
+  (lengths, counts, typed fields, lists, as Proteus's formats do) and
+  needs no code. Both ends parse and build its messages from the same
+  declaration, so the receiver is glamour itself, and the compiler accepts
+  only actions that keep a message parseable under it, checked by a
+  generic round-trip property test rather than per-entry interop. A layer
+  whose receiver is someone else's stack (QUIC, TLS, a DNS resolver, an
+  HTTP server) stays code, with a registry entry, a class and interop
+  tests, and so does binding any layer to a transport.
+- **Reuse.** A spec's `defs` name step lists, and `{ "use": "name", "with":
+  { ... } }` expands one, with parameters, at compile time. There is no
+  recursion, and an expansion counts toward the bounds. New named
+  strategies ship as defs, so a named strategy is a library spec, never a
+  code path; today's builtins (`initial-split`, `initial-decoy`, §4) move
+  there in `"shaping": 2` (§17.2). A shipped def is a registry entry like
+  any other, with a level.
+- **Fixed caps.** Rules per spec, steps per tree, tree depth and outputs per
+  unit have caps (§5's table), so compile time and per-packet work stay bounded
+  however large the vocabulary grows.
+- **The same tests for every entry.** A unit test of its bound, a fuzz
+  target, and interop against the receiver its class names: stock quic-go
+  for `client_only`, the glamour inbound for `engine`.
+
+### 17.4 Principles and limits
+
+A primitive below is any vocabulary entry of §17.3.
+
+1. **Primitives, not strategies.** A new named strategy is a spec built
+   from primitives, a shipped def (§17.3), never its own code path.
+   `prelude` and `initial` keep theirs until `"shaping": 2` (§17.2).
+2. **Carriage apart from content.** Carriage is how bytes travel:
+   segmentation, frame layout, PADDING, decoys, injected datagrams, timing of
+   injected datagrams. It is glamour's core and doesn't depend on the stack.
+   Content is what the peer parses: ClientHello extensions, DNS message
+   structure, HTTP text. It belongs to protocol layers (§17.6), whose field
+   schemas rules write and which have pluggable backends.
+   The split says where a primitive lives, not whether a receiver accepts
+   it. Carriage changes still fall into §3.4's classes: some a stock
+   receiver accepts (`client_only`), and some it closes on (fake ACKs,
+   decoy CRYPTO, reserved bits: `engine`, needing the normalizer). Content
+   changes need a receiver that parses them. We own our servers, so both
+   are testable, but each primitive must state its class.
+3. **Every choice is a distribution** (§3), including structural ones:
+   whether a frame is present, its position, its encoding width.
+4. **Raw bytes at symbolic offsets.** A spec may place bytes at "label 2 of
+   the qname" or "after the question", and may set length and count fields
+   independently of what follows them, as the DNS programs do. Typed fields
+   cover the common case; raw bytes cover the rest.
+5. **One vocabulary across protocols.** Every scenario uses decoys (QUIC
+   CRYPTO frames, DNS questions, HTTP headers, TCP segments) and splits.
+   The actions of §17.2 are shared by every layer, so CircumVolve's search
+   space stays consistent across protocols.
+6. **The compiler keeps the bounds.** Growth, amplification and state stay
+   provable. A primitive that can't be bounded statically doesn't go in.
+7. **A generic normalizer.** Today the server's normalizer recognises each
+   engine operation by its own rule (§3.4), so every new engine primitive
+   needs server code. The target rule is generic: keep the CRYPTO frames
+   that build the real stream from offset 0 and every frame a QUIC stack
+   sends itself (a real ACK of the server's Initial has Largest
+   Acknowledged below 65536), turn only engine-built frames into PADDING,
+   and clear the reserved bits. Decoys keep today's floor: offset at least
+   8192 and at or past the ClientHello's end. A real Initial stays unchanged, as
+   it does today. Whether a new primitive needs normalizer code depends on
+   its class:
+   - a `client_only` primitive needs none. The quic-go our servers run
+     (§3.4) accepts what it inserts, so the normalizer leaves it alone,
+     as it does PADDING placement, wider varints and PING;
+   - an `engine` primitive needs none when every frame it inserts passes
+     one of the normalizer's tests and every header edit it makes is one
+     the normalizer already undoes. A new frame form, a new header edit
+     or a lower decoy floor needs normalizer code.
+
+   Either way the primitive needs its own level (§8.4), because clients
+   and lantern-cloud parse specs strictly and an older build rejects a
+   field it doesn't know. lantern-cloud assigns a spec only to clients that
+   advertise the level. An `engine` primitive is also compiled by the
+   `hysteria2x` inbound (§8.2), so its spec also goes only to tracks whose
+   server image supports the level, extending §8.3's image gate. A
+   `client_only` spec runs against a stock inbound, which never sees it.
+
+   The normalizer decides from the packet's bytes alone, so it stays
+   stateless only under these limits:
+   - decoy CRYPTO frames go only into a packet carrying the ClientHello's
+     complete 4-byte header at offset 0, as `helloEnd` requires today, so
+     the packet itself says where the real stream ends. Once real CRYPTO
+     can be split across packets, that header must stay whole in the decoy
+     packet. A primitive that puts decoys elsewhere needs per-connection
+     reassembly state, bounded under §5, and is a separate decision;
+   - every other frame form an `engine` primitive inserts has a layout the
+     normalizer can parse, so it can find where the frame ends and turn it
+     into PADDING, and a byte-level test that tells it from anything a
+     QUIC stack sends: a field value, as Largest Acknowledged ≥ 65536
+     is for fake ACKs, or the decoded frame type, for a type RFC 9000
+     §12.4 doesn't permit in an Initial. The compiler proves every value
+     the spec can draw passes the test, as §3.4's bound on `ack.largest`
+     does. An `engine` insertion from a template is limited to such
+     forms. A form with no such test goes in only as `client_only`, and
+     only if our servers' quic-go accepts it. A transport CONNECTION_CLOSE
+     (0x1c) doesn't go in at all: it is permitted in an Initial, its error
+     code and reason are free, so no field tells it from a real one, and a
+     receiver closes on it;
+   - overlapping CRYPTO data must be byte-identical. With conflicting
+     copies, nothing in one packet says which is real, and a receiver keeps
+     whichever arrives first;
+   - an `engine` header edit must be one the normalizer can undo from the
+     bytes alone, because it knows the original value, as with the
+     reserved bits, which a real Initial always sends as zero. Other header
+     edits are allowed only as `client_only`, if our servers' quic-go
+     accepts them; the rest can't be made at all.
+
+### 17.5 QUIC Initial gaps
+
+Mapping the 6 QUIC programs onto §3.4. C1a (PR #9) implements the
+PADDING and varint-width rows in `initial`; as rules they will be `pad`
+and `encode` (§17.2). It implements the punycode row as the transport knob
+`transport.tls.sni: punycode_keyword`:
+
+| Gap | Programs | Class | Change |
+|---|---|---|---|
+| PADDING placement: leading, between frames, trailing | 5 of 6 | client_only | `pad` on the Initial's frames |
+| Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | a wider range for `insert`'s decoy offset: lower the floor to "at or past the ClientHello's end", once a HelloRetryRequest test proves it safe. Servers with the old rule keep a low decoy and close, so the relaxed floor gets its own level and goes only to tracks whose servers run the new normalizer |
+| Non-minimal varints in frame and header fields | reserved bits | client_only | `encode` on the varint fields that allow it: CRYPTO offset and length, token length, ACK fields. Frame types stay minimal, because RFC 9000 §12.4 requires the shortest encoding and a stock peer may reject a wider one. Each widened varint counts toward the growth bound (§3.4) at its worst case |
+| Keyword-keeping fake punycode SNI (`xn--cloudflare-9z0a.com`) | punycode | client_only | `transport.tls.sni: punycode_keyword` |
+| ClientHello edits: an unknown extension holding a decoy name, extension order, non-minimal transport parameters | punycode, reserved bits | content | the TLS layer (§17.6) |
+
+### 17.6 Protocol layers
+
+Each layer registers its units, field schemas and templates (§17.3). Where
+the stack builds the content, a pluggable backend applies the rules.
+
+- **TLS.** A description of the ClientHello: extension list and order,
+  padding extension, unknown extensions with arbitrary content, SNI
+  encoding. A backend (uTLS, or photon owning QUIC and TLS together) builds
+  it. The §3.4 transcript rule then holds by construction, because the
+  stack hashes what it built. Two limits:
+  - the server must accept what the backend builds. Go's `crypto/tls`
+    rejects an SNI ending in a dot (`handshake_messages.go`), so a trailing
+    dot needs a patched server parser;
+  - splitting the handshake across TLS records applies only to TLS over
+    TCP. TLS over QUIC carries the handshake in CRYPTO frames, where
+    `crypto.pieces` already cuts it.
+- **DNS.** A message builder: typed questions, flags, opcode and RCODE,
+  counts set independently, OPT records with options, compression pointers
+  with symbolic targets, raw bytes, and per-letter case. One UDP datagram,
+  no state. It targets the client's own lookups under DNS censorship
+  (bootstrap and config domains), not the QUIC transport. It extends the
+  `dns_query` prelude (§3.1) and is the easiest first component.
+- **HTTP.** A request template with mutations: line endings, whitespace,
+  header case, order and folding, the request target's form, decoy headers.
+  It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
+  today.
+- **TCP.** Only what an unprivileged client can do: chunking a write
+  into separate writes, with `TCP_NODELAY`, and delays between them. That
+  is best effort: the kernel may still coalesce writes into one segment
+  under buffering or flow and congestion control, so segment boundaries
+  aren't guaranteed. Overlapping segments would need a userspace TCP stack. Bad
+  checksums, raw injection and dropping incoming RSTs need root, which
+  Lantern's clients don't have, so they stay out of scope.
+
+### 17.7 Evaluator contract
+
+CircumVolve's evaluator must judge a candidate the way a user would. This
+contract is for transport specs. A DNS spec is judged by whether the
+correct answer arrives, through the same compile-first and repeat rules.
+1. **Compile first.** The candidate must compile with glamour
+   (`cmd/glamour`, or the library). An invalid spec is rejected before any
+   network test, and a compile note counts against it.
+2. **The real stack on both ends.** The client is the glamour-wrapped
+   transport a Lantern client runs, and the server is a glamour inbound
+   (§8.2), so engine specs get their normalizer.
+3. **A full handshake.** A blocked or failed handshake scores zero.
+4. **A data transfer.** After the handshake, the connection carries a
+   random 50–100 KB, checked byte for byte. This catches:
+   - censors that let the first packet through and drop later ones, as the
+     GFW does (§4.7);
+   - censors that throttle or freeze a connection after its first few tens
+     of KB;
+   - specs that break the stack after the handshake.
+
+   Volume alone isn't enough, because the GFW's block starts a short delay
+   after the Initial (§4.7), and a fast transfer can finish first. The
+   connection must therefore also complete a final exchange after the
+   measured block-onset interval, and the result records the elapsed time.
+   A stall or a mismatch scores zero.
+5. **Repeats.** Each candidate runs several times, because single runs are
+   noisy (§17.1). A fresh source port isn't enough: a detected candidate
+   leaves a residual block (§4.7: the GFW's 180 s on the server port, the
+   TSPU's 420 s on the 4-tuple, refreshed by every packet). Each run uses a
+   server port or address that no earlier run touched within the window,
+   including earlier runs of the same candidate, or waits it out, and the
+   result records which.
+
+### 17.8 Roadmap
+
+| Phase | Work |
+|---|---|
+| G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
+| G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP |
+| G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
+
+C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
+depend on the lantern-box integration (§16 phases 1, 3 and 4). Nothing
+evolved reaches users before those ship.
