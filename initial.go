@@ -100,7 +100,10 @@ type InitialCryptoSpec struct {
 	// frame's Offset and Length varints, drawn per frame: 1, 2, 4 or 8. A
 	// draw in between rounds up, and a value that needs more bytes gets
 	// them. Wider than needed is valid QUIC (RFC 9000 §16). Frame types
-	// always stay minimal (§12.4).
+	// always stay minimal (§12.4). Widths go to the earliest frames while
+	// the room lasts: when QUIC cut the ClientHello into more frames than
+	// fit, later ones keep minimal varints. The engine fallback drops
+	// widths entirely.
 	OffsetWidth *Dist `json:"offset_width,omitempty"`
 	LengthWidth *Dist `json:"length_width,omitempty"`
 }

@@ -115,10 +115,10 @@ func (p *Program) Explain() string {
 			fmt.Fprintf(&b, ", %s PINGs", distString(c.ping))
 		}
 		if c.offWidth != nil {
-			fmt.Fprintf(&b, ", CRYPTO offsets as %s-byte varints", distString(c.offWidth))
+			fmt.Fprintf(&b, ", CRYPTO offsets as %s-byte varints (rounded up to 1, 2, 4 or 8)", distString(c.offWidth))
 		}
 		if c.lenWidth != nil {
-			fmt.Fprintf(&b, ", CRYPTO lengths as %s-byte varints", distString(c.lenWidth))
+			fmt.Fprintf(&b, ", CRYPTO lengths as %s-byte varints (rounded up to 1, 2, 4 or 8)", distString(c.lenWidth))
 		}
 		if c.padLead != nil {
 			fmt.Fprintf(&b, ", %s PADDING bytes first", distString(c.padLead))

@@ -1155,8 +1155,9 @@ func TestInitialPaddingTooBig(t *testing.T) {
 	const spec = `{"shaping": 1, "initial": {"padding": {"lead": 1024}}}`
 	ch := testClientHello(300)
 	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
-	// A draw bigger than the room is trimmed to it: the packet's PADDING
-	// plus the 32-byte reserve, all of it before the first frame.
+	// A draw bigger than the room is trimmed to it, all of it before the
+	// first frame. This packet is past 1232 bytes, so the room is only the
+	// packet's own PADDING.
 	got := encodeOne(t, clientFlow(t, spec, 1), pkt)
 	frames, trailing := layout(t, openPlain(t, quicVersion1, got))
 	if len(got) != len(pkt) || trailing != 0 || frames[0].pad == 0 {
@@ -1164,6 +1165,13 @@ func TestInitialPaddingTooBig(t *testing.T) {
 	}
 	if !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
 		t.Fatal("CRYPTO stream changed")
+	}
+	// A packet QUIC filled with CRYPTO data has no PADDING of its own: the
+	// lead then spends the whole 32-byte reserve.
+	full := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
+	got = encodeOne(t, clientFlow(t, spec, 1), full)
+	if frames, trailing := layout(t, openPlain(t, quicVersion1, got)); frames[0].pad != capInitialGrowth || trailing != 0 || len(got) != len(full)+capInitialGrowth {
+		t.Fatalf("lead %d, trailing %d, %d bytes from %d: want the %d-byte reserve placed first", frames[0].pad, trailing, len(got), len(full), capInitialGrowth)
 	}
 	// The same spec fits a packet with more PADDING than it places.
 	const small = `{"shaping": 1, "initial": {"padding": {"lead": 400}}}`
