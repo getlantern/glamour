@@ -32,10 +32,12 @@ func FuzzCompile(f *testing.F) {
 		if len(p.rules)+len(p.initRules) > capRules || p.initialGrowth() > capInitialGrowth {
 			t.Fatalf("%d rules, Initial growth %d", len(p.rules)+len(p.initRules), p.initialGrowth())
 		}
-		if len(p.initRules) > 0 {
+		if len(p.initRules) > 0 && len(p.rules) == 0 {
 			// quic.initial rules rearrange how CRYPTO frames carry the
 			// ClientHello, never the ClientHello itself, and grow the
-			// packet by no more than QUIC was asked to leave.
+			// packet by no more than QUIC was asked to leave. Datagram
+			// rules could drop the Initial or send units after it, so
+			// only specs without them are checked here.
 			ch := testClientHello(300)
 			// One CRYPTO frame, and three out of order with a PING among
 			// them, as a scrambling stack writes.

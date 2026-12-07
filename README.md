@@ -49,7 +49,7 @@ and delays, and a timer tick it may have to wait out. A tree applies whole
 or not at all, and every unit it creates counts against the per-flow
 budget.
 A rule on `quic.initial` (with the predicates `carries: client_hello` and
-`nth`) rewrites the client's first Initials in the order its steps say:
+`nth`) rewrites each client Initial it fires on in the order its steps say:
 `split` the CRYPTO data into pieces (optionally cutting inside the SNI),
 `reorder` CRYPTO frames or all frames, `insert` PINGs, `pad` PADDING
 between frames and `encode` CRYPTO varints wider. Datagram rules then see
