@@ -904,10 +904,9 @@ but never loosen them.
 |---|---|---|
 | Spec JSON size / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
 | Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
-| `delay` per unit; blocking per write, total, shared with `gap_ms` (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
+| `delay` per unit; blocking per write, total: the write's prelude `gap_ms`, its rules' gaps and delays, and any timer tick it waits out (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
 | Prelude datagrams / bytes per flow, and units any rule creates (§17.2) | 64 / 64 KiB | stops a bad spec from becoming a flood |
-| Blocking `gap_ms` per write, total | 200 ms | it stalls quic-go's send loop |
 | `periodic_ms` minimum | 1000 ms | battery and radio (§10) |
 | Framing overhead (header bytes + tags) | 32 for QUIC transports (warren's `hy2` refuses more) | IPv6 minimum MTU (§6) |
 | Padding ceiling plus framing overhead | 1232 unless DF-verified PMTUD | IPv6 minimum MTU (§6) |
@@ -1353,8 +1352,9 @@ in `config/fetcher.go:95`. `track.go:1316` already gates spark tracks on
 
 - The client advertises one monotonic capability, `glamour_v1.N`, where N
   is the highest feature level its glamour build supports. Level 1 is
-  everything in this document. `ip_ttl` would be level 2, a DTLS handshake
-  template level 3, and so on.
+  §3–§16. Rules (§17) are level 2, and each later vocabulary entry, such as
+  `ip_ttl` or a DTLS handshake template, gets the next level when it ships
+  (§17.3).
 - `Program.Level()` computes the lowest level a spec needs. lantern-cloud
   assigns a track only if the client's N ≥ level. Clients that predate the
   capability advertise nothing and are excluded, which is the safe direction.
@@ -1689,7 +1689,9 @@ a release. Three goals follow:
 
 Rules compose, and nothing else runs: there is no VM, no loop and no code in
 a spec. The compiler proves every bound in §5 and §7 for any rule set, so
-any spec evolution emits is one we can deploy. Whatever rules can't express
+any spec evolution emits is safe to run. Bounds don't make it work, though:
+a rule that drops every datagram is within them. Only §17.7's evaluator
+decides that a spec is deployable. Whatever rules can't express
 goes to the v2 `wasm` stage (§12), behind its own capability level.
 
 ### 17.1 What the evolved programs use
@@ -1773,8 +1775,8 @@ its unit, and `drop` sends nothing. The first actions are:
 | `encode` | picks a field's encoding: varint width, letter case, line ending | 1 |
 | `pad` | places padding: PADDING bytes, a padding extension, whitespace | 1 |
 | `reorder` | reorders sub-units: keep, reverse, shuffle, or a drawn permutation | 1 |
-| `delay` | holds a unit a rule created (injected, duplicated, or a `segment` piece after the first) or a TCP write piece, for a drawn time within §5's caps. Never a real QUIC packet beyond `inject`'s gap: timing real QUIC packets fights its pacing (§12) | 1 |
-| `inject` | sends extra units built from a §3.1 content kind before or after the unit, with a prelude's parameters (§3.1, §4.2): `count`, `gap_ms` (which may hold the real unit, within §5's 200 ms), `size` with `match_next` (only before the unit, measured after the tree's other steps) and `size_fallback`, and `set` | 1, plus up to 16 injected |
+| `delay` | holds a unit a rule created (a `duplicate`'s copy, or a `segment` piece after the first) or a TCP write piece, for a drawn time within §5's caps. Never a real QUIC packet beyond `inject`'s gap: timing real QUIC packets fights its pacing (§12). A copy counts as the real packet when an earlier output may drop its unit, because then the copy may be the only one sent | 1 |
+| `inject` | sends extra units built from a §3.1 content kind before or after the unit, with a prelude's parameters (§3.1, §4.2): `count`, `gap_ms` (which may hold the real unit, within §5's 200 ms), `size` with `match_next` (only before a unit, in a list that can't drop every unit; it matches the unit as rules see it, before framing, as a prelude's does) and `size_fallback`, and `set` | 1, plus up to 16 injected |
 | `drop` | sends nothing | 0 |
 | `choose` | runs one of several step lists, picked by weight | — |
 
@@ -1793,7 +1795,13 @@ rules with the same JSON-pointer edits as everything else.
    produced, inner units first, and rules on an outer unit see the inner
    rewrite's result. Rules match only units built from what QUIC wrote:
    prelude datagrams and units any rule injects are never matched, and
-   don't count toward `nth` or `every_packets`. For each unit the first
+   don't count toward `nth` or `every_packets`, and neither do a rule's
+   copies: `nth` counts what QUIC wrote. When rules fire on both an inner
+   and an outer unit of one write, the outer rule runs on each unit the
+   inner tree sends, so their outputs multiply and their blocking adds:
+   §5's caps on outputs, injected units and blocking apply to the write,
+   and the compiler bounds it by the costliest rule at each level, summed.
+   For each unit the first
    rule in order whose trigger fires runs. A rule whose `p` draws no falls
    through to the next; a rule whose tree doesn't fit doesn't, and the unit
    goes out as the earlier stages left it if item 3's fallback doesn't fit
@@ -1820,9 +1828,11 @@ rules with the same JSON-pointer edits as everything else.
 6. **Framing.** Framing wraps the units built from what QUIC wrote,
    within the same 1232-byte budget. Injected units bypass it, as prelude
    datagrams do today (§3.1), so a framed server never passes them to
-   QUIC. The compiler sums a `quic.initial` tree's growth and the framing
-   overhead against it, which is why `initial` and framing can't be
-   combined today (§3.4).
+   QUIC. In v1, `quic.initial` rules can't be combined with framing, for
+   the reasons `initial` can't (§3.4): framing already hides the Initial
+   from the censor, and the server's normalizer runs only on the unframed
+   path. Lifting that would also need the compiler to sum a tree's growth
+   and the framing overhead against the budget.
 
 **Geneva and Proteus.** glamour needs both kinds of programmability.
 Geneva (Bock et al., CCS 2019) makes one-sided changes to a real protocol's
@@ -2052,8 +2062,8 @@ A primitive below is any vocabulary entry of §17.3.
 ### 17.5 QUIC Initial gaps
 
 Mapping the 6 QUIC programs onto §3.4. C1a (PR #9) implements the
-PADDING and varint-width rows in `initial`, as rules `pad` and `encode`
-(§17.2), and the punycode row as the transport knob
+PADDING and varint-width rows in `initial`; as rules they will be `pad`
+and `encode` (§17.2). It implements the punycode row as the transport knob
 `transport.tls.sni: punycode_keyword`:
 
 | Gap | Programs | Class | Change |
