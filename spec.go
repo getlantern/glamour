@@ -185,8 +185,12 @@ type WhereSpec struct {
 	EveryPackets *Dist `json:"every_packets,omitempty"`
 	// AfterIdleMS matches the unit that resumes a flow idle this long.
 	AfterIdleMS *Dist `json:"after_idle_ms,omitempty"`
-	// Nth matches units whose 1-based position in the flow is in range.
+	// Nth matches units whose 1-based position in the flow is in range,
+	// counting units of the rule's kind that QUIC wrote.
 	Nth *Span `json:"nth,omitempty"`
+	// Carries "client_hello" matches a quic.initial unit holding the
+	// ClientHello's complete 4-byte header at stream offset 0.
+	Carries string `json:"carries,omitempty"`
 }
 
 // Span is an inclusive integer range, written as a number or [lo, hi].
@@ -216,6 +220,13 @@ type StepSpec struct {
 	Drop      *struct{}    `json:"drop,omitempty"`
 	Delay     *DelaySpec   `json:"delay,omitempty"`
 	Choose    []ChoiceSpec `json:"choose,omitempty"`
+	// Split, Reorder, Insert, Pad and Encode change a quic.initial unit's
+	// frames.
+	Split   *SplitSpec   `json:"split,omitempty"`
+	Reorder *ReorderSpec `json:"reorder,omitempty"`
+	Insert  *InsertSpec  `json:"insert,omitempty"`
+	Pad     *PlaceSpec   `json:"pad,omitempty"`
+	Encode  *EncodeSpec  `json:"encode,omitempty"`
 	// Branches are the step lists for a duplicate's outputs, the original
 	// first. The last list also serves any outputs beyond those listed.
 	Branches [][]StepSpec `json:"branches,omitempty"`
@@ -232,6 +243,55 @@ type InjectSpec struct {
 	SizeFallback int         `json:"size_fallback,omitempty"`
 	Content      ContentSpec `json:"content"`
 	Set          []BitEdit   `json:"set,omitempty"`
+}
+
+// SplitSpec cuts the CRYPTO data of a quic.initial unit into frames.
+type SplitSpec struct {
+	// Field is "crypto".
+	Field string `json:"field"`
+	// Pieces is how many CRYPTO frames the data ends up in, 1–8. The
+	// frames QUIC wrote count, so a split never merges them.
+	Pieces *Dist `json:"pieces"`
+	// At lists symbolic cut positions: "tls.sni.middle" puts one cut inside
+	// the ClientHello's server_name when this unit carries it.
+	At []string `json:"at,omitempty"`
+}
+
+// ReorderSpec reorders a quic.initial unit's frames.
+type ReorderSpec struct {
+	// Field is "crypto" (the CRYPTO frames, among the positions they hold)
+	// or "frames" (every frame).
+	Field string `json:"field"`
+	// Order is keep, reverse or shuffle.
+	Order string `json:"order"`
+}
+
+// InsertSpec adds frames to a quic.initial unit.
+type InsertSpec struct {
+	// Frame is "ping".
+	Frame string `json:"frame"`
+	// Count is how many to insert, 0–4. Absent means 1.
+	Count *Dist `json:"count,omitempty"`
+	// At is random (the default, drawn for each frame), start or end.
+	At string `json:"at,omitempty"`
+}
+
+// PlaceSpec places a quic.initial unit's PADDING among its frames. It is a
+// filler: draws trim to the room the frames leave, earliest first.
+type PlaceSpec struct {
+	// Lead is how many PADDING bytes go before the first frame, 0–1024.
+	Lead *Dist `json:"lead,omitempty"`
+	// Between is how many go before each later frame, drawn per gap.
+	Between *Dist `json:"between,omitempty"`
+}
+
+// EncodeSpec picks the varint widths of a quic.initial unit's CRYPTO
+// frames, drawn per frame and rounded up to 1, 2, 4 or 8 bytes. It is a
+// filler: widths that don't fit are dropped, latest frame first.
+type EncodeSpec struct {
+	// Field is "crypto.offset" or "crypto.length".
+	Field string `json:"field"`
+	Width *Dist  `json:"width"`
 }
 
 // DelaySpec holds a unit a rule created.
