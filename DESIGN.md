@@ -1793,10 +1793,14 @@ rules with the same JSON-pointer edits as everything else.
    ClientHello inside a TCP write. Today's pipeline runs first, as it does
    now: the preludes, then the `initial` rewrite. Rules then run on what it
    produced, inner units first, and rules on an outer unit see the inner
-   rewrite's result. Rules match only units built from what QUIC wrote:
-   prelude datagrams and units any rule injects are never matched, and
-   don't count toward `nth` or `every_packets`, and neither do a rule's
-   copies: `nth` counts what QUIC wrote. When rules fire on both an inner
+   rewrite's result. Rules match only units built from what the
+   transport's own stack wrote: on QUIC, the datagrams and Initials QUIC
+   wrote; on TLS over TCP, each message the TLS backend builds (a content
+   unit, item 5) and each socket write the transport makes (`tcp.write`);
+   on DNS, each query the resolver sends. Prelude datagrams and units any
+   rule injects, copies or segments are never matched, and don't count
+   toward `nth` or `every_packets`: `nth` counts what the stack wrote, per
+   unit kind. When rules fire on both an inner
    and an outer unit of one write, the outer rule runs on each unit the
    inner tree sends, so their outputs multiply and their blocking adds:
    §5's caps on outputs, injected units and blocking apply to the write,
@@ -1925,7 +1929,11 @@ code:
 3. its class on each unit: `client_only`, `engine` (with its normalizer
    test, §17.4 item 7) or content;
 4. its bound: the worst-case growth, extra units and state it adds. The
-   compiler sums these along every path of a tree;
+   compiler sums growth and blocking along every path of a tree. Outputs
+   are counted over the whole tree: a branching step's outputs are the sum
+   of its branches' outputs, and a `choose`'s are its largest branch's, so
+   four nested `duplicate`s that each copy both branches count 16, and §5's
+   cap of 8 outputs per unit applies to that total;
 5. how it fits the room: exact or trimmable;
 6. the level it was added in.
 
