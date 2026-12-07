@@ -473,6 +473,7 @@ type initialState struct {
 	pieces  [capInitialFrames + capInitialPieces]iframe
 	rebuilt [capInitialFrames]iframe
 	src     [capInitialFrames + capInitialPieces]uint8 // the CRYPTO frame each of split's pieces came from
+	layout  [capInitialFrames]wireLayout               // how QUIC wrote each frame parseFrames found
 	cuts    [capInitialPieces]int
 	ack     [capACKFrame]byte
 	decoy   [capInitialDecoys][capDecoySize]byte
@@ -480,12 +481,21 @@ type initialState struct {
 	pos     [capWire]int
 }
 
+// wireLayout is how QUIC wrote a frame: the PADDING before it and, for
+// CRYPTO, its varint widths. quic.initial rules start from it, so a tree
+// that changes nothing sends the Initial as QUIC wrote it; initial's own
+// plan doesn't use it.
+type wireLayout struct {
+	pad    int
+	ow, lw uint8
+}
+
 type iframe struct {
 	kind   byte // 0x01 PING, 0x06 CRYPTO, other: copied verbatim
 	off    int  // CRYPTO: stream offset
 	data   []byte
 	ow, lw uint8 // CRYPTO: Offset and Length varint widths; 0 is minimal
-	pad    int   // PADDING bytes a quic.initial rule placed before it
+	pad    int   // quic.initial rules: the PADDING before it
 }
 
 // rewriteInitial returns pkt with its leading client Initial packet
@@ -673,14 +683,16 @@ func (k *initialKeys) seal(dst, hdr []byte, pnLen int, pn uint64, pt []byte) int
 // It returns false for any frame a client Initial shouldn't carry, so an
 // unexpected packet goes out untouched.
 func (s *initialState) parseFrames(pt []byte) (int, bool) {
-	n := 0
+	n, pad := 0, 0
 	for i := 0; i < len(pt); {
 		t := pt[i]
 		start := i
 		i++
 		var fr iframe
+		var ow, lw int
 		switch t {
 		case 0x00:
+			pad++
 			continue
 		case 0x01:
 			fr = iframe{kind: 0x01}
@@ -704,12 +716,12 @@ func (s *initialState) parseFrames(pt []byte) (int, bool) {
 			if !ok {
 				return 0, false
 			}
-			i += m
+			i, ow = i+m, m
 			l, m, ok := readVarint(pt, i)
 			if !ok {
 				return 0, false
 			}
-			i += m
+			i, lw = i+m, m
 			if l > uint64(len(pt)-i) || off+l > maxCryptoOffset {
 				return 0, false
 			}
@@ -733,7 +745,8 @@ func (s *initialState) parseFrames(pt []byte) (int, bool) {
 			return 0, false
 		}
 		s.frames[n] = fr
-		n++
+		s.layout[n] = wireLayout{pad: pad, ow: uint8(ow), lw: uint8(lw)}
+		n, pad = n+1, 0
 	}
 	return n, true
 }
@@ -1070,7 +1083,7 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 	pieces := crypto
 	if full {
 		var ok bool
-		if pieces, ok = s.split(c.pieces, c.splitSNI, crypto, r, seed); !ok {
+		if pieces, ok = s.split(c.pieces, c.splitSNI, false, crypto, r, seed); !ok {
 			return nil, false
 		}
 	}
@@ -1192,7 +1205,7 @@ func (s *initialState) decoyFrame(i int, d *decoyCfg, r *prng, seed uint64) ifra
 
 // split cuts the CRYPTO frames into at least the drawn number of pieces.
 // It fails when the data has too few cut positions to get there.
-func (s *initialState) split(pieces *dist, splitSNI bool, crypto []iframe, r *prng, seed uint64) ([]iframe, bool) {
+func (s *initialState) split(pieces *dist, splitSNI, skipBoundary bool, crypto []iframe, r *prng, seed uint64) ([]iframe, bool) {
 	if pieces == nil || len(crypto) == 0 {
 		return crypto, true
 	}
@@ -1211,9 +1224,10 @@ func (s *initialState) split(pieces *dist, splitSNI bool, crypto []iframe, r *pr
 	if splitSNI {
 		if lo, hi, ok := s.findSNI(crypto); ok && hi-lo >= 2 {
 			// findSNI accepts a name across two frames that sit next to
-			// each other in the stream. A cut on their boundary would make
-			// an empty frame; the name is already cut there.
-			if cut := lo + 1 + int(r.Uint64()%uint64(hi-lo-1)); !boundary(crypto, cut) {
+			// each other in the stream. A cut on their boundary makes an
+			// empty frame; the name is already cut there, so rules skip it.
+			// initial keeps it, so its specs keep sending the same bytes.
+			if cut := lo + 1 + int(r.Uint64()%uint64(hi-lo-1)); !skipBoundary || !boundary(crypto, cut) {
 				cuts = append(cuts, cut)
 			}
 		}

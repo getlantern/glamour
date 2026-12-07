@@ -209,6 +209,13 @@ func (f *flow) ruleInitial(out *Batch, pkt []byte) []byte {
 		return pkt
 	}
 	items := s.items[:copy(s.items[:], s.frames[:o.nf])]
+	for i := range items {
+		l := &s.layout[i]
+		items[i].pad = l.pad
+		if items[i].kind == 0x06 {
+			items[i].ow, items[i].lw = l.ow, l.lw
+		}
+	}
 	if items, ok = s.runList(r.do, items, f.rng, f.peer.seed); !ok {
 		return pkt
 	}
@@ -319,7 +326,11 @@ func (s *initialState) splitItems(st *step, items []iframe, r *prng, seed uint64
 			crypto = append(crypto, it)
 		}
 	}
-	pieces, ok := s.split(st.count, st.sni, crypto, r, seed)
+	if len(crypto) == 0 {
+		// Nothing to cut into pieces: the tree can't be built as drawn.
+		return nil, false
+	}
+	pieces, ok := s.split(st.count, st.sni, true, crypto, r, seed)
 	if !ok {
 		return nil, false
 	}

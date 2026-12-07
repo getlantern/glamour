@@ -393,6 +393,64 @@ func TestInitialRuleSplitEmptyFrame(t *testing.T) {
 	}
 }
 
+// Rules start from the Initial as QUIC wrote it: a tree that changes
+// nothing sends the same bytes, PADDING placement and varint widths
+// included, and a split's pieces keep their frame's widths.
+func TestInitialRuleKeepsQUICLayout(t *testing.T) {
+	ch := testClientHello(300)
+	wide := appendVarintWidth([]byte{0x06}, 0, 4)
+	wide = appendVarintWidth(wide, len(ch), 4)
+	wide = append(wide, ch...)
+	frames := append(make([]byte, 20), wide...) // 20 PADDING bytes first
+	pkt := buildInitial(t, quicVersion1, frames, 1252)
+	for _, do := range []string{
+		`[]`,
+		`[{"reorder":{"field":"frames","order":"keep"}}]`,
+		`[{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"reorder":{"field":"crypto","order":"reverse"}}]}]}]`,
+	} {
+		if got := encodeOne(t, clientFlow(t, iniSpec(iniRule("", do)), 1), pkt); !bytes.Equal(got, pkt) {
+			t.Errorf("%s changed the Initial", do)
+		}
+	}
+	got, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, iniSpec(iniRule("", `[{"split":{"field":"crypto","pieces":3}}]`)), 1), pkt)))
+	if len(got) != 3 || got[0].pad != 20 {
+		t.Fatalf("%d frames, %d PADDING bytes first", len(got), got[0].pad)
+	}
+	for _, f := range got {
+		if f.ow != 4 || f.lw != 4 {
+			t.Fatalf("a piece has widths %d/%d, not its frame's 4/4", f.ow, f.lw)
+		}
+	}
+}
+
+// split needs CRYPTO data: on an Initial with none, the whole tree is left
+// out, PING and all.
+func TestInitialRuleSplitNeedsCrypto(t *testing.T) {
+	pkt := buildInitial(t, quicVersion1, []byte{0x01}, 1252)
+	spec := iniSpec(iniRule("", `[{"insert":{"frame":"ping","at":"start"}},{"split":{"field":"crypto","pieces":3}}]`))
+	if got := encodeOne(t, clientFlow(t, spec, 1), pkt); !bytes.Equal(got, pkt) {
+		t.Fatal("a tree whose split had no CRYPTO data still applied")
+	}
+}
+
+// initial's split_sni keeps its bytes when the name is already cut between
+// two frames: a cut on their boundary still adds an empty frame there, as
+// before rules existed. Only rules skip it.
+func TestInitialSplitSNIBoundaryUnchanged(t *testing.T) {
+	ch := testClientHello(300)
+	at := bytes.Index(ch, []byte(testSNI)) + len(testSNI)/2
+	pkt := buildInitial(t, quicVersion1, append(cryptoFrame(0, ch[:at]), cryptoFrame(at, ch[at:])...), 1252)
+	const spec = `{"shaping": 1, "initial": {"crypto": {"pieces": 2, "split_sni": true}}}`
+	for seed := byte(0); seed < 255; seed++ {
+		for _, f := range openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec, seed), pkt)) {
+			if f.kind == 0x06 && len(f.data) == 0 {
+				return
+			}
+		}
+	}
+	t.Fatal("initial's split_sni no longer cuts on the boundary: its bytes changed")
+}
+
 func TestInitialRuleChoose(t *testing.T) {
 	spec := iniSpec(iniRule("", `[{"choose":[
 		{"weight":1,"do":[{"split":{"field":"crypto","pieces":2}}]},
