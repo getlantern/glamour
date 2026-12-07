@@ -1037,3 +1037,275 @@ func TestInitialFallbackKeepsDraws(t *testing.T) {
 		}
 	}
 }
+
+// openPlain decrypts a client Initial and returns its plaintext payload.
+func openPlain(t testing.TB, version uint32, d []byte) []byte {
+	t.Helper()
+	h, ok := parseInitialHeader(d)
+	if !ok {
+		t.Fatal("unparseable Initial")
+	}
+	k, _ := newInitialKeys(version, testDCID)
+	cp := append([]byte(nil), d...)
+	pt, _, ok := k.open(cp, h, make([]byte, capWire))
+	if !ok {
+		t.Fatal("Initial does not decrypt")
+	}
+	return append([]byte(nil), pt...)
+}
+
+// wireFrame is one frame of a plaintext payload as it sits on the wire.
+type wireFrame struct {
+	pad    int // PADDING bytes before it
+	kind   byte
+	ow, lw int // CRYPTO: Offset and Length varint widths
+	off    int
+	data   []byte
+}
+
+// layout walks a plaintext payload and returns its frames with the PADDING
+// before each, plus the trailing PADDING. It knows the frame kinds the
+// tests build: PING, ACK without ECN, and CRYPTO.
+func layout(t testing.TB, pt []byte) ([]wireFrame, int) {
+	t.Helper()
+	var out []wireFrame
+	pad := 0
+	for i := 0; i < len(pt); {
+		if pt[i] == 0 {
+			pad++
+			i++
+			continue
+		}
+		f := wireFrame{pad: pad, kind: pt[i]}
+		pad = 0
+		start := i
+		i++
+		switch f.kind {
+		case 0x01:
+		case 0x02:
+			cnt, ok := ackRangeCount(pt, i)
+			if !ok {
+				t.Fatal("bad ACK")
+			}
+			if i, ok = skipVarints(pt, i, 4+2*int(cnt)); !ok {
+				t.Fatal("bad ACK")
+			}
+		case 0x06:
+			off, m, ok := readVarint(pt, i)
+			if !ok {
+				t.Fatal("bad CRYPTO offset")
+			}
+			f.off, f.ow = int(off), m
+			i += m
+			l, m, ok := readVarint(pt, i)
+			if !ok || int(l) > len(pt)-i-m {
+				t.Fatal("bad CRYPTO length")
+			}
+			f.lw = m
+			i += m
+			f.data = pt[i : i+int(l)]
+			i += int(l)
+		default:
+			t.Fatalf("unexpected frame %#x at %d", f.kind, start)
+		}
+		out = append(out, f)
+	}
+	return out, pad
+}
+
+func TestInitialPaddingLayout(t *testing.T) {
+	const spec = `{"shaping": 1, "initial": {"crypto": {"pieces": 3}, "padding": {"lead": {"uniform": [100, 200]}, "between": {"uniform": [5, 40]}}}}`
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Class() != ClientOnly {
+		t.Fatalf("class %v: placing PADDING must stay client_only", p.Class())
+	}
+	ch := testClientHello(300)
+	for _, version := range []uint32{quicVersion1, quicVersion2} {
+		for seed := byte(0); seed < 32; seed++ {
+			pkt := buildInitial(t, version, cryptoFrame(0, ch), 1252)
+			got := encodeOne(t, clientFlow(t, spec, seed), pkt)
+			if len(got) != len(pkt) {
+				t.Fatalf("length %d, want %d", len(got), len(pkt))
+			}
+			frames, _ := layout(t, openPlain(t, version, got))
+			if len(frames) != 3 {
+				t.Fatalf("%d frames, want 3", len(frames))
+			}
+			if lead := frames[0].pad; lead < 100 || lead > 200 {
+				t.Fatalf("seed %d: %d PADDING bytes first, want 100–200", seed, lead)
+			}
+			for _, f := range frames[1:] {
+				if f.pad < 5 || f.pad > 40 {
+					t.Fatalf("seed %d: %d PADDING bytes between frames, want 5–40", seed, f.pad)
+				}
+			}
+			if !bytes.Equal(stream(t, openInitial(t, version, got)), ch) {
+				t.Fatal("CRYPTO stream changed")
+			}
+		}
+	}
+}
+
+// A PADDING draw bigger than the room is trimmed to it, never stopping the
+// rewrite.
+func TestInitialPaddingTooBig(t *testing.T) {
+	const spec = `{"shaping": 1, "initial": {"padding": {"lead": 1024}}}`
+	ch := testClientHello(300)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
+	// A draw bigger than the room is trimmed to it, all of it before the
+	// first frame. This packet is past 1232 bytes, so the room is only the
+	// packet's own PADDING.
+	got := encodeOne(t, clientFlow(t, spec, 1), pkt)
+	frames, trailing := layout(t, openPlain(t, quicVersion1, got))
+	if len(got) != len(pkt) || trailing != 0 || frames[0].pad == 0 {
+		t.Fatalf("%d bytes (sent %d), lead %d, trailing %d: want the lead trimmed to fill the packet", len(got), len(pkt), frames[0].pad, trailing)
+	}
+	if !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
+		t.Fatal("CRYPTO stream changed")
+	}
+	// A packet QUIC filled with CRYPTO data has no PADDING of its own: the
+	// lead then spends the whole 32-byte reserve.
+	full := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
+	got = encodeOne(t, clientFlow(t, spec, 1), full)
+	if frames, trailing := layout(t, openPlain(t, quicVersion1, got)); frames[0].pad != capInitialGrowth || trailing != 0 || len(got) != len(full)+capInitialGrowth {
+		t.Fatalf("lead %d, trailing %d, %d bytes from %d: want the %d-byte reserve placed first", frames[0].pad, trailing, len(got), len(full), capInitialGrowth)
+	}
+	// The same spec fits a packet with more PADDING than it places.
+	const small = `{"shaping": 1, "initial": {"padding": {"lead": 400}}}`
+	got = encodeOne(t, clientFlow(t, small, 1), pkt)
+	if frames, _ := layout(t, openPlain(t, quicVersion1, got)); frames[0].pad != 400 {
+		t.Fatalf("%d PADDING bytes first, want 400", frames[0].pad)
+	}
+}
+
+// QUIC may cut a ClientHello into more CRYPTO frames than the growth bound
+// counts, with no PADDING left (quic-go scrambles by default): widths then
+// go to the earliest frames while the room lasts, and the rewrite still
+// happens.
+func TestInitialVarintWidthsManyFrames(t *testing.T) {
+	const spec = `{"shaping": 1, "initial": {"crypto": {"offset_width": 8, "length_width": 8}}}`
+	ch := testClientHello(1000)
+	var frames []byte
+	for off := 0; off < len(ch); off += 125 {
+		frames = append(frames, cryptoFrame(off, ch[off:min(off+125, len(ch))])...)
+	}
+	pkt := buildInitial(t, quicVersion1, frames, 0)
+	got := encodeOne(t, clientFlow(t, spec, 1), pkt)
+	if bytes.Equal(got, pkt) {
+		t.Fatal("a packet with no PADDING and 9 CRYPTO frames went out unrewritten")
+	}
+	wf, _ := layout(t, openPlain(t, quicVersion1, got))
+	last := wf[len(wf)-1]
+	if len(wf) < 8 || wf[0].ow != 8 || wf[0].lw != 8 || last.ow == 8 || last.lw == 8 {
+		t.Fatalf("%d frames, first %d/%d, last %d/%d: want the first widened and the last minimal", len(wf), wf[0].ow, wf[0].lw, last.ow, last.lw)
+	}
+	if !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
+		t.Fatal("CRYPTO stream changed")
+	}
+}
+
+func TestInitialVarintWidths(t *testing.T) {
+	const spec = `{"shaping": 1, "initial": {"crypto": {"pieces": 2, "offset_width": 8, "length_width": {"uniform": [3, 4]}}}}`
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Class() != ClientOnly {
+		t.Fatalf("class %v: wide varints must stay client_only", p.Class())
+	}
+	ch := testClientHello(300)
+	for seed := byte(0); seed < 16; seed++ {
+		pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
+		got := encodeOne(t, clientFlow(t, spec, seed), pkt)
+		frames, _ := layout(t, openPlain(t, quicVersion1, got))
+		for _, f := range frames {
+			if f.kind == 0x06 && (f.ow != 8 || f.lw != 4) {
+				t.Fatalf("CRYPTO varints of %d and %d bytes, want 8 and 4 (3 rounds up)", f.ow, f.lw)
+			}
+		}
+		if !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
+			t.Fatal("CRYPTO stream changed")
+		}
+	}
+	// A width narrower than the value needs is widened: a 300-byte length
+	// takes 2 bytes even when 1 is drawn.
+	const narrow = `{"shaping": 1, "initial": {"crypto": {"length_width": 1}}}`
+	got := encodeOne(t, clientFlow(t, narrow, 1), buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252))
+	if frames, _ := layout(t, openPlain(t, quicVersion1, got)); frames[0].lw != 2 {
+		t.Fatalf("length varint of %d bytes, want 2", frames[0].lw)
+	}
+}
+
+func TestInitialLayoutCompile(t *testing.T) {
+	for name, js := range map[string]string{
+		"width 0":        `{"crypto": {"offset_width": 0}}`,
+		"width 9":        `{"crypto": {"length_width": 9}}`,
+		"padding 1025":   `{"padding": {"lead": 1025}}`,
+		"negative gap":   `{"padding": {"between": {"uniform": [-1, 4]}}}`,
+		"empty padding":  `{"padding": {}}`,
+		"wide past grow": `{"crypto": {"pieces": 4, "offset_width": 8, "length_width": 8}}`,
+	} {
+		if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": `+js+`}`), CompileOptions{}); err == nil {
+			t.Errorf("%s: compiled", name)
+		}
+	}
+	// Widths alone are an operation; so is padding alone.
+	for _, js := range []string{`{"crypto": {"offset_width": 2}}`, `{"padding": {"between": 8}}`} {
+		if _, err := CompileJSON([]byte(`{"shaping": 1, "initial": `+js+`}`), CompileOptions{}); err != nil {
+			t.Errorf("%s: %v", js, err)
+		}
+	}
+	// Widths reserve the whole cap: QUIC may cut the ClientHello into more
+	// CRYPTO frames than the bound counts, and each one widens.
+	p, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 2, "offset_width": 2, "length_width": 2}}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := p.initialGrowth(); g != capInitialGrowth {
+		t.Fatalf("growth %d, want %d", g, capInitialGrowth)
+	}
+	// Placed PADDING reserves the whole cap, since a first Initial full of
+	// CRYPTO data has no PADDING of its own; its draws are trimmed to fit.
+	q, _ := CompileJSON([]byte(`{"shaping": 1, "initial": {"padding": {"lead": 1000}}}`), CompileOptions{})
+	if g := q.initialGrowth(); g != capInitialGrowth {
+		t.Fatalf("padding alone reserves %d bytes, want %d", g, capInitialGrowth)
+	}
+}
+
+func TestInitialLayoutExplain(t *testing.T) {
+	p, _ := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"offset_width": 2, "length_width": 4}, "padding": {"lead": 64, "between": {"uniform": [0, 8]}}}}`), CompileOptions{})
+	e := p.Explain()
+	for _, want := range []string{"CRYPTO offsets as 2-byte varints", "CRYPTO lengths as 4-byte varints", "64 PADDING bytes first", "PADDING bytes between frames"} {
+		if !strings.Contains(e, want) {
+			t.Errorf("Explain lacks %q:\n%s", want, e)
+		}
+	}
+}
+
+// Placed PADDING in front of an engine spec's frames: the normalizer still
+// strips the fake ACK and decoy and keeps the stream.
+func TestInitialPaddingWithEngine(t *testing.T) {
+	const spec = `{"shaping": 1, "initial": {"padding": {"lead": 64, "between": 10}, "ack": {"largest": 70000}, "decoy": [{"offset": 9000, "size": 8}]}}`
+	ch := testClientHello(300)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
+	got := append([]byte(nil), encodeOne(t, clientFlow(t, spec, 3), pkt)...)
+	frames, _ := layout(t, openPlain(t, quicVersion1, got))
+	if frames[0].pad != 64 || frames[0].kind != 0x02 {
+		t.Fatalf("first frame %#x after %d PADDING bytes, want the ACK after 64", frames[0].kind, frames[0].pad)
+	}
+	var s initialState
+	if !s.normalize(got) {
+		t.Fatal("normalizer changed nothing")
+	}
+	for _, f := range openInitial(t, quicVersion1, got) {
+		if f.kind == 0x02 || (f.kind == 0x06 && f.off >= decoyOffsetMin) {
+			t.Fatalf("frame %#x at %d survived normalization", f.kind, f.off)
+		}
+	}
+	if !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
+		t.Fatal("CRYPTO stream changed")
+	}
+}

@@ -4,6 +4,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"net"
+	"slices"
 	"strings"
 	"time"
 )
@@ -53,8 +56,11 @@ type TransportSpec struct {
 type TLSSpec struct {
 	// SNI transforms the server name the track dials with: "keep" (the
 	// default), "punycode_hex" (CircumVolve's xn-- plus the hex of the
-	// name's ASCII bytes, which no keyword blocklist matches) or "none"
-	// (no server_name extension). Anything but "keep" means the client must
+	// name's ASCII bytes, which no keyword blocklist matches),
+	// "punycode_keyword" (the evolved variant: each label but the last
+	// keeps its text inside a fake punycode label, so cloudflare.com
+	// becomes xn--cloudflare-xxxx.com and no longer matches a blocklist
+	// suffix) or "none" (no server_name extension). Anything but "keep" means the client must
 	// verify the server by a pinned certificate (Transport.RequirePin).
 	SNI string `json:"sni,omitempty"`
 }
@@ -127,7 +133,11 @@ const (
 	SNIKeep SNIMode = iota
 	SNIPunycodeHex
 	SNINone
+	SNIPunycodeKeyword
 )
+
+// sniModes names the modes, indexed by SNIMode.
+var sniModes = []string{"keep", "punycode_hex", "none", "punycode_keyword"}
 
 // maxLabelHex is the hex that fits one DNS label after the "xn--" prefix.
 const maxLabelHex = 63 - len("xn--")
@@ -136,8 +146,8 @@ const maxLabelHex = 63 - len("xn--")
 const maxHostname = 253
 
 // ServerName returns the name the client's ClientHello carries for a track
-// that dials name: name itself, "" for no SNI, or the punycode-hex form.
-// That form is "xn--" followed by the hex of name's bytes (CircumVolve,
+// that dials name: name itself, "" for no SNI, the punycode-keyword form
+// (see punycodeKeyword) or the punycode-hex form. The hex form is "xn--" followed by the hex of name's bytes (CircumVolve,
 // CCS 2026: cloudflare.com becomes xn--636c6f7564666c6172652e636f6d). A
 // name longer than 29 bytes doesn't fit one 63-byte label, so its hex is
 // split across labels of at most 59 hex digits, each with its own prefix.
@@ -160,8 +170,62 @@ func (t Transport) ServerName(name string) string {
 			return out
 		}
 		return ""
+	case SNIPunycodeKeyword:
+		return punycodeKeyword(name)
 	}
 	return name
+}
+
+// punycodeKeyword rewrites each label of name but the last (the TLD) as
+// "xn--" + label + "-" + four base-36 characters, the shape of CircumVolve's
+// evolved SNI (xn--cloudflare-9z0a.com). The suffix is a hash of the
+// label, so a name always maps to the same SNI. It isn't valid punycode,
+// which no endpoint checks. A label that already starts with "xn--" stays
+// as it is. A name it would leave unchanged (every label but the TLD
+// already punycode), an IP literal, or a result past a DNS limit gets no
+// SNI, never the real name. A trailing dot is dropped.
+func punycodeKeyword(name string) string {
+	name = strings.TrimSuffix(name, ".")
+	ip, _, _ := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(name, "["), "]"), "%")
+	if name == "" || net.ParseIP(ip) != nil {
+		return "" // no hostname to transform; crypto/tls sends no SNI for an IP
+	}
+	labels := strings.Split(name, ".")
+	if slices.Contains(labels, "") {
+		return "" // not a hostname
+	}
+	last := len(labels) - 1
+	if last == 0 {
+		last = 1 // a single label has no TLD to keep
+	}
+	for i := range labels[:last] {
+		l := labels[i]
+		if strings.HasPrefix(strings.ToLower(l), "xn--") {
+			continue
+		}
+		h := fnv.New32a()
+		h.Write([]byte(strings.ToLower(l)))
+		v := h.Sum32()
+		var suf [4]byte
+		for j := range suf {
+			suf[j] = "abcdefghijklmnopqrstuvwxyz0123456789"[v%36]
+			v /= 36
+		}
+		l = "xn--" + l + "-" + string(suf[:])
+		if len(l) > 63 {
+			return ""
+		}
+		labels[i] = l
+	}
+	for _, l := range labels {
+		if len(l) > 63 {
+			return "" // every label, kept or rewritten, must be a valid DNS label
+		}
+	}
+	if out := strings.Join(labels, "."); len(out) <= maxHostname && !strings.EqualFold(out, name) {
+		return out
+	}
+	return ""
 }
 
 // RequirePin reports whether the client must verify the server by a pinned
@@ -347,8 +411,10 @@ func (p *Program) compileTransport(t *TransportSpec) error {
 			out.SNI = SNIPunycodeHex
 		case "none":
 			out.SNI = SNINone
+		case "punycode_keyword":
+			out.SNI = SNIPunycodeKeyword
 		default:
-			errs = append(errs, fmt.Errorf("tls.sni must be keep, punycode_hex or none, not %q", tl.SNI))
+			errs = append(errs, fmt.Errorf("tls.sni must be keep, punycode_hex, punycode_keyword or none, not %q", tl.SNI))
 		}
 	}
 	if r := t.ClientPorts; r != nil {

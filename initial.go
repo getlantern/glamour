@@ -20,6 +20,9 @@ type InitialSpec struct {
 	Crypto *InitialCryptoSpec `json:"crypto,omitempty"`
 	// Ping is how many PING frames to insert among the packet's frames.
 	Ping *Dist `json:"ping,omitempty"`
+	// Padding places some of the packet's PADDING among its frames instead
+	// of all of it at the end.
+	Padding *InitialPaddingSpec `json:"padding,omitempty"`
 
 	// Header, ACK and Decoy make the spec engine class: a stock QUIC
 	// server closes the connection on each, so the server runs the spec to
@@ -68,6 +71,21 @@ type DecoyHelloSpec struct {
 	SNI string `json:"sni"`
 }
 
+// InitialPaddingSpec says where PADDING goes. Bytes not placed stay at the
+// end of the packet. Placed PADDING spends the PADDING QUIC wrote plus
+// whatever of the reserved growth the other operations leave, and a spec
+// with placed PADDING reserves the full cap. Draws are filled earliest frame
+// first, and those that don't fit that room are trimmed, down to zero for
+// the latest gaps, so the frames are always exact and the PADDING before
+// them may be shorter than drawn.
+type InitialPaddingSpec struct {
+	// Lead is how many PADDING bytes go before the first frame, 0–1024.
+	Lead *Dist `json:"lead,omitempty"`
+	// Between is how many PADDING bytes go before each later frame, drawn
+	// for each gap, 0–1024.
+	Between *Dist `json:"between,omitempty"`
+}
+
 // InitialCryptoSpec says how the CRYPTO data of an Initial is carried.
 type InitialCryptoSpec struct {
 	// Pieces is how many CRYPTO frames the packet's CRYPTO data is cut into.
@@ -78,6 +96,16 @@ type InitialCryptoSpec struct {
 	// Order is the order the CRYPTO frames go out in: keep (default),
 	// reverse or shuffle.
 	Order string `json:"order,omitempty"`
+	// OffsetWidth and LengthWidth are the byte widths of every CRYPTO
+	// frame's Offset and Length varints, drawn per frame: 1, 2, 4 or 8. A
+	// draw in between rounds up, and a value that needs more bytes gets
+	// them. Wider than needed is valid QUIC (RFC 9000 §16). Frame types
+	// always stay minimal (§12.4). Widths go to the earliest frames while
+	// the room lasts: when QUIC cut the ClientHello into more frames than
+	// fit, later ones keep minimal varints. The engine fallback drops
+	// widths entirely.
+	OffsetWidth *Dist `json:"offset_width,omitempty"`
+	LengthWidth *Dist `json:"length_width,omitempty"`
 }
 
 const (
@@ -94,6 +122,7 @@ const (
 	capInitialFrames  = 32
 	capInitialDecoys  = 2
 	capDecoySize      = 1024
+	capInitialPad     = 1024
 	// Bounds that let the server's normalizer tell the engine operations
 	// from real frames without any state: no Initial packet number space
 	// reaches 65536 packets, and no ClientHello reaches 8192 bytes.
@@ -115,8 +144,13 @@ type initialCfg struct {
 	splitSNI  bool
 	order     uint8
 	ping      *dist
-	growth    int // what QUIC is asked to leave room for, at most capInitialGrowth
-	maxGrowth int // the most a rewrite can add; above growth only for engine specs, from PADDING
+	padLead   *dist
+	padGap    *dist
+	offWidth  *dist // nil: minimal Offset varints
+	lenWidth  *dist // nil: minimal Length varints
+	frameHdr  int   // the largest CRYPTO frame header these widths allow
+	growth    int   // what QUIC is asked to leave room for, at most capInitialGrowth
+	maxGrowth int   // the most a rewrite can add; above growth only for engine specs, from PADDING
 
 	reserved   byte // 0 or the reserved-bits value
 	ackLargest *dist
@@ -142,10 +176,10 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		// would come on top of the growth the IPv6 budget reserves.
 		return errors.New("initial: can't be combined with framing stages, which hide the Initial from the censor anyway")
 	}
-	if s.Crypto == nil && s.Ping == nil && s.Header == nil && s.ACK == nil && len(s.Decoy) == 0 {
+	if s.Crypto == nil && s.Ping == nil && s.Padding == nil && s.Header == nil && s.ACK == nil && len(s.Decoy) == 0 {
 		return errors.New("initial: no operations")
 	}
-	c := &initialCfg{}
+	c := &initialCfg{frameHdr: maxCryptoFrameHdr}
 	maxPieces, maxPings := int64(1), int64(0)
 	if cs := s.Crypto; cs != nil {
 		if cs.Pieces != nil {
@@ -172,8 +206,38 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		default:
 			return fmt.Errorf("initial.crypto.order: unknown value %q", cs.Order)
 		}
-		if c.pieces == nil && c.order == orderKeep && !c.splitSNI {
+		var err error
+		if c.offWidth, err = compileWidth(cs.OffsetWidth, "initial.crypto.offset_width", nextID); err != nil {
+			return err
+		}
+		if c.lenWidth, err = compileWidth(cs.LengthWidth, "initial.crypto.length_width", nextID); err != nil {
+			return err
+		}
+		c.frameHdr = 1 + max(2, maxWidth(c.offWidth)) + max(2, maxWidth(c.lenWidth))
+		if c.pieces == nil && c.order == orderKeep && !c.splitSNI && c.offWidth == nil && c.lenWidth == nil {
 			return errors.New("initial.crypto: no operations")
+		}
+	}
+	if ps := s.Padding; ps != nil {
+		if ps.Lead == nil && ps.Between == nil {
+			return errors.New("initial.padding: needs lead or between")
+		}
+		for _, f := range []struct {
+			d    *Dist
+			what string
+			out  **dist
+		}{{ps.Lead, "initial.padding.lead", &c.padLead}, {ps.Between, "initial.padding.between", &c.padGap}} {
+			if f.d == nil {
+				continue
+			}
+			d, err := compileDist(f.d, f.what, nextID(), false)
+			if err != nil {
+				return err
+			}
+			if d.lo < 0 || d.hi > capInitialPad {
+				return fmt.Errorf("%s: values must be 0–%d", f.what, capInitialPad)
+			}
+			*f.out = d
 		}
 	}
 	if s.Ping != nil {
@@ -190,8 +254,24 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 	if err != nil {
 		return err
 	}
-	grow := int(maxPieces-1)*maxCryptoFrameHdr + int(maxPings) + maxEngine
+	// Each extra piece adds a frame header, and decoy headers are counted
+	// in maxEngine, both at the widest the varint widths allow. Wider
+	// varints also grow the CRYPTO frame QUIC wrote, whose header is at
+	// least 3 bytes. Further frames QUIC cut itself get wide varints only
+	// while the room lasts (see rewrite).
+	grow := int(maxPieces-1)*c.frameHdr + int(maxPings) + maxEngine
+	if c.offWidth != nil || c.lenWidth != nil {
+		grow += c.frameHdr - 3
+	}
 	c.growth, c.maxGrowth = min(grow, capInitialGrowth), grow
+	if c.padLead != nil || c.padGap != nil || c.offWidth != nil || c.lenWidth != nil {
+		// Placed PADDING and wider varints take whatever of the reserve
+		// the other operations leave: a first Initial QUIC filled with
+		// CRYPTO data has no PADDING of its own to spend, and QUIC may cut
+		// it into more CRYPTO frames than the bound above counts.
+		c.growth = capInitialGrowth
+		c.maxGrowth = max(grow, c.growth)
+	}
 	switch {
 	case grow > capInitialGrowth && !c.engine:
 		return fmt.Errorf("initial: a rewrite may add %d bytes, over the cap of %d that can be reserved from the Initial (§3.4)", grow, capInitialGrowth)
@@ -199,7 +279,7 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		// A note, not a warning: the engine fallback is the designed answer,
 		// and every client_hello decoy is bigger than the reserve.
 		p.notes = append(p.notes, fmt.Sprintf(
-			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts and PINGs, and goes out unrewritten if the rest still doesn't fit",
+			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts, PINGs, varint widths and PADDING placement, and goes out unrewritten if the rest still doesn't fit",
 			grow, capInitialGrowth))
 	}
 	p.init = c
@@ -290,9 +370,46 @@ func (c *initialCfg) compileEngine(s *InitialSpec, nextID func() int) (int, erro
 		}
 		c.decoys = append(c.decoys, dc)
 		c.engine = true
-		grow += maxCryptoFrameHdr + maxLen
+		grow += c.frameHdr + maxLen
 	}
 	return grow, nil
+}
+
+// compileWidth compiles a varint width distribution: values 1–8 bytes,
+// rounded up to 1, 2, 4 or 8 when drawn.
+func compileWidth(d *Dist, what string, nextID func() int) (*dist, error) {
+	if d == nil {
+		return nil, nil
+	}
+	w, err := compileDist(d, what, nextID(), false)
+	if err != nil {
+		return nil, err
+	}
+	if w.lo < 1 || w.hi > 8 {
+		return nil, fmt.Errorf("%s: values must be 1–8", what)
+	}
+	return w, nil
+}
+
+// maxWidth is the widest varint d can draw, or 1 for nil.
+func maxWidth(d *dist) int {
+	if d == nil {
+		return 1
+	}
+	return roundWidth(int(d.hi))
+}
+
+// roundWidth rounds a byte count up to a varint width: 1, 2, 4 or 8.
+func roundWidth(n int) int {
+	switch {
+	case n <= 1:
+		return 1
+	case n <= 2:
+		return 2
+	case n <= 4:
+		return 4
+	}
+	return 8
 }
 
 func checkHostname(h string) error {
@@ -348,6 +465,8 @@ type initialState struct {
 	hdr    [256]byte
 	frames [capInitialFrames]iframe
 	items  [capInitialFrames]iframe
+	pads   [capInitialFrames]int // PADDING bytes before each item
+	zeros  [capInitialPad]byte
 	crypto [capInitialFrames]iframe
 	pieces [capInitialFrames + capInitialPieces]iframe
 	cuts   [capInitialPieces]int
@@ -358,9 +477,10 @@ type initialState struct {
 }
 
 type iframe struct {
-	kind byte // 0x01 PING, 0x06 CRYPTO, other: copied verbatim
-	off  int  // CRYPTO: stream offset
-	data []byte
+	kind   byte // 0x01 PING, 0x06 CRYPTO, other: copied verbatim
+	off    int  // CRYPTO: stream offset
+	data   []byte
+	ow, lw uint8 // CRYPTO: Offset and Length varint widths; 0 is minimal
 }
 
 // rewriteInitial returns pkt with its leading client Initial packet
@@ -692,9 +812,18 @@ func (fr *iframe) size() int {
 	case 0x01:
 		return 1
 	case 0x06:
-		return 1 + varintLen(fr.off) + varintLen(len(fr.data)) + len(fr.data)
+		return 1 + max(int(fr.ow), varintLen(fr.off)) + max(int(fr.lw), varintLen(len(fr.data))) + len(fr.data)
 	}
 	return len(fr.data)
+}
+
+// appendVarintWidth appends v as a varint of at least w bytes.
+func appendVarintWidth(b []byte, v, w int) []byte {
+	w = max(w, varintLen(v))
+	n := len(b)
+	b = append(b, make([]byte, w)...)
+	putVarintWidth(b[n:], v)
+	return b
 }
 
 func (fr *iframe) appendTo(b []byte) []byte {
@@ -703,8 +832,8 @@ func (fr *iframe) appendTo(b []byte) []byte {
 		return append(b, 0x01)
 	case 0x06:
 		b = append(b, 0x06)
-		b = appendVarint(b, fr.off)
-		b = appendVarint(b, len(fr.data))
+		b = appendVarintWidth(b, fr.off, int(fr.ow))
+		b = appendVarintWidth(b, len(fr.data), int(fr.lw))
 		return append(b, fr.data...)
 	}
 	return append(b, fr.data...)
@@ -769,10 +898,29 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 		for i := range items {
 			need += items[i].size()
 		}
+		// Varint widths are applied earliest frame first while the room
+		// lasts: QUIC may have cut the ClientHello into more CRYPTO frames
+		// than the growth bound counts, so later frames keep minimal
+		// varints rather than stop the rewrite.
+		for i := len(items) - 1; i >= 0 && need > room; i-- {
+			if items[i].kind == 0x06 && (items[i].ow != 0 || items[i].lw != 0) {
+				need -= items[i].size()
+				items[i].ow, items[i].lw = 0, 0
+				need += items[i].size()
+			}
+		}
 		if need <= room {
 			break
 		}
 		ok = false
+	}
+	if ok {
+		// PADDING draws are trimmed to the room the frames leave, earliest
+		// first, so placed PADDING never stops a rewrite.
+		for i := range items {
+			s.pads[i] = min(s.pads[i], room-need)
+			need += s.pads[i]
+		}
 	}
 	if !ok {
 		// Too little PADDING to spare: send the packet as QUIC wrote it.
@@ -784,6 +932,7 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	}
 	np := s.np[:0]
 	for i := range items {
+		np = append(np, s.zeros[:s.pads[i]]...)
 		np = items[i].appendTo(np)
 	}
 	for len(np) < newLen {
@@ -840,6 +989,7 @@ func putVarintWidth(b []byte, v int) {
 // ClientHello's header, past its end and clear of each other, and one that
 // then runs past the crypto stream's cap is left out.
 func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64, full bool) ([]iframe, bool) {
+	clear(s.pads[:])
 	items := s.items[:0]
 	if c.ackLargest != nil {
 		items = append(items, s.fakeACK(c, r, seed))
@@ -921,7 +1071,36 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 			items[at] = iframe{kind: 0x01}
 		}
 	}
-	return append(items, last...), true
+	items = append(items, last...)
+	if !full {
+		return items, true
+	}
+	// Varint widths and PADDING placement are client_only shaping, like
+	// cuts and PINGs, so the engine fallback leaves them out too.
+	if c.offWidth != nil || c.lenWidth != nil {
+		for i := range items {
+			if items[i].kind != 0x06 {
+				continue
+			}
+			if c.offWidth != nil {
+				items[i].ow = uint8(roundWidth(int(c.offWidth.sample(r, seed))))
+			}
+			if c.lenWidth != nil {
+				items[i].lw = uint8(roundWidth(int(c.lenWidth.sample(r, seed))))
+			}
+		}
+	}
+	if c.padLead != nil || c.padGap != nil {
+		for i := range items {
+			switch {
+			case i == 0 && c.padLead != nil:
+				s.pads[i] = int(c.padLead.sample(r, seed))
+			case i > 0 && c.padGap != nil:
+				s.pads[i] = int(c.padGap.sample(r, seed))
+			}
+		}
+	}
+	return items, true
 }
 
 // fakeACK builds an ACK frame for packets the server never sent: Largest

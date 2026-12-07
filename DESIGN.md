@@ -428,9 +428,15 @@ fingerprint are TLS settings (`transport.tls`, below) or need photon.
   "crypto": {
     "pieces": { "uniform": [2, 4] },   // at least this many CRYPTO frames (QUIC's own cuts stay), 1–8
     "split_sni": true,                 // one cut falls inside the server_name, when this packet carries it
-    "order": "shuffle"                 // keep | reverse | shuffle
+    "order": "shuffle",                // keep | reverse | shuffle
+    "offset_width": { "uniform": [1, 4] },  // bytes per CRYPTO Offset varint, 1–8, rounded up to 1, 2, 4 or 8; never below minimal
+    "length_width": 2                       // the same for the Length varint
   },
   "ping": { "uniform": [0, 2] },       // PING frames scattered among the CRYPTO frames, 0–4
+  "padding": {                         // PADDING placed among the frames; the rest stays at the end
+    "lead": { "uniform": [8, 200] },   // bytes before the first frame, 0–1024
+    "between": { "uniform": [0, 40] }  // bytes before each later frame, drawn per gap, 0–1024
+  },
 
   // engine: needs the server-side normalizer below
   "header": { "reserved_bits": 3 },          // the two reserved long-header bits, 1–3
@@ -457,12 +463,23 @@ with JSON-pointer edits.
 that isn't enough (a packet QUIC filled with CRYPTO data, as with a large
 ML-KEM key share), it may grow the packet. The most a rewrite can add is:
 - 5 bytes per extra CRYPTO frame (type, plus 2-byte offset and length
-  varints);
+  varints), or 1 plus both widths when `offset_width` or `length_width`
+  draws wider, plus what QUIC's own CRYPTO frame header gains over its
+  minimal 3 bytes;
 - 1 byte per PING;
 - 16 bytes for a fake ACK;
-- 5 bytes plus the content for each decoy.
+- 5 bytes plus the content for each decoy, or 1 plus both widths plus the
+  content when the varints are widened.
 
-Up to 32 bytes of that (the *growth*) is reserved. `QUICHints` subtracts it
+Up to 32 bytes of that (the *growth*) is reserved. A spec with `padding`
+or varint widths reserves the full 32. Placed PADDING spends whatever room
+the frames leave, QUIC's PADDING plus the rest of the reserve: draws are
+filled earliest frame first, and later gaps are trimmed, down to zero, so
+the frames are always exact and the PADDING may be shorter than drawn.
+Varint widths count one QUIC CRYPTO frame in the bound, but QUIC may cut
+the ClientHello into several (quic-go does by default): widths are applied
+earliest frame first while the room lasts, and later frames keep minimal
+varints. `QUICHints` subtracts it
 from the initial packet size (§6), so a grown Initial still fits 1232 bytes.
 A `client_only` spec that may add more doesn't compile. An `engine` spec
 compiles with a note: the excess must come from PADDING, and the fallback
@@ -471,7 +488,8 @@ spec the limit binds before the per-field ranges do: `pieces` 8 alone needs
 35 bytes, so its most is 7 pieces with up to 2 PINGs, or 6 with up to 4.
 
 When the full plan doesn't fit and the spec has `engine` operations, the
-rewrite tries again without the extra CRYPTO cuts and PINGs, keeping the
+rewrite tries again without the extra CRYPTO cuts, PINGs, varint widths
+and PADDING placement, keeping the
 engine operations. That second shape sends the CRYPTO frames as QUIC cut them
 (still reordered), so a `split_sni` cut is lost with it. If it doesn't fit
 either, or the spec is `client_only`, the packet goes out as QUIC wrote it. A decoy ClientHello (about
@@ -495,9 +513,11 @@ when:
 - the CRYPTO data has too few cut positions for the drawn `pieces`;
 - there isn't enough room.
 
-Apart from that engine fallback, which drops the cuts and PINGs entirely, it
-never applies a weaker rewrite than was drawn: fewer pieces or PINGs than
-drawn would be a different, unplanned shape.
+Apart from that engine fallback, which drops the cuts, PINGs, varint widths
+and PADDING placement entirely, it never applies a weaker rewrite than was
+drawn: fewer pieces or PINGs than drawn would be a different, unplanned
+shape. PADDING and varint widths are the exceptions, trimmed to fit as
+above, since they only move or widen the frames.
 
 Censors look at the first Initial, and those are the ones that always
 qualify. Coalesced packets after the Initial are copied byte for byte.
@@ -571,6 +591,14 @@ applies the QUIC knobs.
     one 63-byte label, so its hex is split across labels, each with its own
     `xn--`. A name over 117 bytes would come out past the 253-byte DNS
     limit, so it gets no SNI instead, never the real name;
+  - `punycode_keyword` keeps the name readable, the shape of CircumVolve's
+    evolved SNI: each label but the last becomes `xn--`, the label, `-` and
+    four base-36 characters hashed from it (`cloudflare.com` becomes
+    `xn--cloudflare-` plus the four, then `.com`). It isn't valid punycode,
+    which no endpoint checks. A label already starting `xn--` stays, and a
+    trailing dot is dropped. An IP literal, an empty name, a name it would
+    leave unchanged or a result past a DNS limit gets no SNI, never the
+    real name;
   - `none` sends no server_name extension, the real half of "dual
     ClientHello".
 - Anything but `keep` sets `Transport.RequirePin`. The server's certificate

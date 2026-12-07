@@ -31,8 +31,8 @@ Specs can also carry every hysteria2 and QUIC knob (windows, idle timeout,
 keepalive, initial packet size, Brutal rates, BBR profile, hop interval,
 Chrome parrot, QUIC versions, client source ports, an SNI transform) in a
 `transport` section (§3.3), so tuning a track needs no client release. The
-SNI transform (`tls.sni`: `punycode_hex` or `none`) is applied with
-`Transport.ServerName`, and whenever it changes the name,
+SNI transform (`tls.sni`: `punycode_hex`, `punycode_keyword` or `none`) is
+applied with `Transport.ServerName`, and whenever it changes the name,
 `Transport.RequirePin` tells the client to verify the server by a pinned
 certificate and refuse to dial without one. §4.7 summarises what the
 GFW and Russia's TSPU measurably do to QUIC, and which specs and knobs evade
@@ -102,8 +102,12 @@ library, `x/crypto` and `x/sys`. It checks:
   server, which rejects each one, and against the same server behind
   glamour's inbound, which normalizes the Initials and completes every
   handshake.
-- `tls.sni` `none` and `punycode_hex` against a quic-go server with a known
-  certificate: the real name never appears in the first Initial (a control
+- `initial` PADDING placement and widened CRYPTO varints against a stock
+  quic-go server for QUIC v1 and v2, with quic-go's ClientHello scrambling
+  on (its default: many CRYPTO frames, no PADDING) and off: every first
+  Initial is rewritten and every handshake and echo completes.
+- `tls.sni` `none`, `punycode_hex` and `punycode_keyword` against a quic-go
+  server with a known certificate: the real name never appears in the first Initial (a control
   dial with the real name shows it there), a correct SPKI pin connects and a
   wrong one fails.
 - Preludes against a stock hysteria2 server: junk draws no reply, and the

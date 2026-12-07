@@ -113,6 +113,18 @@ func (p *Program) Explain() string {
 		if c.ping != nil {
 			fmt.Fprintf(&b, ", %s PINGs", distString(c.ping))
 		}
+		if c.offWidth != nil {
+			fmt.Fprintf(&b, ", CRYPTO offsets as %s-byte varints (rounded up to 1, 2, 4 or 8)", distString(c.offWidth))
+		}
+		if c.lenWidth != nil {
+			fmt.Fprintf(&b, ", CRYPTO lengths as %s-byte varints (rounded up to 1, 2, 4 or 8)", distString(c.lenWidth))
+		}
+		if c.padLead != nil {
+			fmt.Fprintf(&b, ", %s PADDING bytes first", distString(c.padLead))
+		}
+		if c.padGap != nil {
+			fmt.Fprintf(&b, ", %s PADDING bytes between frames", distString(c.padGap))
+		}
 		if c.reserved != 0 {
 			fmt.Fprintf(&b, ", reserved bits %d", c.reserved)
 		}
@@ -260,7 +272,7 @@ func transportString(t Transport) string {
 		add("bbr=%s", t.BBRProfile)
 	}
 	if t.SNI != SNIKeep {
-		add("sni=%s (pinned certificate)", []string{"keep", "punycode_hex", "none"}[t.SNI])
+		add("sni=%s (pinned certificate)", sniModes[t.SNI])
 	}
 	if t.HopInterval != 0 {
 		add("hop=%s", t.HopInterval)
