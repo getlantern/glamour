@@ -91,6 +91,19 @@ func TestRulesCompileRejects(t *testing.T) {
 	if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
 		t.Error("a periodic prelude and a timer rule over 200 ms together compiled")
 	}
+	// A write can wait out a periodic prelude's tick, then its own gaps.
+	js = `{"shaping":1,"prelude":[{"when":{"periodic_ms":2000,"while_active_ms":5000},"count":2,"gap_ms":75,"size":10,"content":{"random":{}}}],
+		"rules":[{"on":{` + dgOut + `},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]}`
+	if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+		t.Error("a periodic prelude's tick and a write over 200 ms together compiled")
+	}
+	// Within the budget, both kinds compile.
+	js = `{"shaping":1,"prelude":[{"when":{"periodic_ms":2000,"while_active_ms":5000},"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}],
+		"rules":[{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":1,"gap_ms":40,"size":10,"content":{"random":{}}}}]},
+		{"on":{` + dgOut + `},"do":[{"inject":{"count":1,"gap_ms":60,"size":10,"content":{"random":{}}}}]}]}`
+	if _, err := CompileJSON([]byte(js), CompileOptions{}); err != nil {
+		t.Errorf("200 ms in all compiled with an error: %v", err)
+	}
 	// A write can wait for a tick, then block for its own gaps.
 	js = `{"shaping":1,"rules":[{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}}]},
 		{"on":{` + dgOut + `},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]}`

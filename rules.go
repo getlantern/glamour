@@ -79,44 +79,33 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 		}
 		p.rules = append(p.rules, r)
 	}
-	// One unit is one write, and at most one rule fires on it, so a write
-	// blocks for the preludes' gaps plus the costliest rule's.
-	var preWrite, worst int64
+	// §5 allows 200 ms of blocking per write. One unit is one write, and at
+	// most one rule fires on it, so a write blocks for the preludes' gaps
+	// plus the costliest rule's. A tick fires every due timer, periodic
+	// preludes and timer rules alike, and holds the write lock while it
+	// sleeps, so a write can first wait out a whole tick. The budget is
+	// the worst write plus the worst tick.
+	var write, tick, worst int64
 	for _, pr := range p.preludes {
-		if pr.trig != tPeriodic && pr.gap != nil {
-			preWrite += pr.count.hi * pr.gap.hi
+		if pr.gap == nil {
+			continue
+		}
+		if pr.trig == tPeriodic {
+			tick += pr.count.hi * pr.gap.hi
+		} else {
+			write += pr.count.hi * pr.gap.hi
 		}
 	}
-	for _, r := range p.rules {
-		if !r.timer {
-			worst = max(worst, r.maxBlockMS)
-		}
-	}
-	if preWrite+worst > int64(p.lim.gapMS) {
-		return fmt.Errorf("rules: prelude gaps and a rule's gaps and delays can block one write for %d ms, over the %d ms cap", preWrite+worst, p.lim.gapMS)
-	}
-	// One tick fires every due timer, rules and periodic preludes alike,
-	// and blocks writes for all their gaps.
-	var tick int64
-	timers := false
 	for _, r := range p.rules {
 		if r.timer {
 			tick += r.maxBlockMS
-			timers = true
+		} else {
+			worst = max(worst, r.maxBlockMS)
 		}
 	}
-	for _, pr := range p.preludes {
-		if pr.trig == tPeriodic && pr.gap != nil {
-			tick += pr.count.hi * pr.gap.hi
-		}
-	}
-	if timers && tick > int64(p.lim.gapMS) {
-		return fmt.Errorf("rules: timers due together can block writes for %d ms, over the %d ms cap", tick, p.lim.gapMS)
-	}
-	// A tick holds the write lock while it sleeps, so a write can wait
-	// out a tick and then its own gaps: §5's 200 ms is for both.
-	if timers && preWrite+worst+tick > int64(p.lim.gapMS) {
-		return fmt.Errorf("rules: a write can wait %d ms for a tick and then block %d ms itself, over the %d ms cap", tick, preWrite+worst, p.lim.gapMS)
+	write += worst
+	if write+tick > int64(p.lim.gapMS) {
+		return fmt.Errorf("rules: a write can block %d ms on its own gaps and delays and %d ms waiting out a timer tick, over the %d ms cap", write, tick, p.lim.gapMS)
 	}
 	for i, r := range p.rules {
 		if r.timer || !r.always() {
