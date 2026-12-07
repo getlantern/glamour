@@ -59,17 +59,66 @@ func TestRulesAgainstStockQUIC(t *testing.T) {
 		}
 	}()
 	hints := prog.QUICHints(false)
+	var total wireStats
 	for _, v := range []quic.Version{quic.Version1, quic.Version2} {
 		for seed := byte(0); seed < 6; seed++ {
-			in, out := dialRules(t, prog, ln.Addr(), v, seed, hints.InitialPacketSize)
-			if out <= in {
-				t.Fatalf("%v seed %d: %d datagrams from quic-go, %d on the wire; the rules added none", v, seed, in, out)
+			// The first dial of each version stays open past the timer.
+			st := dialRules(t, prog, ln.Addr(), v, seed, hints.InitialPacketSize, seed == 0)
+			if st.opening == 0 {
+				t.Fatalf("%v seed %d: nothing injected at flow start", v, seed)
 			}
+			total.add(st)
 		}
+	}
+	t.Logf("%+v", total)
+	if total.copies == 0 || total.dropped == 0 || total.after == 0 || total.timer == 0 {
+		t.Fatalf("a rule never fired: %+v", total)
 	}
 }
 
-func dialRules(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version, seed byte, size uint16) (in, out int) {
+// wireStats compares what quic-go wrote with what went on the wire.
+type wireStats struct {
+	opening, copies, dropped, after, timer int
+}
+
+func (w *wireStats) add(o wireStats) {
+	w.opening += o.opening
+	w.copies += o.copies
+	w.dropped += o.dropped
+	w.after += o.after
+	w.timer += o.timer
+}
+
+func compareWire(in, out [][]byte) wireStats {
+	var st wireStats
+	left := map[string]int{}
+	for _, d := range in {
+		left[string(d)]++
+	}
+	seen := map[string]int{}
+	for _, d := range out {
+		k := string(d)
+		switch {
+		case left[k] > 0:
+			left[k]--
+			seen[k]++
+		case seen[k] > 0:
+			st.copies++
+		case len(d) == 24:
+			st.timer++
+		case len(d) == 30:
+			st.after++
+		default:
+			st.opening++
+		}
+	}
+	for _, n := range left {
+		st.dropped += n
+	}
+	return st
+}
+
+func dialRules(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version, seed byte, size uint16, linger bool) wireStats {
 	t.Helper()
 	raw, err := net.DialUDP("udp4", nil, srv.(*net.UDPAddr))
 	if err != nil {
@@ -105,8 +154,11 @@ func dialRules(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version
 	if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, msg) {
 		t.Fatalf("%v seed %d: echo: %v", v, seed, err)
 	}
+	if linger {
+		time.Sleep(1300 * time.Millisecond)
+	}
 	pc.rec.mu.Lock()
-	in, out = len(pc.rec.out), len(wire.sent())
+	ws := compareWire(pc.rec.out, wire.sent())
 	pc.rec.mu.Unlock()
-	return in, out
+	return ws
 }

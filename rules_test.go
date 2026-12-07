@@ -67,6 +67,11 @@ func TestRulesCompileRejects(t *testing.T) {
 		"too many rules":     `[` + strings.Join(many, ",") + `]`,
 		"bad content":        `[{"on":{` + dgOut + `},"do":[{"inject":{"content":{"random":{}}}}]}]`,
 		"unknown key":        `[{"on":{` + dgOut + `},"do":[{"tamper":{}}]}]`,
+		"delay only copy":    `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"drop":{}}],[{"delay":{"ms":20}}]]}]}]`,
+		"delay after choose": `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"drop":{}}]}]}],[{"delay":{"ms":20}}]]}]}]`,
+		"match_next dropped": `[{"on":{` + dgOut + `},"do":[{"inject":{"size":"match_next","content":{"random":{}}}},{"drop":{}}]}]`,
+		"too many steps":     `[{"on":{` + dgOut + `},"do":[` + strings.TrimSuffix(strings.Repeat(`{"inject":{"count":0,"size":10,"content":{"random":{}}}},`, capRuleSteps+1), ",") + `]}]`,
+		"timers together":    `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}}]},{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]`,
 	}
 	for name, rules := range cases {
 		if _, err := CompileJSON([]byte(`{"shaping":1,"rules":`+rules+`}`), CompileOptions{}); err == nil {
@@ -243,6 +248,24 @@ func TestRuleUndo(t *testing.T) {
 	if _, dgs := pr.send(t, shortHeader(100, 1)); len(dgs) != 2 {
 		t.Fatalf("sent %d datagrams; the failed write counted toward nth", len(dgs))
 	}
+
+	// every_packets state is undone too: with a threshold of 2, a refused
+	// write must not count.
+	s.Rules = nil
+	if err := json.Unmarshal([]byte(`[{"on":{`+dgOut+`,"where":{"every_packets":2}},"do":[{"duplicate":{}}]}]`), &s.Rules); err != nil {
+		t.Fatal(err)
+	}
+	if p, err = Compile(s, CompileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pr = newPair(t, p)
+	pr.send(t, shortHeader(100, 1)) // 1 of 2
+	if err := pr.c.Encode(&b, make([]byte, capWire), pr.clk.now()); err == nil {
+		t.Fatal("an oversized packet encoded")
+	}
+	if _, dgs := pr.send(t, shortHeader(100, 1)); len(dgs) != 2 {
+		t.Fatalf("sent %d datagrams; want the second counted write duplicated", len(dgs))
+	}
 }
 
 func TestRuleTimer(t *testing.T) {
@@ -279,10 +302,16 @@ func TestRuleNoAllocs(t *testing.T) {
 		b.Reset()
 		pr.c.Encode(&b, pkt, pr.clk.now())
 	}
+	short := false
 	if n := testing.AllocsPerRun(200, func() {
+		pr.c.injected, pr.c.injBytes = 0, 0 // keep the tree within budget
 		b.Reset()
 		pr.c.Encode(&b, pkt, pr.clk.now())
+		short = short || b.Len() < 3
 	}); n != 0 {
 		t.Fatalf("%v allocs per Encode", n)
+	}
+	if short {
+		t.Fatal("a tree was skipped, so the test measured the fallback")
 	}
 }

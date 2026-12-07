@@ -95,6 +95,24 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 	if preWrite+worst > int64(p.lim.gapMS) {
 		return fmt.Errorf("rules: prelude gaps and a rule's gaps and delays can block one write for %d ms, over the %d ms cap", preWrite+worst, p.lim.gapMS)
 	}
+	// One tick fires every due timer, rules and periodic preludes alike,
+	// and blocks writes for all their gaps.
+	var tick int64
+	timers := false
+	for _, r := range p.rules {
+		if r.timer {
+			tick += r.maxBlockMS
+			timers = true
+		}
+	}
+	for _, pr := range p.preludes {
+		if pr.trig == tPeriodic && pr.gap != nil {
+			tick += pr.count.hi * pr.gap.hi
+		}
+	}
+	if timers && tick > int64(p.lim.gapMS) {
+		return fmt.Errorf("rules: timers due together can block writes for %d ms, over the %d ms cap", tick, p.lim.gapMS)
+	}
 	for i, r := range p.rules {
 		if r.timer || !r.always() {
 			continue
@@ -251,7 +269,40 @@ func (c *treeCompiler) list(ss []StepSpec, path string, depth int, real bool) ([
 		}
 		out = append(out, st)
 	}
+	if len(out) > 0 && out[len(out)-1].kind == sDrop {
+		for i := range out {
+			if out[i].kind == sInject && out[i].inj.size != nil && out[i].inj.size.kind == distMatchNext {
+				return nil, fmt.Errorf("%s[%d].inject: size match_next needs a unit after it, and the list drops it", path, i)
+			}
+		}
+	}
 	return out, nil
+}
+
+// minUnits is the fewest units a list carrying one can send.
+func minUnits(l []step) int {
+	n := 1
+	for i := range l {
+		switch st := &l[i]; st.kind {
+		case sDrop:
+			n = 0
+		case sDuplicate:
+			n = 0
+			for j := 0; j < 2; j++ {
+				if len(st.branches) == 0 {
+					n++
+				} else {
+					n += minUnits(st.branches[min(j, len(st.branches)-1)])
+				}
+			}
+		case sChoose:
+			n = capRuleOutputs
+			for _, br := range st.branches {
+				n = min(n, minUnits(br))
+			}
+		}
+	}
+	return n
 }
 
 func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step, error) {
@@ -302,9 +353,9 @@ func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step,
 			return st, fmt.Errorf("%s.branches: duplicate has 2 outputs, so at most 2 lists", at)
 		}
 		for j, b := range s.Branches {
-			// A list serves the original if it is the first, or the last of
-			// fewer lists than outputs.
-			bReal := real && j == 0
+			// A copy's list holds the real packet if every output before it
+			// may drop its unit: then the copy may be the only one sent.
+			bReal := real && (j == 0 || minUnits(st.branches[0]) == 0)
 			if b == nil {
 				b = []StepSpec{}
 			}
