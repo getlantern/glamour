@@ -1800,11 +1800,16 @@ rules with the same JSON-pointer edits as everything else.
    on DNS, each query the resolver sends. Prelude datagrams and units any
    rule injects, copies or segments are never matched, and don't count
    toward `nth` or `every_packets`: `nth` counts what the stack wrote, per
-   unit kind. When rules fire on both an inner
-   and an outer unit of one write, the outer rule runs on each unit the
-   inner tree sends, so their outputs multiply and their blocking adds:
-   §5's caps on outputs, injected units and blocking apply to the write,
-   and the compiler bounds it by the costliest rule at each level, summed.
+   unit kind. An inner tree passes exactly one unit outward, the one its
+   first output carries: the unit itself, rewritten, or a `segment`'s
+   first piece. Its copies, its other pieces and the units it injects are
+   created units, so they go out as the inner tree left them and no outer
+   rule sees them; if the first output drops its unit, no outer rule
+   runs. An outer rule therefore runs at most once per write at its level,
+   and the levels' costs add rather than multiply: the write's outputs,
+   injected units and blocking are the sum of each level's, §5's caps
+   apply to that sum, and the compiler bounds it by the costliest rule at
+   each level, summed.
    For each unit the first
    rule in order whose trigger fires runs. A rule whose `p` draws no falls
    through to the next; a rule whose tree doesn't fit doesn't, and the unit
