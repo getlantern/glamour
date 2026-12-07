@@ -1855,8 +1855,9 @@ keeps its bandit arm (§3's hash). The grammar can express each of them, and
 §17.3's shipped defs are where they go, but retiring them into rules changes
 the bytes they send. That is a major-version change (`"shaping": 2`, §8.4),
 not part of v1. Their operations map onto actions this way:
-`crypto.pieces` and `split_sni` become `split`, `order` becomes `reorder`, `ping`, `ack` and `decoy` become `insert`, `header.reserved_bits`
-becomes `tamper`, `padding` becomes `pad`, and the varint widths become
+`crypto.pieces` and `split_sni` become `split`, `order` becomes `reorder`,
+`ping`, `ack` and `decoy` become `insert`, `header.reserved_bits` becomes
+`tamper`, `padding` becomes `pad`, and the varint widths become
 `encode`, and a prelude is a `quic.datagram` rule that injects before the
 unit. As a rule, the shipped `initial-decoy` (§4.8) would be:
 
@@ -1875,8 +1876,8 @@ order §3.4 sends them in, and a decoy CRYPTO frame goes only into the
 Initial holding the ClientHello's complete 4-byte header at offset 0, as
 `insert`'s entry requires. The Pakistan program adds leading PADDING and
 puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
-range, once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from §17.1
-needs no new grammar, only the TLS and TCP layers:
+range, once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from
+§17.1 needs no new grammar, only the TLS and TCP layers:
 
 ```jsonc
 { "on": { "unit": "tls.client_hello", "dir": "out" },
