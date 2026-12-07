@@ -596,7 +596,9 @@ applies the QUIC knobs.
     four base-36 characters hashed from it (`cloudflare.com` becomes
     `xn--cloudflare-` plus the four, then `.com`). It isn't valid punycode,
     which no endpoint checks. A label already starting `xn--` stays, and a
-    result past a DNS limit gets no SNI;
+    trailing dot is dropped. An IP literal, an empty name, a name it would
+    leave unchanged or a result past a DNS limit gets no SNI, never the
+    real name;
   - `none` sends no server_name extension, the real half of "dual
     ClientHello".
 - Anything but `keep` sets `Transport.RequirePin`. The server's certificate
