@@ -131,6 +131,83 @@ func TestInitialPlusRulesAgainstStockQUIC(t *testing.T) {
 	}
 }
 
+// initialRulesSpec uses every quic.initial action, plus a datagram rule
+// that sees the rewritten Initial.
+const initialRulesSpec = `{"shaping":1,"name":"initial-rules-interop","rules":[
+	{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"}},
+	 "do":[{"split":{"field":"crypto","pieces":{"uniform":[2,4]},"at":["tls.sni.middle"]}},
+	       {"choose":[{"weight":1,"do":[{"reorder":{"field":"crypto","order":"shuffle"}},
+	                                    {"insert":{"frame":"ping","count":{"uniform":[0,2]}}}]},
+	                  {"weight":1,"do":[{"reorder":{"field":"frames","order":"reverse"}},
+	                                    {"pad":{"lead":{"uniform":[0,16]},"between":{"uniform":[0,8]}}},
+	                                    {"encode":{"field":"crypto.offset","width":{"uniform":[1,4]}}},
+	                                    {"encode":{"field":"crypto.length","width":{"uniform":[1,4]}}}]}]}]},
+	{"on":{"unit":"quic.datagram","dir":"out","where":{"flow_start":true}},
+	 "do":[{"inject":{"size":40,"content":{"random":{}}}}]}]}`
+
+// TestInitialRulesAgainstStockQUIC: quic.initial rules cut, reorder, pad
+// and re-encode the first Initial, and a stock quic-go server completes
+// every handshake and echo.
+func TestInitialRulesAgainstStockQUIC(t *testing.T) {
+	prog, err := glamour.CompileJSON([]byte(initialRulesSpec), glamour.CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prog.Class() != glamour.ClientOnly || prog.Level() != 3 {
+		t.Fatalf("class %v, level %d", prog.Class(), prog.Level())
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"glamour"}},
+		&quic.Config{Versions: []quic.Version{quic.Version1, quic.Version2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			go func() {
+				s, err := conn.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				io.Copy(s, s)
+				s.Close()
+			}()
+		}
+	}()
+	size := prog.QUICHints(false).InitialPacketSize
+	// quic-go scrambles its ClientHello into several CRYPTO frames with
+	// PINGs and PADDING among them by default; without scrambling it
+	// writes one frame, so the cut is the rule's.
+	for _, scramble := range []bool{true, false} {
+		if !scramble {
+			t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
+		}
+		for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+			for seed := byte(0); seed < 8; seed++ {
+				st := dialRules(t, prog, ln.Addr(), v, seed, size, false)
+				if len(st.wire) < 2 || len(st.wire[0]) != 40 {
+					t.Fatalf("%v seed %d: the flow didn't open with the injected datagram", v, seed)
+				}
+				if len(st.wire[1]) > 1232 {
+					t.Fatalf("%v seed %d: the rewritten Initial is %d bytes", v, seed, len(st.wire[1]))
+				}
+				if n := len(cryptoFrames(t, v, st.wire[1])); n < 2 {
+					t.Fatalf("%v seed %d: %d CRYPTO frames in the first Initial", v, seed, n)
+				}
+				if st.opening < 2 {
+					// The injected datagram, and an Initial that isn't
+					// the one quic-go wrote.
+					t.Fatalf("%v seed %d scramble %v: the first Initial went out as quic-go wrote it", v, seed, scramble)
+				}
+			}
+		}
+	}
+}
+
 // wireStats compares what quic-go wrote with what went on the wire.
 type wireStats struct {
 	opening, copies, dropped, after, timer int

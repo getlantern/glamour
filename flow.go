@@ -34,12 +34,13 @@ type flow struct {
 	pre        []preState
 	rst        []ruleState
 	units      uint64 // datagrams QUIC wrote, for nth
+	initials   uint64 // client Initials QUIC wrote, for quic.initial nth
 	started    bool
 	injected   int
 	injBytes   int
 	lastActive int64
 	reasm      *reassembler
-	ini        *initialState // allocated on the first Initial, for specs with an initial section
+	ini        *initialState // allocated on the first Initial, for specs that rewrite Initials
 	reasmOut   [capWire]byte
 	replyBuf   [capWire]byte
 	sc         scratch
@@ -60,6 +61,7 @@ type flowSnapshot struct {
 	pre      [capPreludeRules]preState
 	rst      [capRules]ruleState
 	units    uint64
+	initials uint64
 	decodes  uint64
 	opened   bool
 }
@@ -146,8 +148,13 @@ func (f *flow) encode(out *Batch, pkt []byte, now int64) error {
 	}
 	f.started = true
 	f.peer.lastSend = now
-	if f.p.init != nil && f.role == RoleClient {
-		pkt = f.rewriteInitial(out, pkt)
+	if f.role == RoleClient {
+		switch {
+		case f.p.init != nil:
+			pkt = f.rewriteInitial(out, pkt)
+		case len(f.p.initRules) > 0:
+			pkt = f.ruleInitial(out, pkt)
+		}
 	}
 	var err error
 	if len(f.p.rules) > 0 && f.role == RoleClient {
@@ -170,7 +177,7 @@ func (f *flow) unsent() {
 	f.started, f.injected, f.injBytes = s.started, s.injected, s.injBytes
 	copy(f.pre, s.pre[:])
 	copy(f.rst, s.rst[:])
-	f.units = s.units
+	f.units, f.initials = s.units, s.initials
 	if f.decodes == s.decodes {
 		f.peer = s.peer
 	} else if s.opened {
@@ -180,7 +187,7 @@ func (f *flow) unsent() {
 }
 
 func (f *flow) save() {
-	f.snap = flowSnapshot{peer: f.peer, started: f.started, injected: f.injected, injBytes: f.injBytes, units: f.units, decodes: f.decodes}
+	f.snap = flowSnapshot{peer: f.peer, started: f.started, injected: f.injected, injBytes: f.injBytes, units: f.units, initials: f.initials, decodes: f.decodes}
 	copy(f.snap.pre[:], f.pre)
 	copy(f.snap.rst[:], f.rst)
 }

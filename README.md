@@ -48,7 +48,16 @@ spec with rules, a write may block for at most 200 ms, counting prelude gaps, it
 and delays, and a timer tick it may have to wait out. A tree applies whole
 or not at all, and every unit it creates counts against the per-flow
 budget.
-A spec with rules needs `glamour_v1.2`.
+A rule on `quic.initial` (with the predicates `carries: client_hello` and
+`nth`) rewrites each client Initial it fires on in the order its steps say:
+`split` the CRYPTO data into pieces (optionally cutting inside the SNI),
+`reorder` CRYPTO frames or all frames, `insert` PINGs, `pad` PADDING
+between frames and `encode` CRYPTO varints wider. Datagram rules then see
+the rewritten Initial. Such a spec can't also have an `initial` section or
+framing, and a tree that doesn't fit the room QUIC left goes out as QUIC
+wrote it.
+A spec with rules needs `glamour_v1.2`, and one with `quic.initial` rules
+`glamour_v1.3`.
 `prog.Transport(df)` returns the values to apply over
 hysteria2's `ClientOptions`/`ServiceOptions`.
 
@@ -115,6 +124,10 @@ library, `x/crypto` and `x/sys`. It checks:
 - Rules that inject, duplicate and delay, drop and fire on a timer, against a
   stock quic-go server for QUIC v1 and v2: every handshake and 36 KB echo
   completes.
+- `quic.initial` rules that split, reorder, pad and re-encode the first
+  Initial, with a datagram rule injecting before it, against a stock quic-go
+  server for QUIC v1 and v2: every handshake and echo completes, and an
+  independent decryptor finds the first Initial cut into CRYPTO pieces.
 
 `TestThroughput` there prints the §13 table. On an M-series laptop over
 loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its

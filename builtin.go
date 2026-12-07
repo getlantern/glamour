@@ -151,8 +151,12 @@ func (p *Program) Explain() string {
 			fmt.Fprintf(&b, "; grows an Initial by at most %d bytes\n", c.growth)
 		}
 	}
-	for i, r := range p.rules {
-		fmt.Fprintf(&b, "rule[%d]:     %s; %s; at most %d injected, %d ms blocking\n", i, r.trigger(), stepsString(r.do), r.maxInjected, r.maxBlockMS)
+	for _, r := range p.allRules() {
+		if r.initial {
+			fmt.Fprintf(&b, "rule[%d]:     %s; %s; grows the Initial by at most %d bytes\n", r.index, r.trigger(), stepsString(r.do), r.growth)
+			continue
+		}
+		fmt.Fprintf(&b, "rule[%d]:     %s; %s; at most %d injected, %d ms blocking\n", r.index, r.trigger(), stepsString(r.do), r.maxInjected, r.maxBlockMS)
 	}
 	for i, l := range p.layers {
 		kind := "header"

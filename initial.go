@@ -448,32 +448,46 @@ func decoyHello(sni string) []byte {
 	return append([]byte{0x01, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
 }
 
-// initialGrowth is the most a rewrite can grow an Initial.
+// initialGrowth is the most a rewrite, by initial or by a quic.initial
+// rule, can grow an Initial.
 func (p *Program) initialGrowth() int {
 	if p.init == nil {
-		return 0
+		return p.initRuleGrowth
 	}
 	return p.init.growth
 }
 
 // initialState is a client flow's scratch space for rewriting Initials.
-// Only flows whose spec has an initial section allocate one.
+// Only flows whose spec rewrites Initials, by initial or by a quic.initial
+// rule, allocate one.
 type initialState struct {
-	out    [capWire]byte
-	pt     [capWire]byte // the decrypted payload, which frames point into
-	np     [capWire]byte // the rebuilt payload
-	hdr    [256]byte
-	frames [capInitialFrames]iframe
-	items  [capInitialFrames]iframe
-	pads   [capInitialFrames]int // PADDING bytes before each item
-	zeros  [capInitialPad]byte
-	crypto [capInitialFrames]iframe
-	pieces [capInitialFrames + capInitialPieces]iframe
-	cuts   [capInitialPieces]int
-	ack    [capACKFrame]byte
-	decoy  [capInitialDecoys][capDecoySize]byte
-	stream [capWire]byte
-	pos    [capWire]int
+	out     [capWire]byte
+	pt      [capWire]byte // the decrypted payload, which frames point into
+	np      [capWire]byte // the rebuilt payload
+	hdr     [256]byte
+	frames  [capInitialFrames]iframe
+	items   [capInitialFrames]iframe
+	pads    [capInitialFrames]int // PADDING bytes before each item
+	zeros   [capWire]byte         // PADDING QUIC wrote can run past capInitialPad
+	crypto  [capInitialFrames]iframe
+	pieces  [capInitialFrames + capInitialPieces]iframe
+	rebuilt [capInitialFrames]iframe
+	src     [capInitialFrames + capInitialPieces]uint8 // the CRYPTO frame each of split's pieces came from
+	layout  [capInitialFrames]wireLayout               // how QUIC wrote each frame parseFrames found
+	cuts    [capInitialPieces]int
+	ack     [capACKFrame]byte
+	decoy   [capInitialDecoys][capDecoySize]byte
+	stream  [capWire]byte
+	pos     [capWire]int
+}
+
+// wireLayout is how QUIC wrote a frame: the PADDING before it and, for
+// CRYPTO, its varint widths. quic.initial rules start from it, so a tree
+// that changes nothing sends the Initial as QUIC wrote it; initial's own
+// plan doesn't use it.
+type wireLayout struct {
+	pad    int
+	ow, lw uint8
 }
 
 type iframe struct {
@@ -481,6 +495,7 @@ type iframe struct {
 	off    int  // CRYPTO: stream offset
 	data   []byte
 	ow, lw uint8 // CRYPTO: Offset and Length varint widths; 0 is minimal
+	pad    int   // quic.initial rules: the PADDING before it
 }
 
 // rewriteInitial returns pkt with its leading client Initial packet
@@ -489,15 +504,8 @@ type iframe struct {
 // A rewritten packet lives in the next free buffer of out, so a Batch entry
 // never aliases the flow's scratch space, which the next Initial reuses.
 func (f *flow) rewriteInitial(out *Batch, pkt []byte) []byte {
-	if len(pkt) == 0 || pkt[0]&0x80 == 0 {
-		return pkt
-	}
-	version, ok := longHeaderVersion(pkt)
+	version, ok := clientInitial(pkt)
 	if !ok {
-		return pkt
-	}
-	initialType, _, ok := packetTypes(version)
-	if !ok || longPacketType(pkt[0]) != initialType {
 		return pkt
 	}
 	if f.ini == nil {
@@ -675,14 +683,16 @@ func (k *initialKeys) seal(dst, hdr []byte, pnLen int, pn uint64, pt []byte) int
 // It returns false for any frame a client Initial shouldn't carry, so an
 // unexpected packet goes out untouched.
 func (s *initialState) parseFrames(pt []byte) (int, bool) {
-	n := 0
+	n, pad := 0, 0
 	for i := 0; i < len(pt); {
 		t := pt[i]
 		start := i
 		i++
 		var fr iframe
+		var ow, lw int
 		switch t {
 		case 0x00:
+			pad++
 			continue
 		case 0x01:
 			fr = iframe{kind: 0x01}
@@ -706,12 +716,12 @@ func (s *initialState) parseFrames(pt []byte) (int, bool) {
 			if !ok {
 				return 0, false
 			}
-			i += m
+			i, ow = i+m, m
 			l, m, ok := readVarint(pt, i)
 			if !ok {
 				return 0, false
 			}
-			i += m
+			i, lw = i+m, m
 			if l > uint64(len(pt)-i) || off+l > maxCryptoOffset {
 				return 0, false
 			}
@@ -735,7 +745,8 @@ func (s *initialState) parseFrames(pt []byte) (int, bool) {
 			return 0, false
 		}
 		s.frames[n] = fr
-		n++
+		s.layout[n] = wireLayout{pad: pad, ow: uint8(ow), lw: uint8(lw)}
+		n, pad = n+1, 0
 	}
 	return n, true
 }
@@ -845,34 +856,10 @@ func (fr *iframe) appendTo(b []byte) []byte {
 // the keys of its own connection ID (a later Initial after the server chose
 // a new one) or carries something unexpected.
 func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prng, seed uint64) (int, bool) {
-	h, ok := parseInitialHeader(pkt)
-	if !ok || len(pkt) > capWire-c.growth {
-		return 0, false
-	}
-	keys, err := newInitialKeys(version, h.dcid)
-	if err != nil {
-		return 0, false
-	}
-	// Work on a copy: open removes header protection in place.
-	hdr := s.out[:h.end]
-	copy(hdr, pkt[:h.end])
-	pt, pnLen, ok := keys.open(hdr, h, s.pt[:])
+	o, ok := s.open(version, pkt, c.growth)
 	if !ok {
 		return 0, false
 	}
-	var pn uint64
-	for _, b := range hdr[h.pnOff : h.pnOff+pnLen] {
-		pn = pn<<8 | uint64(b)
-	}
-	nf, ok := s.parseFrames(pt)
-	if !ok || overlapping(s.frames[:nf]) {
-		return 0, false
-	}
-	// Growth is reserved out of the initial packet size QUIC is told to
-	// use (§6). A stack that ignores the hint, like Chrome parroting with
-	// its fixed 1250 bytes, gets no growth past 1232: the rewrite then
-	// spends only PADDING.
-	room := len(pt) + min(c.growth, max(0, capPaddedNoDF-len(pkt)))
 	var items []iframe
 	need := 0
 	// The full plan first. If it is valid but doesn't fit and the spec has
@@ -890,43 +877,98 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 		if !full {
 			*r = saved
 		}
-		items, ok = s.plan(c, s.frames[:nf], r, seed, full)
+		items, ok = s.plan(c, s.frames[:o.nf], r, seed, full)
 		if !ok {
 			break
 		}
-		need = 0
-		for i := range items {
-			need += items[i].size()
-		}
-		// Varint widths are applied earliest frame first while the room
-		// lasts: QUIC may have cut the ClientHello into more CRYPTO frames
-		// than the growth bound counts, so later frames keep minimal
-		// varints rather than stop the rewrite.
-		for i := len(items) - 1; i >= 0 && need > room; i-- {
-			if items[i].kind == 0x06 && (items[i].ow != 0 || items[i].lw != 0) {
-				need -= items[i].size()
-				items[i].ow, items[i].lw = 0, 0
-				need += items[i].size()
-			}
-		}
-		if need <= room {
+		if need, ok = fitWidths(items, o.room); ok {
 			break
-		}
-		ok = false
-	}
-	if ok {
-		// PADDING draws are trimmed to the room the frames leave, earliest
-		// first, so placed PADDING never stops a rewrite.
-		for i := range items {
-			s.pads[i] = min(s.pads[i], room-need)
-			need += s.pads[i]
 		}
 	}
 	if !ok {
 		// Too little PADDING to spare: send the packet as QUIC wrote it.
 		return 0, false
 	}
-	newLen := max(need, len(pt))
+	return s.seal(&o, items, need, c.reserved, pkt)
+}
+
+// openedInitial is a decrypted client Initial: its header with protection
+// removed, its keys and packet number, and the room its frames may fill.
+type openedInitial struct {
+	h     initialHeader
+	keys  *initialKeys
+	hdr   []byte
+	pt    []byte
+	pn    uint64
+	pnLen int
+	nf    int // frames parsed into s.frames
+	room  int
+}
+
+// open decrypts the Initial at the start of pkt and parses its frames into
+// s.frames. growth is what QUIC was asked to leave room for.
+func (s *initialState) open(version uint32, pkt []byte, growth int) (o openedInitial, ok bool) {
+	h, ok := parseInitialHeader(pkt)
+	if !ok || len(pkt) > capWire-growth {
+		return o, false
+	}
+	keys, err := newInitialKeys(version, h.dcid)
+	if err != nil {
+		return o, false
+	}
+	// Work on a copy: open removes header protection in place.
+	hdr := s.out[:h.end]
+	copy(hdr, pkt[:h.end])
+	pt, pnLen, ok := keys.open(hdr, h, s.pt[:])
+	if !ok {
+		return o, false
+	}
+	var pn uint64
+	for _, b := range hdr[h.pnOff : h.pnOff+pnLen] {
+		pn = pn<<8 | uint64(b)
+	}
+	nf, ok := s.parseFrames(pt)
+	if !ok || overlapping(s.frames[:nf]) {
+		return o, false
+	}
+	// Growth is reserved out of the initial packet size QUIC is told to
+	// use (§6). A stack that ignores the hint, like Chrome parroting with
+	// its fixed 1250 bytes, gets no growth past 1232: the rewrite then
+	// spends only PADDING.
+	room := len(pt) + min(growth, max(0, capPaddedNoDF-len(pkt)))
+	return openedInitial{h: h, keys: keys, hdr: hdr, pt: pt, pn: pn, pnLen: pnLen, nf: nf, room: room}, true
+}
+
+// fitWidths returns the bytes items need, after dropping varint widths
+// latest frame first until they fit room: QUIC may have cut the
+// ClientHello into more CRYPTO frames than the growth bound counts, so
+// later frames keep minimal varints rather than stop the rewrite. It
+// reports false when they don't fit even then.
+func fitWidths(items []iframe, room int) (int, bool) {
+	need := 0
+	for i := range items {
+		need += items[i].size()
+	}
+	for i := len(items) - 1; i >= 0 && need > room; i-- {
+		if items[i].kind == 0x06 && (items[i].ow != 0 || items[i].lw != 0) {
+			need -= items[i].size()
+			items[i].ow, items[i].lw = 0, 0
+			need += items[i].size()
+		}
+	}
+	return need, need <= room
+}
+
+// seal writes items, with the PADDING drawn in s.pads before each, as the
+// new payload of o and seals it into s.out, followed by whatever pkt
+// coalesced after the Initial. PADDING draws are trimmed to the room the
+// frames leave, earliest first, so placed PADDING never stops a rewrite.
+func (s *initialState) seal(o *openedInitial, items []iframe, need int, reserved byte, pkt []byte) (int, bool) {
+	for i := range items {
+		s.pads[i] = min(s.pads[i], o.room-need)
+		need += s.pads[i]
+	}
+	newLen := max(need, len(o.pt))
 	if newLen > len(s.np) {
 		return 0, false
 	}
@@ -940,7 +982,8 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	}
 
 	// Rebuild the header with the new Length, keeping the varint's width.
-	length := pnLen + newLen + keys.aead.Overhead()
+	h, pnLen := &o.h, o.pnLen
+	length := pnLen + newLen + o.keys.aead.Overhead()
 	if varintLen(length) > h.lenLen {
 		return 0, false
 	}
@@ -948,15 +991,15 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	if h.pnOff+pnLen > len(hb) {
 		return 0, false
 	}
-	nh := copy(hb[:], hdr[:h.lenOff])
-	if c.reserved != 0 {
-		hb[0] = hb[0]&^0x0c | c.reserved<<2
+	nh := copy(hb[:], o.hdr[:h.lenOff])
+	if reserved != 0 {
+		hb[0] = hb[0]&^0x0c | reserved<<2
 	}
 	putVarintWidth(hb[nh:nh+h.lenLen], length)
 	nh += h.lenLen
-	nh += copy(hb[nh:], hdr[h.pnOff:h.pnOff+pnLen])
+	nh += copy(hb[nh:], o.hdr[h.pnOff:h.pnOff+pnLen])
 
-	n := keys.seal(s.out[:], hb[:nh], pnLen, pn, np)
+	n := o.keys.seal(s.out[:], hb[:nh], pnLen, o.pn, np)
 	if n+len(pkt)-h.end > len(s.out) {
 		return 0, false
 	}
@@ -1040,7 +1083,7 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 	pieces := crypto
 	if full {
 		var ok bool
-		if pieces, ok = s.split(c, crypto, r, seed); !ok {
+		if pieces, ok = s.split(c.pieces, c.splitSNI, false, crypto, r, seed); !ok {
 			return nil, false
 		}
 	}
@@ -1160,13 +1203,13 @@ func (s *initialState) decoyFrame(i int, d *decoyCfg, r *prng, seed uint64) ifra
 	return iframe{kind: 0x06, off: int(d.offset.sample(r, seed)), data: b}
 }
 
-// split cuts the CRYPTO frames into at least the configured number of
-// pieces. It fails when the data has too few cut positions to get there.
-func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint64) ([]iframe, bool) {
-	if c.pieces == nil || len(crypto) == 0 {
+// split cuts the CRYPTO frames into at least the drawn number of pieces.
+// It fails when the data has too few cut positions to get there.
+func (s *initialState) split(pieces *dist, splitSNI, skipBoundary bool, crypto []iframe, r *prng, seed uint64) ([]iframe, bool) {
+	if pieces == nil || len(crypto) == 0 {
 		return crypto, true
 	}
-	want := int(c.pieces.sample(r, seed))
+	want := int(pieces.sample(r, seed))
 	extra := want - len(crypto)
 	total := 0
 	for _, fr := range crypto {
@@ -1178,9 +1221,15 @@ func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint6
 	// QUIC already wrote; it counts as one of the extra pieces, and since
 	// pieces is at least 2 it never adds more frames than growth allows.
 	cuts := s.cuts[:0]
-	if c.splitSNI {
+	if splitSNI {
 		if lo, hi, ok := s.findSNI(crypto); ok && hi-lo >= 2 {
-			cuts = append(cuts, lo+1+int(r.Uint64()%uint64(hi-lo-1)))
+			// findSNI accepts a name across two frames that sit next to
+			// each other in the stream. A cut on their boundary makes an
+			// empty frame; the name is already cut there, so rules skip it.
+			// initial keeps it, so its specs keep sending the same bytes.
+			if cut := lo + 1 + int(r.Uint64()%uint64(hi-lo-1)); !skipBoundary || !boundary(crypto, cut) {
+				cuts = append(cuts, cut)
+			}
 		}
 	}
 	if extra <= 0 && len(cuts) == 0 {
@@ -1201,14 +1250,16 @@ func (s *initialState) split(c *initialCfg, crypto []iframe, r *prng, seed uint6
 	sortInts(cuts)
 	out := s.pieces[:0]
 	base, ci := 0, 0
-	for _, fr := range crypto {
+	for j, fr := range crypto {
 		start := 0
 		for ci < len(cuts) && cuts[ci] < base+len(fr.data) {
 			at := cuts[ci] - base
+			s.src[len(out)] = uint8(j)
 			out = append(out, iframe{kind: 0x06, off: fr.off + start, data: fr.data[start:at]})
 			start = at
 			ci++
 		}
+		s.src[len(out)] = uint8(j)
 		out = append(out, iframe{kind: 0x06, off: fr.off + start, data: fr.data[start:]})
 		base += len(fr.data)
 	}

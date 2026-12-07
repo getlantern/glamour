@@ -15,6 +15,8 @@ const (
 	capRuleOutputs = 8
 	capPlanItems   = capPreludePerTrigger + capRuleOutputs
 	levelRules     = 2
+	// levelInitialRules adds the quic.initial unit and its actions.
+	levelInitialRules = 3
 )
 
 const (
@@ -23,9 +25,21 @@ const (
 	sDrop
 	sDelay
 	sChoose
+	sSplit
+	sReorder
+	sInsert
+	sPad
+	sEncode
 )
 
-var stepNames = [...]string{"inject", "duplicate", "drop", "delay", "choose"}
+var stepNames = [...]string{"inject", "duplicate", "drop", "delay", "choose", "split", "reorder", "insert", "pad", "encode"}
+
+// Positions an insert step puts frames at.
+const (
+	atRandom = iota
+	atStart
+	atEnd
+)
 
 // step is one compiled action. A duplicate or choose ends its list and
 // carries the lists that follow it in branches.
@@ -37,10 +51,21 @@ type step struct {
 	branches [][]step
 	weights  []int64
 	wsum     int64
+
+	// quic.initial steps.
+	count   *dist // split: pieces; insert: frames; pad: lead; encode: width
+	between *dist // pad
+	sni     bool  // split at tls.sni.middle
+	all     bool  // reorder every frame, not only CRYPTO; encode the length, not the offset
+	order   uint8 // reorder
+	at      uint8 // insert
 }
 
 type rule struct {
 	// The trigger: a unit with predicates, or a timer.
+	index         int  // position in the spec's rules
+	initial       bool // the unit is quic.initial, not quic.datagram
+	carries       bool // carries: client_hello
 	timer         bool
 	periodic      *dist
 	whileActiveNS int64
@@ -56,6 +81,7 @@ type rule struct {
 	// Worst cases over every path through the tree.
 	maxInjected int
 	maxBlockMS  int64
+	growth      int // quic.initial: the bytes the tree adds, capInitialGrowth when it has fillers
 }
 
 // ruleState is a rule's per-flow trigger state.
@@ -76,6 +102,13 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 		r, err := p.compileRule(&rs[i], nfields, nextID)
 		if err != nil {
 			return fmt.Errorf("rules[%d]: %w", i, err)
+		}
+		r.index = i
+		if r.initial {
+			p.level = max(p.level, levelInitialRules)
+			p.initRules = append(p.initRules, r)
+			p.initRuleGrowth = max(p.initRuleGrowth, r.growth)
+			continue
 		}
 		p.rules = append(p.rules, r)
 	}
@@ -110,23 +143,46 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 	if write+tick > int64(p.lim.gapMS) {
 		return fmt.Errorf("rules: a write can block %d ms on its own gaps and delays and %d ms waiting out a timer tick, over the %d ms cap", write, tick, p.lim.gapMS)
 	}
-	for i, r := range p.rules {
-		if r.timer || !r.always() {
-			continue
-		}
-		for j := i + 1; j < len(p.rules); j++ {
-			if !p.rules[j].timer {
-				p.notes = append(p.notes, fmt.Sprintf("rules[%d] never fires: rules[%d] matches every datagram first", j, i))
+	for _, l := range [][]*rule{p.rules, p.initRules} {
+		for i, r := range l {
+			if r.timer || !r.always() {
+				continue
 			}
+			for j := i + 1; j < len(l); j++ {
+				if !l[j].timer {
+					p.notes = append(p.notes, fmt.Sprintf("rules[%d] never fires: rules[%d] matches every %s first", l[j].index, r.index, r.unitName()))
+				}
+			}
+			break
 		}
-		break
+	}
+	return nil
+}
+
+func (r *rule) unitName() string {
+	if r.initial {
+		return "quic.initial"
+	}
+	return "quic.datagram"
+}
+
+// checkInitialRules runs once framing and initial are compiled: rules on
+// quic.initial take neither (§17.2 items 2 and 6).
+func (p *Program) checkInitialRules() error {
+	switch {
+	case len(p.initRules) == 0:
+		return nil
+	case p.init != nil:
+		return errors.New("rules: a spec can't have both initial and a quic.initial rule, so an Initial is never rewritten twice")
+	case p.HasFraming():
+		return errors.New("rules: quic.initial rules can't be combined with framing stages, which hide the Initial from the censor anyway")
 	}
 	return nil
 }
 
 // always reports whether the rule fires on every unit.
 func (r *rule) always() bool {
-	return !r.flowStart && !r.clientHello && r.every == nil && r.idle == nil && r.nth == (Span{}) &&
+	return !r.flowStart && !r.clientHello && !r.carries && r.every == nil && r.idle == nil && r.nth == (Span{}) &&
 		(r.p == nil || r.p.lo >= 100)
 }
 
@@ -152,7 +208,8 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 			return nil, fmt.Errorf("on: periodic_ms needs while_active_ms in 1–%d, so an idle tunnel goes quiet", capWhileActiveMS)
 		}
 		r.whileActiveNS = int64(on.WhileActiveMS) * 1e6
-	case on.Unit == "quic.datagram":
+	case on.Unit == "quic.datagram" || on.Unit == "quic.initial":
+		r.initial = on.Unit == "quic.initial"
 		if on.WhileActiveMS != 0 {
 			return nil, errors.New("on: while_active_ms only applies to periodic_ms")
 		}
@@ -171,7 +228,7 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 	case on.Unit == "":
 		return nil, errors.New("on: needs a unit or periodic_ms")
 	default:
-		return nil, fmt.Errorf("on.unit: unknown unit %q (this build knows quic.datagram)", on.Unit)
+		return nil, fmt.Errorf("on.unit: unknown unit %q (this build knows quic.datagram and quic.initial)", on.Unit)
 	}
 	if on.P != nil {
 		if r.p, err = compileDist(on.P, "on.p", nextID(), false); err != nil {
@@ -184,12 +241,28 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 	if rs.Do == nil {
 		return nil, errors.New("do: missing")
 	}
-	c := treeCompiler{p: p, nfields: nfields, nextID: nextID, timer: r.timer}
+	c := treeCompiler{p: p, nfields: nfields, nextID: nextID, timer: r.timer, initial: r.initial}
 	if r.do, err = c.list(rs.Do, "do", 1, !r.timer); err != nil {
 		return nil, err
 	}
 	if c.steps > capRuleSteps {
 		return nil, fmt.Errorf("do: %d steps, over the cap of %d", c.steps, capRuleSteps)
+	}
+	if r.initial {
+		g := initialBound(r.do)
+		if g.growth > capInitialGrowth {
+			return nil, fmt.Errorf("do: a rewrite may add %d bytes, over the cap of %d that can be reserved from the Initial (§3.4)", g.growth, capInitialGrowth)
+		}
+		if g.pings > capInitialPings {
+			return nil, fmt.Errorf("do: up to %d PINGs, over the cap of %d", g.pings, capInitialPings)
+		}
+		r.growth = g.growth
+		if g.filler {
+			// pad and encode take whatever of the reserve the other steps
+			// leave, as initial's padding and widths do.
+			r.growth = capInitialGrowth
+		}
+		return r, nil
 	}
 	b := treeBound(r.do, !r.timer)
 	r.maxInjected, r.maxBlockMS = b.injected, b.blockMS
@@ -208,6 +281,20 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 func (p *Program) compileWhere(r *rule, w *WhereSpec, nextID func() int) error {
 	if w == nil {
 		return nil
+	}
+	if r.initial {
+		if w.FlowStart || w.ClientHello || w.EveryPackets != nil || w.AfterIdleMS != nil {
+			return errors.New("on.where: quic.initial takes carries and nth; flow_start, client_hello, every_packets and after_idle_ms are quic.datagram predicates")
+		}
+		switch w.Carries {
+		case "":
+		case "client_hello":
+			r.carries = true
+		default:
+			return fmt.Errorf("on.where.carries: unknown value %q (client_hello)", w.Carries)
+		}
+	} else if w.Carries != "" {
+		return errors.New("on.where.carries: applies to quic.initial; on quic.datagram, use client_hello")
 	}
 	var err error
 	r.flowStart, r.clientHello = w.FlowStart, w.ClientHello
@@ -241,6 +328,7 @@ type treeCompiler struct {
 	nfields *int
 	nextID  func() int
 	timer   bool
+	initial bool
 	steps   int
 }
 
@@ -305,19 +393,29 @@ func minUnits(l []step) int {
 func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step, error) {
 	var st step
 	n := 0
-	for _, set := range []bool{s.Inject != nil, s.Duplicate != nil, s.Drop != nil, s.Delay != nil, s.Choose != nil} {
+	field := s.Split != nil || s.Reorder != nil || s.Insert != nil || s.Pad != nil || s.Encode != nil
+	for _, set := range []bool{s.Inject != nil, s.Duplicate != nil, s.Drop != nil, s.Delay != nil, s.Choose != nil,
+		s.Split != nil, s.Reorder != nil, s.Insert != nil, s.Pad != nil, s.Encode != nil} {
 		if set {
 			n++
 		}
 	}
 	if n != 1 {
-		return st, fmt.Errorf("%s: a step has exactly one action (inject, duplicate, drop, delay, choose)", at)
+		return st, fmt.Errorf("%s: a step has exactly one action (%s)", at, strings.Join(stepNames[:], ", "))
 	}
 	if s.Branches != nil && s.Duplicate == nil {
 		return st, fmt.Errorf("%s: only duplicate takes branches", at)
 	}
+	switch {
+	case c.initial && !field && s.Choose == nil:
+		return st, fmt.Errorf("%s: quic.initial takes split, reorder, insert, pad, encode and choose; send datagrams with a quic.datagram rule, which sees the rewritten Initial", at)
+	case !c.initial && field:
+		return st, fmt.Errorf("%s: split, reorder, insert, pad and encode act on quic.initial", at)
+	}
 	var err error
 	switch {
+	case field:
+		return c.fieldStep(s, at)
 	case s.Inject != nil:
 		st.kind = sInject
 		in := s.Inject
@@ -693,7 +791,10 @@ func (r *rule) trigger() string {
 	if r.timer {
 		parts = append(parts, fmt.Sprintf("every %s ms while active %d ms", distString(r.periodic), r.whileActiveNS/1e6))
 	} else {
-		parts = append(parts, "on quic.datagram out")
+		parts = append(parts, "on "+r.unitName()+" out")
+		if r.carries {
+			parts = append(parts, "carries client_hello")
+		}
 		if r.flowStart {
 			parts = append(parts, "flow_start")
 		}
@@ -721,6 +822,10 @@ func stepsString(l []step) string {
 	for i := range l {
 		st := &l[i]
 		s := stepNames[st.kind]
+		if st.kind >= sSplit {
+			parts = append(parts, initialStepString(st))
+			continue
+		}
 		switch st.kind {
 		case sInject:
 			where := "before"

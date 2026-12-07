@@ -1145,8 +1145,8 @@ matching exemption in `hy2`'s validation.
 `Program.QUICHints()` sets the sing-quic `QUICOptions`:
 
 - `InitialPacketSize` = clamp(1232 − O − G, 1200, 1452 − O − G), where G is
-  the most an `initial` rewrite can grow an Initial (§3.4), and for specs with
-  framing at most the wire cap less O. This generalizes the
+  the most an `initial` rewrite or a `quic.initial` rule (§17.2) can grow an
+  Initial (§3.4), and for specs with framing at most the wire cap less O. This generalizes the
   hard-coded 1200 in `transport/hy2/hy2.go`.
 - `DisablePathMTUDiscovery` = !DF, or, for specs with framing, the wire cap
   less O can't carry quic-go's 1452-byte probes (a probe would then fail
@@ -2111,7 +2111,7 @@ and `encode` (§17.2). It implements the punycode row as the transport knob
 |---|---|---|---|
 | PADDING placement: leading, between frames, trailing | 5 of 6 | client_only | `pad` on the Initial's frames |
 | Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | a wider range for `insert`'s decoy offset: lower the floor to "at or past the ClientHello's end", once a HelloRetryRequest test proves it safe. Servers with the old rule keep a low decoy and close, so the relaxed floor gets its own level and goes only to tracks whose servers run the new normalizer |
-| Non-minimal varints in frame and header fields | reserved bits | client_only | `encode` on the varint fields that allow it: CRYPTO offset and length, token length, ACK fields. Frame types stay minimal, because RFC 9000 §12.4 requires the shortest encoding and a stock peer may reject a wider one. Each widened varint counts toward the growth bound (§3.4) at its worst case |
+| Non-minimal varints in frame and header fields | reserved bits | client_only | `encode` on the varint fields that allow it: CRYPTO offset and length, token length, ACK fields. Frame types stay minimal, because RFC 9000 §12.4 requires the shortest encoding and a stock peer may reject a wider one. `encode` is a filler (§17.2 item 3), as `initial`'s widths are: a spec using it reserves the full 32 bytes, and widths that don't fit the room are dropped, latest frame first |
 | Keyword-keeping fake punycode SNI (`xn--cloudflare-9z0a.com`) | punycode | client_only | `transport.tls.sni: punycode_keyword` |
 | ClientHello edits: an unknown extension holding a decoy name, extension order, non-minimal transport parameters | punycode, reserved bits | content | the TLS layer (§17.6) |
 

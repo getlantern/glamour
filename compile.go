@@ -182,6 +182,10 @@ type Program struct {
 	recvSlots int
 
 	init *initialCfg
+	// initRules are the rules on quic.initial, kept apart from rules, which
+	// see datagrams. initRuleGrowth is the most any of them grows an Initial.
+	initRules      []*rule
+	initRuleGrowth int
 
 	lim       caps
 	transport Transport
@@ -406,6 +410,9 @@ func (p *Program) compile(s *Spec) error {
 		}
 	}
 	if err := p.compileInitial(s.Initial, nextID); err != nil {
+		return err
+	}
+	if err := p.checkInitialRules(); err != nil {
 		return err
 	}
 	if nfields > capFields {
