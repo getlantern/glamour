@@ -201,3 +201,71 @@ func TestTLSSNI(t *testing.T) {
 		t.Fatalf("Explain:\n%s", b.Explain())
 	}
 }
+
+func TestTLSSNIPunycodeKeyword(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"punycode_keyword"}}}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := p.Transport(false)
+	if !tr.RequirePin() {
+		t.Fatal("a changed SNI must require a pin")
+	}
+	isSuffix := func(s string) bool {
+		if len(s) != 4 {
+			return false
+		}
+		for _, c := range s {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+				return false
+			}
+		}
+		return true
+	}
+	got := tr.ServerName("cloudflare.com")
+	l, tld, _ := strings.Cut(got, ".")
+	if tld != "com" || !strings.HasPrefix(l, "xn--cloudflare-") || !isSuffix(strings.TrimPrefix(l, "xn--cloudflare-")) {
+		t.Fatalf("cloudflare.com became %q, want xn--cloudflare-xxxx.com", got)
+	}
+	if strings.HasSuffix(got, "cloudflare.com") {
+		t.Fatal("the blocklist suffix survived")
+	}
+	if tr.ServerName("cloudflare.com") != got || tr.ServerName("CloudFlare.com") == "" {
+		t.Fatal("the transform isn't stable")
+	}
+	for name, want := range map[string]string{
+		"a.b.example.com":                "xn--a-*.xn--b-*.xn--example-*.com",
+		"xn--bcher-kva.de":               "xn--bcher-kva.de", // already punycode, left alone
+		"localhost":                      "xn--localhost-*",
+		strings.Repeat("a", 55) + ".com": "", // the label would pass 63 bytes
+	} {
+		got := tr.ServerName(name)
+		if want == "" {
+			if got != "" {
+				t.Errorf("%q became %q, want no SNI", name, got)
+			}
+			continue
+		}
+		gl, wl := strings.Split(got, "."), strings.Split(want, ".")
+		if len(gl) != len(wl) {
+			t.Errorf("%q became %q, want %s", name, got, want)
+			continue
+		}
+		for i := range wl {
+			if pre, ok := strings.CutSuffix(wl[i], "*"); ok {
+				if !strings.HasPrefix(gl[i], pre) || !isSuffix(strings.TrimPrefix(gl[i], pre)) {
+					t.Errorf("%q label %d is %q, want %sxxxx", name, i, gl[i], pre)
+				}
+			} else if gl[i] != wl[i] {
+				t.Errorf("%q label %d is %q, want %q", name, i, gl[i], wl[i])
+			}
+		}
+	}
+	if !strings.Contains(p.Explain(), "sni=punycode_keyword (pinned certificate)") {
+		t.Fatalf("Explain:\n%s", p.Explain())
+	}
+	h, _ := CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"punycode_hex"}}}`), CompileOptions{})
+	if h.Hash() == p.Hash() {
+		t.Fatal("punycode_hex and punycode_keyword share a hash")
+	}
+}

@@ -74,7 +74,7 @@ func TestTLSSNITransforms(t *testing.T) {
 	if sent, err := dialSNI(t, srv.Addr(), real, pin, real); err != nil || !sent {
 		t.Fatalf("control: sent %v, %v", sent, err)
 	}
-	for _, mode := range []string{"none", "punycode_hex"} {
+	for _, mode := range []string{"none", "punycode_hex", "punycode_keyword"} {
 		p, err := glamour.CompileJSON([]byte(`{"shaping":1,"transport":{"tls":{"sni":"`+mode+`"}}}`), glamour.CompileOptions{})
 		if err != nil {
 			t.Fatal(err)
