@@ -83,8 +83,11 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 	// most one rule fires on it, so a write blocks for the preludes' gaps
 	// plus the costliest rule's. A tick fires every due timer, periodic
 	// preludes and timer rules alike, and holds the write lock while it
-	// sleeps, so a write can first wait out a whole tick. The budget is
-	// the worst write plus the worst tick.
+	// sleeps, so a write can first wait out ticks. Consecutive ticks fire
+	// each timer at most once between them, since min_periodic_ms is above
+	// the gap cap, so the budget is the worst write plus every timer. It is
+	// conservative: treeBound counts a gap after a tree's last datagram,
+	// which nothing waits for.
 	var write, tick, worst int64
 	for _, pr := range p.preludes {
 		if pr.gap == nil {

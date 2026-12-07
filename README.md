@@ -43,8 +43,8 @@ emit: each pairs a trigger (a unit such as `quic.datagram` with predicates
 like `flow_start`, `nth`, `every_packets` and a percent chance `p`, or a
 `periodic_ms` timer) with an action tree of `inject`, `duplicate`, `drop`,
 `delay` (on created units only) and `choose` steps. The compiler bounds
-every tree (16 rules, 32 steps, depth 4, 8 units out, 16 injected). A
-write may block for at most 200 ms, counting prelude gaps, its rule's gaps
+every tree (16 rules, 32 steps, depth 4, 8 units out, 16 injected). In a
+spec with rules, a write may block for at most 200 ms, counting prelude gaps, its rule's gaps
 and delays, and a timer tick it may have to wait out. A tree applies whole
 or not at all, and every unit it creates counts against the per-flow
 budget.

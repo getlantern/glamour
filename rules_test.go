@@ -104,6 +104,17 @@ func TestRulesCompileRejects(t *testing.T) {
 	if _, err := CompileJSON([]byte(js), CompileOptions{}); err != nil {
 		t.Errorf("200 ms in all compiled with an error: %v", err)
 	}
+	// At most one unit rule fires per write, so two costly ones compile.
+	js = `{"shaping":1,"rules":[{"on":{` + dgOut + `,"where":{"nth":1}},"do":[{"inject":{"count":3,"gap_ms":50,"size":10,"content":{"random":{}}}}]},
+		{"on":{` + dgOut + `,"where":{"nth":2}},"do":[{"inject":{"count":3,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]}`
+	if _, err := CompileJSON([]byte(js), CompileOptions{}); err != nil {
+		t.Errorf("two 150 ms unit rules: %v", err)
+	}
+	// Counts are bounded by their highest value.
+	js = `{"shaping":1,"rules":[{"on":{` + dgOut + `},"do":[{"inject":{"count":{"uniform":[1,3]},"gap_ms":70,"size":10,"content":{"random":{}}}}]}]}`
+	if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+		t.Error("a count over the cap only at its highest compiled")
+	}
 	// A write can wait for a tick, then block for its own gaps.
 	js = `{"shaping":1,"rules":[{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}}]},
 		{"on":{` + dgOut + `},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]}`
