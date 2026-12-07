@@ -250,7 +250,8 @@ type SplitSpec struct {
 	// Field is "crypto".
 	Field string `json:"field"`
 	// Pieces is how many CRYPTO frames the data ends up in, 1–8. The
-	// frames QUIC wrote count, so a split never merges them.
+	// frames already there count, so a split never merges them; when they
+	// already reach the draw, an SNI cut still adds one more.
 	Pieces *Dist `json:"pieces"`
 	// At lists symbolic cut positions: "tls.sni.middle" puts one cut inside
 	// the ClientHello's server_name when this unit carries it.
@@ -277,11 +278,16 @@ type InsertSpec struct {
 }
 
 // PlaceSpec places a quic.initial unit's PADDING among its frames. It is a
-// filler: draws trim to the room the frames leave, earliest first.
+// filler: draws trim to the room the frames leave, earliest first. Each
+// draw belongs to the frame it goes before, and later steps keep it there:
+// a reorder moves it with its frame, an inserted frame or a split's later
+// pieces have none until another pad step, and a split's first piece keeps
+// its frame's.
 type PlaceSpec struct {
-	// Lead is how many PADDING bytes go before the first frame, 0–1024.
+	// Lead is how many PADDING bytes go before the frame that is first
+	// when the step runs, 0–1024.
 	Lead *Dist `json:"lead,omitempty"`
-	// Between is how many go before each later frame, drawn per gap.
+	// Between is how many go before each later frame, drawn per frame.
 	Between *Dist `json:"between,omitempty"`
 }
 

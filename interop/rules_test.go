@@ -178,19 +178,31 @@ func TestInitialRulesAgainstStockQUIC(t *testing.T) {
 			}()
 		}
 	}()
-	t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
 	size := prog.QUICHints(false).InitialPacketSize
-	for _, v := range []quic.Version{quic.Version1, quic.Version2} {
-		for seed := byte(0); seed < 8; seed++ {
-			st := dialRules(t, prog, ln.Addr(), v, seed, size, false)
-			if len(st.wire) < 2 || len(st.wire[0]) != 40 {
-				t.Fatalf("%v seed %d: the flow didn't open with the injected datagram", v, seed)
-			}
-			if len(st.wire[1]) > 1232 {
-				t.Fatalf("%v seed %d: the rewritten Initial is %d bytes", v, seed, len(st.wire[1]))
-			}
-			if n := len(cryptoFrames(t, v, st.wire[1])); n < 2 {
-				t.Fatalf("%v seed %d: %d CRYPTO frames in the first Initial", v, seed, n)
+	// quic-go scrambles its ClientHello into several CRYPTO frames with
+	// PINGs and PADDING among them by default; without scrambling it
+	// writes one frame, so the cut is the rule's.
+	for _, scramble := range []bool{true, false} {
+		if !scramble {
+			t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
+		}
+		for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+			for seed := byte(0); seed < 8; seed++ {
+				st := dialRules(t, prog, ln.Addr(), v, seed, size, false)
+				if len(st.wire) < 2 || len(st.wire[0]) != 40 {
+					t.Fatalf("%v seed %d: the flow didn't open with the injected datagram", v, seed)
+				}
+				if len(st.wire[1]) > 1232 {
+					t.Fatalf("%v seed %d: the rewritten Initial is %d bytes", v, seed, len(st.wire[1]))
+				}
+				if n := len(cryptoFrames(t, v, st.wire[1])); n < 2 {
+					t.Fatalf("%v seed %d: %d CRYPTO frames in the first Initial", v, seed, n)
+				}
+				if st.opening < 2 {
+					// The injected datagram, and an Initial that isn't
+					// the one quic-go wrote.
+					t.Fatalf("%v seed %d scramble %v: the first Initial went out as quic-go wrote it", v, seed, scramble)
+				}
 			}
 		}
 	}

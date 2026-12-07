@@ -3,6 +3,7 @@ package glamour
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -209,6 +210,27 @@ func TestInitialRuleStepOrder(t *testing.T) {
 	frames, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, iniSpec(iniRule("", `[`+split+`,`+rev+`]`)), 1), pkt)))
 	if frames[0].off == 0 || frames[1].off != 0 {
 		t.Fatalf("reverse kept the CRYPTO order: %d, %d", frames[0].off, frames[1].off)
+	}
+	// PADDING belongs to the frame it was drawn before: later steps carry
+	// it along, and frames they add have none.
+	lead := `{"pad":{"lead":100}}`
+	pads := func(do string) []int {
+		frames, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, iniSpec(iniRule("", do)), 1), pkt)))
+		var p []int
+		for _, f := range frames {
+			p = append(p, f.pad)
+		}
+		return p
+	}
+	for do, want := range map[string]string{
+		`[` + lead + `,` + ping + `]`:               "[0 0 100]",
+		`[` + split + `,` + lead + `,` + rev + `]`:  "[0 100]",
+		`[` + lead + `,` + split + `]`:              "[100 0]",
+		`[` + split + `,` + lead + `,` + ping + `]`: "[0 0 100 0]",
+	} {
+		if got := fmt.Sprint(pads(do)); got != want {
+			t.Errorf("%s: PADDING %s, want %s", do, got, want)
+		}
 	}
 }
 

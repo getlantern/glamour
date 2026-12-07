@@ -15,6 +15,7 @@ func FuzzCompile(f *testing.F) {
 	f.Add([]byte(`{"shaping":1}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[1,3]},"p":50},"do":[{"inject":{"count":2,"size":100,"content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":2,"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":5}}]]}]}]}]},{"on":{"periodic_ms":1000,"while_active_ms":2000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"},"p":80},"do":[{"split":{"field":"crypto","pieces":{"uniform":[2,5]},"at":["tls.sni.middle"]}},{"choose":[{"weight":1,"do":[{"reorder":{"field":"frames","order":"shuffle"}},{"insert":{"frame":"ping","count":{"uniform":[0,3]}}}]},{"weight":1,"do":[{"pad":{"lead":{"uniform":[0,300]},"between":7}},{"encode":{"field":"crypto.length","width":{"uniform":[1,8]}}}]}]}]}]}`))
+	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":3,"at":["tls.sni.middle"]}},{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}},{"insert":{"frame":"ping","count":4,"at":"end"}},{"reorder":{"field":"frames","order":"reverse"}}]}]}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := CompileJSON(b, CompileOptions{})
 		if err != nil {
@@ -36,8 +37,16 @@ func FuzzCompile(f *testing.F) {
 			// ClientHello, never the ClientHello itself, and grow the
 			// packet by no more than QUIC was asked to leave.
 			ch := testClientHello(300)
-			for _, size := range []int{0, 1252} {
-				pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), size)
+			// One CRYPTO frame, and three out of order with a PING among
+			// them, as a scrambling stack writes.
+			multi := append(cryptoFrame(200, ch[200:]), 0x01)
+			multi = append(multi, cryptoFrame(0, ch[:90])...)
+			multi = append(multi, cryptoFrame(90, ch[90:200])...)
+			for _, c := range []struct {
+				frames []byte
+				size   int
+			}{{cryptoFrame(0, ch), 0}, {cryptoFrame(0, ch), 1252}, {multi, 0}, {multi, 1252}} {
+				pkt := buildInitial(t, quicVersion1, c.frames, c.size)
 				var s [32]byte
 				c, err := p.newFlow(Env{Role: RoleClient, Seed: &s}, clock{}, false)
 				if err != nil {

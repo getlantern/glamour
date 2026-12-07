@@ -458,7 +458,8 @@ func (p *Program) initialGrowth() int {
 }
 
 // initialState is a client flow's scratch space for rewriting Initials.
-// Only flows whose spec has an initial section allocate one.
+// Only flows whose spec rewrites Initials, by initial or by a quic.initial
+// rule, allocate one.
 type initialState struct {
 	out     [capWire]byte
 	pt      [capWire]byte // the decrypted payload, which frames point into
@@ -1188,7 +1189,8 @@ func (s *initialState) decoyFrame(i int, d *decoyCfg, r *prng, seed uint64) ifra
 	return iframe{kind: 0x06, off: int(d.offset.sample(r, seed)), data: b}
 }
 
-// split cuts the CRYPTO frames into at least the drawn number of pieces. It fails when the data has too few cut positions to get there.
+// split cuts the CRYPTO frames into at least the drawn number of pieces.
+// It fails when the data has too few cut positions to get there.
 func (s *initialState) split(pieces *dist, splitSNI bool, crypto []iframe, r *prng, seed uint64) ([]iframe, bool) {
 	if pieces == nil || len(crypto) == 0 {
 		return crypto, true
