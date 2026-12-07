@@ -67,25 +67,36 @@ type Datagram struct {
 type Batch struct {
 	d       []Datagram
 	bufs    [][]byte
+	next    int // the next buffer buf hands out; pushed and claimed ones are behind it
 	pending time.Duration
 }
 
-func (b *Batch) Reset()                { b.d, b.pending = b.d[:0], 0 }
+func (b *Batch) Reset()                { b.d, b.pending, b.next = b.d[:0], 0, 0 }
 func (b *Batch) Len() int              { return len(b.d) }
 func (b *Batch) At(i int) Datagram     { return b.d[i] }
 func (b *Batch) Datagrams() []Datagram { return b.d }
 
+// buf returns a free buffer. It stays free, and buf returns it again, until
+// a datagram is pushed or claim is called.
 func (b *Batch) buf() []byte {
-	i := len(b.d)
-	for len(b.bufs) <= i {
+	for len(b.bufs) <= b.next {
 		b.bufs = append(b.bufs, make([]byte, capWire))
 	}
-	return b.bufs[i][:capWire]
+	return b.bufs[b.next][:capWire]
+}
+
+// claim returns a buffer that later datagrams won't take: one for a
+// rewritten unit, which rules send after datagrams they build in buf.
+func (b *Batch) claim() []byte {
+	p := b.buf()
+	b.next++
+	return p
 }
 
 func (b *Batch) push(p []byte) {
 	b.d = append(b.d, Datagram{B: p, Delay: b.pending})
 	b.pending = 0
+	b.next++
 }
 
 var (

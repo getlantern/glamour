@@ -71,6 +71,7 @@ func TestRulesCompileRejects(t *testing.T) {
 		"delay after choose": `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"drop":{}}]}]}],[{"delay":{"ms":20}}]]}]}]`,
 		"match_next dropped": `[{"on":{` + dgOut + `},"do":[{"inject":{"size":"match_next","content":{"random":{}}}},{"drop":{}}]}]`,
 		"too many steps":     `[{"on":{` + dgOut + `},"do":[` + strings.TrimSuffix(strings.Repeat(`{"inject":{"count":0,"size":10,"content":{"random":{}}}},`, capRuleSteps+1), ",") + `]}]`,
+		"delay in choose":    `[{"on":{` + dgOut + `},"do":[{"choose":[{"weight":1,"do":[{"delay":{"ms":20}}]},{"weight":1,"do":[]}]}]}]`,
 		"timers together":    `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}}]},{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]`,
 	}
 	for name, rules := range cases {
@@ -83,6 +84,18 @@ func TestRulesCompileRejects(t *testing.T) {
 		"rules":[{"on":{` + dgOut + `},"do":[{"inject":{"count":2,"gap_ms":50,"size":100,"content":{"random":{}}}}]}]}`
 	if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
 		t.Error("prelude and rule blocking over 200 ms compiled")
+	}
+	// A tick fires periodic preludes and timer rules together.
+	js = `{"shaping":1,"prelude":[{"when":{"periodic_ms":2000,"while_active_ms":5000},"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}],
+		"rules":[{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]}`
+	if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+		t.Error("a periodic prelude and a timer rule over 200 ms together compiled")
+	}
+	// A write can wait for a tick, then block for its own gaps.
+	js = `{"shaping":1,"rules":[{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}}]},
+		{"on":{` + dgOut + `},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]}`
+	if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
+		t.Error("a tick and a write over 200 ms together compiled")
 	}
 }
 
@@ -313,5 +326,98 @@ func TestRuleNoAllocs(t *testing.T) {
 	}
 	if short {
 		t.Fatal("a tree was skipped, so the test measured the fallback")
+	}
+}
+
+// TestRuleAfterInitialRewrite: a rule's injected datagram must not land in
+// the buffer holding the rewritten Initial.
+func TestRuleAfterInitialRewrite(t *testing.T) {
+	plain := mustParse(t, "initial-split")
+	withRule := mustParse(t, "initial-split")
+	if err := json.Unmarshal([]byte(`[{"on":{`+dgOut+`,"where":{"flow_start":true}},"do":[{"inject":{"size":40,"content":{"random":{}}}}]}]`), &withRule.Rules); err != nil {
+		t.Fatal(err)
+	}
+	var want []byte
+	for _, s := range []*Spec{plain, withRule} {
+		p, err := Compile(s, CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr := newPair(t, p)
+		pkt := buildInitial(t, quicVersion1, cryptoFrame(0, testClientHello(300)), 1252)
+		_, dgs := pr.send(t, pkt)
+		last := dgs[len(dgs)-1].B
+		if want == nil {
+			if bytes.Equal(last, pkt) {
+				t.Fatal("initial-split left the Initial as it was")
+			}
+			want = last
+			continue
+		}
+		openInitial(t, quicVersion1, last)
+		// The rule draws after the rewrite, so the Initial is the same.
+		if len(dgs) != 2 || !bytes.Equal(last, want) {
+			t.Fatalf("sent %d datagrams; the Initial changed under the rule", len(dgs))
+		}
+	}
+}
+
+// h3Rule returns h3-tagged with one rule that injects the given content at
+// the second datagram.
+func h3Rule(t *testing.T, content string) *Program {
+	t.Helper()
+	s := mustParse(t, "h3-tagged")
+	if err := json.Unmarshal([]byte(`[{"on":{`+dgOut+`,"where":{"nth":2}},"do":[{"inject":{"size":40,"content":`+content+`}}]}]`), &s.Rules); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Compile(s, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+const (
+	h3Opener   = `{"template":[{"name":"a","bits":2,"kind":"const","value":3},{"name":"b","bits":6,"kind":"random"},{"name":"c","bytes":3,"kind":"random"},{"name":"d","bytes":4,"kind":"timestamp","unit":"s","epoch":"unix"},{"name":"e","bytes":8,"kind":"tag"}]}`
+	h3Distinct = `{"template":[{"name":"a","bits":2,"kind":"const","value":2},{"name":"b","bits":6,"kind":"random"},{"name":"c","bytes":3,"kind":"random"},{"name":"d","bytes":4,"kind":"timestamp","unit":"s","epoch":"unix"},{"name":"e","bytes":8,"kind":"tag"}]}`
+)
+
+func TestRuleInjectsAndMasquerade(t *testing.T) {
+	if !h3Rule(t, h3Distinct).Masquerade() {
+		t.Fatal("a tagged, timestamped, distinct rule inject turned masquerade off")
+	}
+	if h3Rule(t, `{"random":{}}`).Masquerade() {
+		t.Fatal("an untagged rule inject kept masquerade on")
+	}
+	if h3Rule(t, h3Opener).Masquerade() {
+		t.Fatal("a rule inject that looks like the opener kept masquerade on")
+	}
+}
+
+func TestServerRecognisesRuleInjects(t *testing.T) {
+	p := h3Rule(t, h3Distinct)
+	raw := listen(t)
+	srv, err := p.WrapPacketConn(raw, Env{Key: testKey}, ServerLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := p.WrapConn(dial(t, raw.LocalAddr()), Env{Key: testKey, Role: RoleClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkts := [][]byte{shortHeader(100, 1), shortHeader(100, 2)}
+	buf := make([]byte, 2048)
+	srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for _, pkt := range pkts {
+		if _, err := cli.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := srv.ReadFrom(buf)
+		if err != nil || !bytes.Equal(buf[:n], pkt) {
+			t.Fatalf("delivered %x (%v)", buf[:n], err)
+		}
+	}
+	if s := srv.Stats(); s.TagFail.Load()+s.Malformed.Load() != 0 {
+		t.Fatalf("the rule inject counted as %d tag failures, %d malformed", s.TagFail.Load(), s.Malformed.Load())
 	}
 }

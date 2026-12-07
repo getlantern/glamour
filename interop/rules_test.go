@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net"
 	"testing"
@@ -76,9 +77,64 @@ func TestRulesAgainstStockQUIC(t *testing.T) {
 	}
 }
 
+// TestInitialPlusRulesAgainstStockQUIC: rules see the rewritten Initial
+// and inject before it, and the handshake still completes.
+func TestInitialPlusRulesAgainstStockQUIC(t *testing.T) {
+	spec, err := glamour.BuiltinJSON("initial-split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(spec, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["rules"] = json.RawMessage(`[{"on":{"unit":"quic.datagram","dir":"out","where":{"flow_start":true}},"do":[{"inject":{"size":40,"content":{"random":{}}}}]}]`)
+	spec, _ = json.Marshal(m)
+	prog, err := glamour.CompileJSON(spec, glamour.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"glamour"}},
+		&quic.Config{Versions: []quic.Version{quic.Version1, quic.Version2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			go func() {
+				s, err := conn.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				io.Copy(s, s)
+				s.Close()
+			}()
+		}
+	}()
+	t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
+	for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+		for seed := byte(0); seed < 4; seed++ {
+			st := dialRules(t, prog, ln.Addr(), v, seed, prog.QUICHints(false).InitialPacketSize, false)
+			if st.opening == 0 || len(st.wire) < 2 || len(st.wire[0]) != 40 {
+				t.Fatalf("%v seed %d: the flow didn't open with the injected datagram", v, seed)
+			}
+			// The rewritten Initial after it is intact and still cut.
+			if n := len(cryptoFrames(t, v, st.wire[1])); n < 2 {
+				t.Fatalf("%v seed %d: %d CRYPTO frames in the first Initial", v, seed, n)
+			}
+		}
+	}
+}
+
 // wireStats compares what quic-go wrote with what went on the wire.
 type wireStats struct {
 	opening, copies, dropped, after, timer int
+	wire                                   [][]byte
 }
 
 func (w *wireStats) add(o wireStats) {
@@ -159,6 +215,7 @@ func dialRules(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version
 	}
 	pc.rec.mu.Lock()
 	ws := compareWire(pc.rec.out, wire.sent())
+	ws.wire = wire.sent()
 	pc.rec.mu.Unlock()
 	return ws
 }

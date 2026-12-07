@@ -44,7 +44,7 @@ like `flow_start`, `nth`, `every_packets` and a percent chance `p`, or a
 `periodic_ms` timer) with an action tree of `inject`, `duplicate`, `drop`,
 `delay` (on created units only) and `choose` steps. The compiler bounds
 every tree (16 rules, 32 steps, depth 4, 8 units out, 16 injected, 200 ms
-blocking per write shared with prelude gaps), a tree applies whole or not
+blocking per write, shared with prelude gaps and any timer tick it waits for), a tree applies whole or not
 at all, and every unit it creates counts against the per-flow budget.
 A spec with rules needs `glamour_v1.2`.
 `prog.Transport(df)` returns the values to apply over

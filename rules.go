@@ -113,6 +113,11 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 	if timers && tick > int64(p.lim.gapMS) {
 		return fmt.Errorf("rules: timers due together can block writes for %d ms, over the %d ms cap", tick, p.lim.gapMS)
 	}
+	// A tick holds the write lock while it sleeps, so a write can wait
+	// out a tick and then its own gaps: §5's 200 ms is for both.
+	if timers && preWrite+worst+tick > int64(p.lim.gapMS) {
+		return fmt.Errorf("rules: a write can wait %d ms for a tick and then block %d ms itself, over the %d ms cap", tick, preWrite+worst, p.lim.gapMS)
+	}
 	for i, r := range p.rules {
 		if r.timer || !r.always() {
 			continue

@@ -93,12 +93,12 @@ func (p *Program) newFlow(e Env, clk clock, df bool) (*flow, error) {
 
 func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 	f.save()
-	n0, pending0 := len(out.d), out.pending
+	n0, pending0, next0 := len(out.d), out.pending, out.next
 	if err := f.encode(out, pkt, now); err != nil {
 		// Leave no trace: the caller may retry, and external callers have
 		// no way to undo a half-applied encode themselves.
 		f.unsent()
-		out.d, out.pending = out.d[:n0], pending0
+		out.d, out.pending, out.next = out.d[:n0], pending0, next0
 		return err
 	}
 	return nil
