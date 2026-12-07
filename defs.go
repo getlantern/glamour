@@ -16,7 +16,9 @@ const (
 
 // validName is the rule Parse applies to every key, plus a length cap, so
 // a spec built in Go meets the same rule as one parsed from JSON.
-func validName(s string) bool { return len(s) <= 32 && snakeCase(s) }
+// "messages" is reserved: Parse exempts the keys under it from that rule,
+// for framing's message names.
+func validName(s string) bool { return len(s) <= 32 && snakeCase(s) && s != "messages" }
 
 // expandDefs returns s with each use step replaced by its def's steps, params
 // substituted, and no defs: the spec Compile hashes and compiles (§17.3). s is
@@ -101,7 +103,7 @@ func checkDefs(defs map[string]DefSpec) error {
 		if len(d.Do) == 0 {
 			return fmt.Errorf("%s.do: a def needs at least one step", at)
 		}
-		if err := noUse(d.Do, at+".do"); err != nil {
+		if err := noUse(d.Do, at+".do", 1); err != nil {
 			return err
 		}
 		if n := countSteps(d.Do); n > capRuleSteps {
@@ -140,20 +142,24 @@ func (d *Dist) paramAlone() bool {
 }
 
 // noUse rejects use and with in a def's body: a def never expands another,
-// so there is no recursion.
-func noUse(ss []StepSpec, path string) error {
+// so there is no recursion. It also bounds the body's depth, which a spec
+// built in Go could make cyclic, before anything else walks it.
+func noUse(ss []StepSpec, path string, depth int) error {
+	if depth > capRuleDepth {
+		return fmt.Errorf("%s: nested deeper than the cap of %d", path, capRuleDepth)
+	}
 	for i := range ss {
 		at := fmt.Sprintf("%s[%d]", path, i)
 		if ss[i].Use != "" || ss[i].With != nil {
 			return fmt.Errorf("%s: a def can't use another def", at)
 		}
 		for j := range ss[i].Choose {
-			if err := noUse(ss[i].Choose[j].Do, fmt.Sprintf("%s.choose[%d].do", at, j)); err != nil {
+			if err := noUse(ss[i].Choose[j].Do, fmt.Sprintf("%s.choose[%d].do", at, j), depth+1); err != nil {
 				return err
 			}
 		}
 		for j := range ss[i].Branches {
-			if err := noUse(ss[i].Branches[j], fmt.Sprintf("%s.branches[%d]", at, j)); err != nil {
+			if err := noUse(ss[i].Branches[j], fmt.Sprintf("%s.branches[%d]", at, j), depth+1); err != nil {
 				return err
 			}
 		}
@@ -271,9 +277,6 @@ func (e *expander) list(ss []StepSpec, path, xpath string, n *int) ([]StepSpec, 
 		if err != nil {
 			return nil, fmt.Errorf("%s: use %q: %w", at, st.Use, err)
 		}
-		if e.bytes > capSpecBytes {
-			return nil, fmt.Errorf("%s: use %q expands the spec past the %d-byte cap", at, st.Use, capSpecBytes)
-		}
 		e.used[st.Use] = true
 		first := len(out)
 		out = append(out, steps...)
@@ -288,10 +291,13 @@ func (e *expander) list(ss []StepSpec, path, xpath string, n *int) ([]StepSpec, 
 
 // substitute decodes a fresh copy of a def's steps, which shares nothing
 // with the def, and puts each param's value in its place. It counts the
-// bytes this adds to the spec.
+// bytes this adds to the spec, and stops at the spec size cap before
+// decoding a value that would pass it.
 func (e *expander) substitute(name string, vals map[string][]byte) ([]StepSpec, error) {
 	body := e.body[name]
-	e.bytes += len(body)
+	if e.bytes += len(body); e.bytes > capSpecBytes {
+		return nil, errExpandCap
+	}
 	var out []StepSpec
 	if err := strictUnmarshal(body, &out); err != nil {
 		return nil, err
@@ -301,7 +307,9 @@ func (e *expander) substitute(name string, vals map[string][]byte) ([]StepSpec, 
 			return nil
 		}
 		v := vals[d.Param]
-		e.bytes += len(v)
+		if e.bytes += len(v); e.bytes > capSpecBytes {
+			return errExpandCap
+		}
 		var x Dist
 		if err := json.Unmarshal(v, &x); err != nil {
 			return err
@@ -311,6 +319,8 @@ func (e *expander) substitute(name string, vals map[string][]byte) ([]StepSpec, 
 	})
 	return out, err
 }
+
+var errExpandCap = fmt.Errorf("expands the spec past the %d-byte cap", capSpecBytes)
 
 var distType = reflect.TypeOf(Dist{})
 

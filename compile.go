@@ -470,10 +470,11 @@ func (p *Program) compile(s *Spec) error {
 	if err != nil {
 		return err
 	}
-	// The canonical JSON is what a client parses, so it meets Parse's cap
-	// even when defs expanded it past the spec as written.
+	// The canonical JSON is what a client parses, so it meets Parse's cap,
+	// however much defs, or spelling every field out, made it outgrow the
+	// spec as written.
 	if len(canon) > capSpecBytes {
-		return fmt.Errorf("the spec expands to %d bytes, over the %d-byte cap", len(canon), capSpecBytes)
+		return fmt.Errorf("the canonical spec is %d bytes, over the %d-byte cap", len(canon), capSpecBytes)
 	}
 	p.canonical = canon
 	p.hash = sha256.Sum256(canon)

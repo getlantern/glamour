@@ -167,7 +167,7 @@ func TestDefsExpandPastSpecCap(t *testing.T) {
 		t.Fatalf("the spec as written is %d bytes", len(js))
 	}
 	_, err := CompileJSON([]byte(js), CompileOptions{})
-	if err == nil || !strings.Contains(err.Error(), `rules[11].do[0]: use "d" expands the spec past the 16384-byte cap`) {
+	if err == nil || !strings.Contains(err.Error(), `rules[11].do[0]: use "d": expands the spec past the 16384-byte cap`) {
 		t.Fatalf("got %v", err)
 	}
 	// Expansion that stays within its budget can still take a large spec
@@ -178,7 +178,7 @@ func TestDefsExpandPastSpecCap(t *testing.T) {
 		t.Fatalf("the spec as written is %d bytes", len(js))
 	}
 	_, err = CompileJSON([]byte(js), CompileOptions{})
-	if err == nil || !strings.Contains(err.Error(), "the spec expands to") {
+	if err == nil || !strings.Contains(err.Error(), "the canonical spec is") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -195,8 +195,12 @@ func TestDefsExpansionIsCheap(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		_, err := CompileJSON([]byte(js), CompileOptions{})
 		runtime.ReadMemStats(&after)
-		if err == nil {
-			t.Fatalf("%d rules: compiled", nrules)
+		want := "expands the spec past"
+		if nrules > capRules {
+			want = fmt.Sprintf("rules: %d rules, over the cap of %d", nrules, capRules)
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%d rules: got %v, want %q", nrules, err, want)
 		}
 		if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; mb > 8 {
 			t.Fatalf("%d rules: compiling allocated %d MB before it refused: %v", nrules, mb, err)
@@ -235,6 +239,51 @@ func TestDefsErrorSpans(t *testing.T) {
 	_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"d":{"do":[{"inject":{"size":40,"content":{"random":{}}}},{"inject":{"size":40,"content":{"random":{}}}}]}},
 	  "rules":[{"on":{`+dgOut+`},"do":[{"use":"d"},{"delay":{"ms":5}}]}]}`), CompileOptions{})
 	if err == nil || !strings.Contains(err.Error(), `do[2]`) || !strings.Contains(err.Error(), `(after expanding defs: do[0] to do[1] are use "d" at rules[0].do[0])`) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// One use stops at the byte budget, partway through its params, however
+// many large values they substitute.
+func TestDefsBudgetWithinAUse(t *testing.T) {
+	var ch []string
+	for i := 0; i < 600; i++ {
+		ch = append(ch, fmt.Sprintf("[%d,1]", i))
+	}
+	v := `{"param":"v"}`
+	step := `{"inject":{"count":` + v + `,"gap_ms":` + v + `,"size":` + v + `,"content":{"random":{}}}}`
+	body := strings.TrimSuffix(strings.Repeat(step+",", 30), ",")
+	js := `{"shaping":1,"defs":{"d":{"params":{"v":{"choice":[` + strings.Join(ch, ",") + `]}},"do":[` + body + `]}},
+	  "rules":[{"on":{` + dgOut + `},"do":[{"use":"d"}]}]}`
+	if len(js) > capSpecBytes {
+		t.Fatalf("the spec as written is %d bytes", len(js))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := CompileJSON([]byte(js), CompileOptions{})
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "expands the spec past") {
+		t.Fatalf("got %v", err)
+	}
+	if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; mb > 4 {
+		t.Fatalf("compiling allocated %d MB before it refused", mb)
+	}
+}
+
+// A def built in Go can't hang Compile with a cycle.
+func TestDefsGoBuiltCycle(t *testing.T) {
+	ss := []StepSpec{{Duplicate: &struct{}{}}}
+	ss[0].Branches = [][]StepSpec{ss}
+	s := &Spec{Shaping: 1, Defs: map[string]DefSpec{"d": {Do: ss}}}
+	if _, err := Compile(s, CompileOptions{}); err == nil || !strings.Contains(err.Error(), "nested deeper than the cap") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// "messages" is reserved: Parse lets keys under it skip the snake_case rule.
+func TestDefsReservedName(t *testing.T) {
+	_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"messages":{"do":[{"insert":{"frame":"ping"}}]}},"rules":[{"on":{`+iniOut+`},"do":[{"use":"messages"}]}]}`), CompileOptions{})
+	if err == nil || !strings.Contains(err.Error(), "defs.messages: a name") {
 		t.Fatalf("got %v", err)
 	}
 }

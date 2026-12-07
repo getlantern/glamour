@@ -2,7 +2,6 @@ package glamour
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
@@ -52,8 +51,10 @@ func asRules(t *testing.T, name string) (*Program, error) {
 		t.Fatal(err)
 	}
 	s.Prelude, s.Initial, s.Expect = nil, nil, nil
-	if err := json.Unmarshal([]byte(builtinRules[name]), &s.Rules); err != nil {
-		t.Fatal(err)
+	// Strictly, as Parse reads a spec: a rule form with a field Parse
+	// wouldn't take proves nothing.
+	if err := strictUnmarshal([]byte(builtinRules[name]), &s.Rules); err != nil {
+		return nil, err
 	}
 	return Compile(s, CompileOptions{})
 }
