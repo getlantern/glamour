@@ -903,7 +903,8 @@ but never loosen them.
 | Limit | Value | Why |
 |---|---|---|
 | Spec JSON size / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
-| Rules per spec / steps per tree / tree depth / outputs per unit (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
+| Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
+| `delay` per unit; blocking per write, total, shared with `gap_ms` (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
 | Prelude datagrams / bytes per flow, and units any rule creates (§17.2) | 64 / 64 KiB | stops a bad spec from becoming a flood |
 | Blocking `gap_ms` per write, total | 200 ms | it stalls quic-go's send loop |
@@ -1748,10 +1749,13 @@ ClientHello never are, because the stack has hashed them (§3.4).
 predicates over its fields (equals, in a range, present, the n-th such unit
 in the flow, the flow's phase); `p` is the percent chance the rule fires,
 an integer distribution over 0–100, sampled per unit or per flow (§3,
-`resample`). `carries: client_hello` means the unit holds the ClientHello's
-first byte, the packet §3.4's decoys go into. A trigger may instead name a
-timer event, `after_idle_ms` or `periodic_ms`, which carries no unit, so
-its tree can only inject.
+`resample`). On `quic.initial`, `carries: client_hello` means the unit
+holds the ClientHello's complete 4-byte header at offset 0, the packet
+§3.4's decoys go into. On `quic.datagram`, today's prelude triggers are
+predicates: `flow_start`, `every_packets`, `after_idle_ms` (the datagram
+that resumes the flow) and `client_hello`, §3.1's header-only test. A
+trigger may instead name the timer event `periodic_ms`, which carries no
+unit, so its tree can only inject.
 
 **Action trees.** `do` is a list of steps. Most steps change the unit and
 pass it on. A branching step turns one unit into several and must end its
@@ -1769,8 +1773,8 @@ its unit, and `drop` sends nothing. The first actions are:
 | `encode` | picks a field's encoding: varint width, letter case, line ending | 1 |
 | `pad` | places padding: PADDING bytes, a padding extension, whitespace | 1 |
 | `reorder` | reorders sub-units: keep, reverse, shuffle, or a drawn permutation | 1 |
-| `delay` | holds a unit a rule created (injected, duplicated, or a `segment` piece after the first) or a TCP write piece, for a drawn time. Never a real QUIC packet beyond `inject`'s gap: timing real QUIC packets fights its pacing (§12) | 1 |
-| `inject` | sends extra units built from a §3.1 content kind before or after the unit, with `count`, `gap_ms` (which may hold the real unit, within §5's 200 ms), `size` (including `match_next`) and `set` as §3.1 defines them | 1, plus the injected ones |
+| `delay` | holds a unit a rule created (injected, duplicated, or a `segment` piece after the first) or a TCP write piece, for a drawn time within §5's caps. Never a real QUIC packet beyond `inject`'s gap: timing real QUIC packets fights its pacing (§12) | 1 |
+| `inject` | sends extra units built from a §3.1 content kind before or after the unit, with a prelude's parameters (§3.1, §4.2): `count`, `gap_ms` (which may hold the real unit, within §5's 200 ms), `size` with `match_next` and `size_fallback`, and `set` | 1, plus up to 16 injected |
 | `drop` | sends nothing | 0 |
 | `choose` | runs one of several step lists, picked by weight | — |
 
@@ -1784,20 +1788,24 @@ rules with the same JSON-pointer edits as everything else.
    §17.6 excludes, so an inbound action needs its own entry saying what it
    can see. Servers run framing and the normalizer, not rules.
 2. **Matching.** Units nest: an Initial sits inside a datagram, a
-   ClientHello inside a TCP write. Inner units are matched and rewritten
-   first, and rules on the outer unit then see the result. For each unit
-   the first rule in order whose trigger fires runs. A rule whose `p` draws
-   no falls through to the next. Explicit `rules` come first, then the
-   lowered `initial`, then the lowered `prelude`. The compiler notes a rule
-   an earlier one shadows. Timer events fire every rule that names them.
+   ClientHello inside a TCP write. Today's pipeline runs first, as it does
+   now: the preludes, then the `initial` rewrite. Rules then run on what it
+   produced, inner units first, and rules on an outer unit see the inner
+   rewrite's result. Injected units aren't matched again. For each unit the
+   first rule in order whose trigger fires runs. A rule whose `p` draws no
+   falls through to the next; a rule whose tree doesn't fit doesn't, and
+   the unit goes out as the earlier stages left it. The compiler notes a
+   rule an earlier one shadows. A spec can't have both `initial` and a
+   `quic.initial` rule, so an Initial is never rewritten twice. Timer
+   events fire every rule that names them.
 3. **Whole trees.** All of a tree's draws are made first, in tree order,
    from the flow's PRNG, then the tree applies as drawn or not at all,
    which keeps §3.4's rule against unplanned shapes. Fillers (`pad`,
    `encode`) trim to the room instead. For a tree with `engine` steps that
-   doesn't fit, the fallback drops its `client_only` cuts and inserts but
+   doesn't fit, the fallback drops its `client_only` cuts and inserts and
    reuses every draw, so the `engine` steps keep the values the full tree
-   chose, as §3.4's fallback does today. A `choose` draws its branch first;
-   each branch's draws follow.
+   chose. A `choose` draws its branch first; each branch's draws follow.
+   Today's `initial` keeps its own draw order (§3.4).
 4. **Budgets.** Every unit a rule creates (`inject`, `duplicate`,
    `segment`) counts against §5's per-flow budget of 64 datagrams and
    64 KiB, not only preludes, so no rule turns into a flood.
@@ -1823,8 +1831,8 @@ what rules produce. Three things from Proteus shape this design:
 - **One format language.** Proteus declares a message as typed fields with
   semantics. Framing's header fields (§3.2) and the field schemas of rule
   units (§17.3) should be one type system, so a field kind added for one is
-  usable by the other, and a protocol whose wire format the language can
-  describe becomes a layer declared in a spec, with no code (§17.3).
+  usable by the other, and a protocol glamour runs on both ends can be
+  declared in a spec, with no code (§17.3).
 - **Phases.** Proteus sequences messages by role and phase, handshake then
   data. A trigger's `where` can name the flow's phase as framing defines
   it, so a rule can target the first data message rather than a count.
@@ -1841,14 +1849,16 @@ while older clients still connect. glamour gets the same from levels
 keyed tag (§3.2) rather than by trial parsing, which needs no compatibility
 between them.
 
-**Today's sections are shorthand.** `prelude` (§3.1) and `initial` (§3.4)
-stay valid, and the compiler lowers them into rules, which `Explain`
-prints. `crypto.pieces` and `split_sni` become `split`, `order` becomes
-`reorder`, `ping`, `ack` and `decoy` become `insert`, `header.reserved_bits`
+**Today's sections stay.** `prelude` (§3.1) and `initial` (§3.4) keep
+their own code, so every existing spec keeps sending the same bytes and
+keeps its bandit arm (§3's hash). The grammar can express each of them, and
+§17.3's shipped defs are where they go, but retiring them into rules changes
+the bytes they send. That is a major-version change (`"shaping": 2`, §8.4),
+not part of v1. Their operations map onto actions this way:
+`crypto.pieces` and `split_sni` become `split`, `order` becomes `reorder`, `ping`, `ack` and `decoy` become `insert`, `header.reserved_bits`
 becomes `tamper`, `padding` becomes `pad`, and the varint widths become
-`encode`. A prelude becomes a `quic.datagram` rule that injects before the
-unit, with `flow_start`, `client_hello` and `every_packets` as `where`
-predicates. Written as a rule, the shipped `initial-decoy` (§4.8) is:
+`encode`, and a prelude is a `quic.datagram` rule that injects before the
+unit. As a rule, the shipped `initial-decoy` (§4.8) would be:
 
 ```jsonc
 { "on": { "unit": "quic.initial", "dir": "out" },
@@ -1862,10 +1872,10 @@ predicates. Written as a rule, the shipped `initial-decoy` (§4.8) is:
 
 The ACK goes first and the decoy just before the real CRYPTO frames, the
 order §3.4 sends them in, and a decoy CRYPTO frame goes only into the
-Initial holding the ClientHello's first byte, as `insert`'s entry
-requires. The Pakistan program adds leading PADDING and puts its decoy at
-offset 4096. That is a `pad` step plus a lower `offset` range,
-once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from §17.1
+Initial holding the ClientHello's complete 4-byte header at offset 0, as
+`insert`'s entry requires. The Pakistan program adds leading PADDING and
+puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
+range, once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from §17.1
 needs no new grammar, only the TLS and TCP layers:
 
 ```jsonc
@@ -1911,9 +1921,9 @@ That makes growth safe:
   (§8.3, §8.4). An older build never receives a name it doesn't know.
 - **Stable meanings.** Within a major version an entry's or shipped def's
   meaning never changes. Parameters are only added, with defaults that keep
-  the old behaviour. A changed meaning is a new name. The bandit's arm hash
-  (§3) is taken over the lowered spec, so two specs that send the same
-  bytes share an arm and two that don't never do.
+  the old behaviour. A changed meaning is a new name. That keeps §3's arm
+  hash, taken over the spec as written, meaning the same bytes across
+  client versions.
 - **A machine-readable vocabulary.** `glamour vocab --level N` prints every
   entry with its parameters, ranges, classes and bounds as a JSON schema.
   CircumVolve's mutation and crossover work over that schema, so a new
@@ -1932,10 +1942,11 @@ That makes growth safe:
   tests, and so does binding any layer to a transport.
 - **Reuse.** A spec's `defs` name step lists, and `{ "use": "name", "with":
   { ... } }` expands one, with parameters, at compile time. There is no
-  recursion, and an expansion counts toward the bounds. glamour's builtins
-  (`initial-split`, `initial-decoy`, §4) become shipped defs, so a named
-  strategy is a library spec, never a code path. A shipped def is a
-  registry entry like any other, with a level.
+  recursion, and an expansion counts toward the bounds. New named
+  strategies ship as defs, so a named strategy is a library spec, never a
+  code path; today's builtins (`initial-split`, `initial-decoy`, §4) move
+  there in `"shaping": 2` (§17.2). A shipped def is a registry entry like
+  any other, with a level.
 - **Fixed caps.** Rules per spec, steps per tree, tree depth and outputs per
   unit have caps (§5's table), so compile time and per-packet work stay bounded
   however large the vocabulary grows.
@@ -1947,9 +1958,9 @@ That makes growth safe:
 
 A primitive below is any vocabulary entry of §17.3.
 
-1. **Primitives, not strategies.** A named strategy, such as `initial-decoy`,
-   is a spec built from primitives, a shipped def (§17.3), never its own
-   code path.
+1. **Primitives, not strategies.** A new named strategy is a spec built
+   from primitives, a shipped def (§17.3), never its own code path.
+   `prelude` and `initial` keep theirs until `"shaping": 2` (§17.2).
 2. **Carriage apart from content.** Carriage is how bytes travel:
    segmentation, frame layout, PADDING, decoys, injected datagrams, timing of
    injected datagrams. It is glamour's core and doesn't depend on the stack.
@@ -2033,8 +2044,8 @@ A primitive below is any vocabulary entry of §17.3.
 ### 17.5 QUIC Initial gaps
 
 Mapping the 6 QUIC programs onto §3.4. C1a (PR #9) implements the
-PADDING, varint-width and punycode rows as `initial` shorthand, which lowers
-to `pad`, `encode` and the SNI transform (§17.2):
+PADDING, varint-width and punycode rows in `initial`; as rules they are
+`pad`, `encode` and the SNI transform (§17.2):
 
 | Gap | Programs | Class | Change |
 |---|---|---|---|
@@ -2115,11 +2126,11 @@ correct answer arrives, through the same compile-first and repeat rules.
 
 | Phase | Work |
 |---|---|
-| G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` lower into rules, with golden tests that the lowered spec sends the same bytes |
+| G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
 | G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
-C1a (PR #9) ships as shorthand that G1 lowers. G1 and G3's DNS layer don't
+C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
 depend on the lantern-box integration (§16 phases 1, 3 and 4). Nothing
 evolved reaches users before those ship.
