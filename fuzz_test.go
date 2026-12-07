@@ -10,7 +10,7 @@ func FuzzCompile(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte(`{"shaping":1}`))
-	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[1,3]},"p":50},"do":[{"inject":{"count":2,"size":"match_next","content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":2,"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":5}}]]}]}]}]},{"on":{"periodic_ms":1000,"while_active_ms":2000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}]}`))
+	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[1,3]},"p":50},"do":[{"inject":{"count":2,"size":100,"content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":2,"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":5}}]]}]}]}]},{"on":{"periodic_ms":1000,"while_active_ms":2000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}]}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := CompileJSON(b, CompileOptions{})
 		if err != nil {

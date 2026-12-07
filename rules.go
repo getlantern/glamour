@@ -266,10 +266,10 @@ func (c *treeCompiler) list(ss []StepSpec, path string, depth int, real bool) ([
 		}
 		out = append(out, st)
 	}
-	if len(out) > 0 && out[len(out)-1].kind == sDrop {
+	if minUnits(out) == 0 {
 		for i := range out {
 			if out[i].kind == sInject && out[i].inj.size != nil && out[i].inj.size.kind == distMatchNext {
-				return nil, fmt.Errorf("%s[%d].inject: size match_next needs a unit after it, and the list drops it", path, i)
+				return nil, fmt.Errorf("%s[%d].inject: size match_next needs a unit after it, and the list may drop every unit", path, i)
 			}
 		}
 	}
@@ -629,7 +629,7 @@ func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64)
 	if hasUnit && pl.copies > 0 {
 		pl.copies-- // the first is the unit itself
 	}
-	pl.bytes += pl.copies * (len(pkt) + f.p.overhead)
+	pl.bytes += pl.copies * f.copyBound(pkt)
 	if f.injected+pl.injected+pl.copies > f.p.lim.perFlow || f.injBytes+pl.bytes > f.p.lim.bytesPerFlow {
 		if !hasUnit {
 			return false, nil
@@ -637,15 +637,23 @@ func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64)
 		return f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
 	}
 	f.injected += pl.copies
-	f.injBytes += pl.copies * (len(pkt) + f.p.overhead)
+	units := 0
 	for i := 0; i < pl.n; i++ {
 		it := &pl.items[i]
 		out.pending += it.hold
 		if it.inj == nil {
+			n0 := len(out.d)
 			o, err := f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
 			opened = opened || o
 			if err != nil {
 				return opened, err
+			}
+			// A copy is charged what it put on the wire: framing may
+			// pad it or cut it into fragments.
+			if units++; units > 1 || !hasUnit {
+				for _, d := range out.d[n0:] {
+					f.injBytes += len(d.B)
+				}
 			}
 			continue
 		}
@@ -659,6 +667,20 @@ func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64)
 		out.push(b[:n])
 	}
 	return opened, nil
+}
+
+// copyBound is the most wire bytes one framed copy of pkt can take:
+// padding raises a datagram to at most the wire cap, and fragmenting cuts
+// it into at most the fragment cap of them.
+func (f *flow) copyBound(pkt []byte) int {
+	p := f.p
+	switch {
+	case len(p.layers) == 0:
+		return len(pkt)
+	case p.frag != nil:
+		return p.lim.fragments * p.lim.wire
+	}
+	return p.lim.wire
 }
 
 // trigger describes when a rule fires, for Explain.

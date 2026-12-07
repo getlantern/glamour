@@ -200,11 +200,11 @@ func (s *Span) UnmarshalJSON(b []byte) error {
 		*s = Span{n, n}
 		return nil
 	}
-	var r [2]int64
-	if err := json.Unmarshal(b, &r); err != nil {
+	var r []int64
+	if err := json.Unmarshal(b, &r); err != nil || len(r) != 2 {
 		return errors.New("want a number or [lo, hi]")
 	}
-	*s = r
+	*s = Span{r[0], r[1]}
 	return nil
 }
 

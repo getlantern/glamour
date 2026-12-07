@@ -33,46 +33,50 @@ func TestRulesCompileRejects(t *testing.T) {
 		many[i] = `{"on":{` + dgOut + `},"do":[]}`
 	}
 	cases := map[string]string{
-		"unknown unit":       `[{"on":{"unit":"quic.stream","dir":"out"},"do":[]}]`,
-		"dir in":             `[{"on":{"unit":"quic.datagram","dir":"in"},"do":[]}]`,
-		"no dir":             `[{"on":{"unit":"quic.datagram"},"do":[]}]`,
-		"no trigger":         `[{"on":{},"do":[]}]`,
-		"unit and timer":     `[{"on":{` + dgOut + `,"periodic_ms":2000,"while_active_ms":5000},"do":[]}]`,
-		"missing do":         `[{"on":{` + dgOut + `}}]`,
-		"two actions":        `[{"on":{` + dgOut + `},"do":[{"drop":{},"duplicate":{}}]}]`,
-		"no action":          `[{"on":{` + dgOut + `},"do":[{}]}]`,
-		"drop not last":      `[{"on":{` + dgOut + `},"do":[{"drop":{}},` + inj + `]}]`,
-		"delay real unit":    `[{"on":{` + dgOut + `},"do":[{"delay":{"ms":10}}]}]`,
-		"delay shared list":  `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"delay":{"ms":10}}]]}]}]`,
-		"delay over cap":     `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":201}}]]}]}]`,
-		"three branches":     `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[],[],[]]}]}]`,
-		"branches on inject": `[{"on":{` + dgOut + `},"do":[{"inject":{"size":100,"content":{"random":{}}},"branches":[[]]}]}]`,
-		"too deep":           `[{"on":{` + dgOut + `},"do":[` + nest(capRuleDepth+1) + `]}]`,
-		"too many outputs":   `[{"on":{` + dgOut + `},"do":[` + nest(4) + `]}]`,
-		"too many injected":  `[{"on":{` + dgOut + `},"do":[{"inject":{"count":9,"size":100,"content":{"random":{}}}},{"inject":{"count":8,"size":100,"content":{"random":{}}}}]}]`,
-		"too much blocking":  `[{"on":{` + dgOut + `},"do":[{"inject":{"count":3,"gap_ms":70,"size":100,"content":{"random":{}}}}]}]`,
-		"match_next after":   `[{"on":{` + dgOut + `},"do":[{"inject":{"at":"after","size":"match_next","content":{"random":{}}}}]}]`,
-		"bad at":             `[{"on":{` + dgOut + `},"do":[{"inject":{"at":"middle","size":100,"content":{"random":{}}}}]}]`,
-		"p over 100":         `[{"on":{` + dgOut + `,"p":101},"do":[]}]`,
-		"one choice":         `[{"on":{` + dgOut + `},"do":[{"choose":[{"weight":1,"do":[]}]}]}]`,
-		"zero weight":        `[{"on":{` + dgOut + `},"do":[{"choose":[{"weight":0,"do":[]},{"weight":1,"do":[]}]}]}]`,
-		"nth zero":           `[{"on":{` + dgOut + `,"where":{"nth":0}},"do":[]}]`,
-		"nth reversed":       `[{"on":{` + dgOut + `,"where":{"nth":[5,2]}},"do":[]}]`,
-		"timer duplicate":    `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"duplicate":{}}]}]`,
-		"timer drop":         `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"drop":{}}]}]`,
-		"timer where":        `[{"on":{"periodic_ms":2000,"while_active_ms":5000,"where":{"nth":1}},"do":[]}]`,
-		"timer too fast":     `[{"on":{"periodic_ms":10,"while_active_ms":5000},"do":[]}]`,
-		"timer forever":      `[{"on":{"periodic_ms":2000},"do":[]}]`,
-		"timer match_next":   `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"inject":{"size":"match_next","content":{"random":{}}}}]}]`,
-		"too many rules":     `[` + strings.Join(many, ",") + `]`,
-		"bad content":        `[{"on":{` + dgOut + `},"do":[{"inject":{"content":{"random":{}}}}]}]`,
-		"unknown key":        `[{"on":{` + dgOut + `},"do":[{"tamper":{}}]}]`,
-		"delay only copy":    `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"drop":{}}],[{"delay":{"ms":20}}]]}]}]`,
-		"delay after choose": `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"drop":{}}]}]}],[{"delay":{"ms":20}}]]}]}]`,
-		"match_next dropped": `[{"on":{` + dgOut + `},"do":[{"inject":{"size":"match_next","content":{"random":{}}}},{"drop":{}}]}]`,
-		"too many steps":     `[{"on":{` + dgOut + `},"do":[` + strings.TrimSuffix(strings.Repeat(`{"inject":{"count":0,"size":10,"content":{"random":{}}}},`, capRuleSteps+1), ",") + `]}]`,
-		"delay in choose":    `[{"on":{` + dgOut + `},"do":[{"choose":[{"weight":1,"do":[{"delay":{"ms":20}}]},{"weight":1,"do":[]}]}]}]`,
-		"timers together":    `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}}]},{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]`,
+		"unknown unit":             `[{"on":{"unit":"quic.stream","dir":"out"},"do":[]}]`,
+		"dir in":                   `[{"on":{"unit":"quic.datagram","dir":"in"},"do":[]}]`,
+		"no dir":                   `[{"on":{"unit":"quic.datagram"},"do":[]}]`,
+		"no trigger":               `[{"on":{},"do":[]}]`,
+		"unit and timer":           `[{"on":{` + dgOut + `,"periodic_ms":2000,"while_active_ms":5000},"do":[]}]`,
+		"missing do":               `[{"on":{` + dgOut + `}}]`,
+		"two actions":              `[{"on":{` + dgOut + `},"do":[{"drop":{},"duplicate":{}}]}]`,
+		"no action":                `[{"on":{` + dgOut + `},"do":[{}]}]`,
+		"drop not last":            `[{"on":{` + dgOut + `},"do":[{"drop":{}},` + inj + `]}]`,
+		"delay real unit":          `[{"on":{` + dgOut + `},"do":[{"delay":{"ms":10}}]}]`,
+		"delay shared list":        `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"delay":{"ms":10}}]]}]}]`,
+		"delay over cap":           `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":201}}]]}]}]`,
+		"three branches":           `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[],[],[]]}]}]`,
+		"branches on inject":       `[{"on":{` + dgOut + `},"do":[{"inject":{"size":100,"content":{"random":{}}},"branches":[[]]}]}]`,
+		"too deep":                 `[{"on":{` + dgOut + `},"do":[` + nest(capRuleDepth+1) + `]}]`,
+		"too many outputs":         `[{"on":{` + dgOut + `},"do":[` + nest(4) + `]}]`,
+		"too many injected":        `[{"on":{` + dgOut + `},"do":[{"inject":{"count":9,"size":100,"content":{"random":{}}}},{"inject":{"count":8,"size":100,"content":{"random":{}}}}]}]`,
+		"too much blocking":        `[{"on":{` + dgOut + `},"do":[{"inject":{"count":3,"gap_ms":70,"size":100,"content":{"random":{}}}}]}]`,
+		"match_next after":         `[{"on":{` + dgOut + `},"do":[{"inject":{"at":"after","size":"match_next","content":{"random":{}}}}]}]`,
+		"bad at":                   `[{"on":{` + dgOut + `},"do":[{"inject":{"at":"middle","size":100,"content":{"random":{}}}}]}]`,
+		"p over 100":               `[{"on":{` + dgOut + `,"p":101},"do":[]}]`,
+		"one choice":               `[{"on":{` + dgOut + `},"do":[{"choose":[{"weight":1,"do":[]}]}]}]`,
+		"zero weight":              `[{"on":{` + dgOut + `},"do":[{"choose":[{"weight":0,"do":[]},{"weight":1,"do":[]}]}]}]`,
+		"nth zero":                 `[{"on":{` + dgOut + `,"where":{"nth":0}},"do":[]}]`,
+		"nth reversed":             `[{"on":{` + dgOut + `,"where":{"nth":[5,2]}},"do":[]}]`,
+		"timer duplicate":          `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"duplicate":{}}]}]`,
+		"timer drop":               `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"drop":{}}]}]`,
+		"timer where":              `[{"on":{"periodic_ms":2000,"while_active_ms":5000,"where":{"nth":1}},"do":[]}]`,
+		"timer too fast":           `[{"on":{"periodic_ms":10,"while_active_ms":5000},"do":[]}]`,
+		"timer forever":            `[{"on":{"periodic_ms":2000},"do":[]}]`,
+		"timer match_next":         `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"inject":{"size":"match_next","content":{"random":{}}}}]}]`,
+		"too many rules":           `[` + strings.Join(many, ",") + `]`,
+		"bad content":              `[{"on":{` + dgOut + `},"do":[{"inject":{"content":{"random":{}}}}]}]`,
+		"unknown key":              `[{"on":{` + dgOut + `},"do":[{"tamper":{}}]}]`,
+		"delay only copy":          `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"drop":{}}],[{"delay":{"ms":20}}]]}]}]`,
+		"delay after choose":       `[{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"drop":{}}]}]}],[{"delay":{"ms":20}}]]}]}]`,
+		"match_next dropped":       `[{"on":{` + dgOut + `},"do":[{"inject":{"size":"match_next","content":{"random":{}}}},{"drop":{}}]}]`,
+		"too many steps":           `[{"on":{` + dgOut + `},"do":[` + strings.TrimSuffix(strings.Repeat(`{"inject":{"count":0,"size":10,"content":{"random":{}}}},`, capRuleSteps+1), ",") + `]}]`,
+		"match_next, choose drops": `[{"on":{` + dgOut + `},"do":[{"inject":{"size":"match_next","content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":1,"do":[]}]}]}]`,
+		"match_next, copies drop":  `[{"on":{` + dgOut + `},"do":[{"inject":{"size":"match_next","content":{"random":{}}}},{"duplicate":{},"branches":[[{"drop":{}}]]}]}]`,
+		"nth three":                `[{"on":{` + dgOut + `,"where":{"nth":[1,2,3]}},"do":[]}]`,
+		"nth one":                  `[{"on":{` + dgOut + `,"where":{"nth":[1]}},"do":[]}]`,
+		"delay in choose":          `[{"on":{` + dgOut + `},"do":[{"choose":[{"weight":1,"do":[{"delay":{"ms":20}}]},{"weight":1,"do":[]}]}]}]`,
+		"timers together":          `[{"on":{"periodic_ms":2000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":60,"size":10,"content":{"random":{}}}}]},{"on":{"periodic_ms":3000,"while_active_ms":5000},"do":[{"inject":{"count":2,"gap_ms":50,"size":10,"content":{"random":{}}}}]}]`,
 	}
 	for name, rules := range cases {
 		if _, err := CompileJSON([]byte(`{"shaping":1,"rules":`+rules+`}`), CompileOptions{}); err == nil {
@@ -443,5 +447,29 @@ func TestServerRecognisesRuleInjects(t *testing.T) {
 	}
 	if s := srv.Stats(); s.TagFail.Load()+s.Malformed.Load() != 0 {
 		t.Fatalf("the rule inject counted as %d tag failures, %d malformed", s.TagFail.Load(), s.Malformed.Load())
+	}
+}
+
+// TestRuleCopyBytesBudget: a framed copy is charged what it puts on the
+// wire, padding and fragments included, not the packet's own length.
+func TestRuleCopyBytesBudget(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"framing":{"stages":[{"header":[
+		{"name":"x","bytes":1,"kind":"random"},{"name":"pl","bytes":2,"kind":"length","of":"padding"}],
+		"pad":{"wire_size":1200}}]},
+		"rules":[{"on":{`+dgOut+`},"do":[{"duplicate":{}}]}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := newPair(t, p)
+	pr.c.peer.maxInner = 1200 // a large packet set the padding ceiling
+	copyBytes := 0
+	for i := 0; i < 200; i++ {
+		_, dgs := pr.send(t, shortHeader(20, byte(i)))
+		if len(dgs) == 2 {
+			copyBytes += len(dgs[1].B)
+		}
+	}
+	if copyBytes == 0 || copyBytes > capPreludeBytesPerFlow {
+		t.Fatalf("copies put %d bytes on the wire; the budget is %d", copyBytes, capPreludeBytesPerFlow)
 	}
 }
