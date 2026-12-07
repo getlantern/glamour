@@ -468,7 +468,7 @@ type initialState struct {
 	frames  [capInitialFrames]iframe
 	items   [capInitialFrames]iframe
 	pads    [capInitialFrames]int // PADDING bytes before each item
-	zeros   [capInitialPad]byte
+	zeros   [capWire]byte         // PADDING QUIC wrote can run past capInitialPad
 	crypto  [capInitialFrames]iframe
 	pieces  [capInitialFrames + capInitialPieces]iframe
 	rebuilt [capInitialFrames]iframe

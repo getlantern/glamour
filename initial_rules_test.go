@@ -423,6 +423,21 @@ func TestInitialRuleKeepsQUICLayout(t *testing.T) {
 	}
 }
 
+// PADDING QUIC wrote isn't bound by capInitialPad: a run longer than it is
+// carried through, unchanged or alongside a step.
+func TestInitialRuleLongQUICPadding(t *testing.T) {
+	frames := append(make([]byte, 1100), 0x01)
+	frames = append(frames, cryptoFrame(0, testClientHello(40))...)
+	pkt := buildInitial(t, quicVersion1, frames, 1252)
+	if got := encodeOne(t, clientFlow(t, iniSpec(iniRule("", `[]`)), 1), pkt); !bytes.Equal(got, pkt) {
+		t.Fatal("an empty tree changed the Initial")
+	}
+	got, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, iniSpec(iniRule("", `[{"insert":{"frame":"ping","at":"end"}}]`)), 1), pkt)))
+	if len(got) != 3 || got[0].pad <= capInitialPad {
+		t.Fatalf("%d frames, %d PADDING bytes first", len(got), got[0].pad)
+	}
+}
+
 // split needs CRYPTO data: on an Initial with none, the whole tree is left
 // out, PING and all.
 func TestInitialRuleSplitNeedsCrypto(t *testing.T) {
