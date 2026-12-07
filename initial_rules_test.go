@@ -332,6 +332,11 @@ func TestInitialRuleAllOrNothing(t *testing.T) {
 	if got := encodeOne(t, clientFlow(t, spec, 1), pkt); !bytes.Equal(got, pkt) {
 		t.Fatal("a split with too few cut positions still rewrote the Initial")
 	}
+	// A tree that can't be built doesn't fall through to the next rule.
+	spec = iniSpec(iniRule("", `[{"split":{"field":"crypto","pieces":7}}]`), iniRule("", `[{"split":{"field":"crypto","pieces":3}}]`))
+	if got := encodeOne(t, clientFlow(t, spec, 1), pkt); !bytes.Equal(got, pkt) {
+		t.Fatal("a rule whose tree failed fell through to the next")
+	}
 	// Exact steps that don't fit the room leave it alone too.
 	tight, _ := tightInitial(t, 0, 4)
 	spec = iniSpec(iniRule("", `[{"split":{"field":"crypto","pieces":3}}]`))
