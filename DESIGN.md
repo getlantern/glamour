@@ -1734,33 +1734,40 @@ scores 0.5.
    sends itself (a real ACK of the server's Initial has Largest
    Acknowledged below 65536), turn only engine-built frames into PADDING,
    and clear the header bits. A real Initial stays unchanged, as it does
-   today. Primitives over existing frame types then need no new server
-   code; only a new frame type does. The normalizer decides from the
-   packet's bytes alone, so it stays stateless only under these limits:
+   today. A new primitive then needs no new normalizer code when every
+   frame it inserts passes an existing test and its header edits are ones
+   the normalizer already undoes. Anything else (a new frame form, a new
+   header edit, a lower decoy floor) needs normalizer code and its own
+   level. The normalizer decides from the packet's bytes alone, so it
+   stays stateless only under these limits:
    - decoy CRYPTO frames go only into a packet carrying the ClientHello's
      complete 4-byte header at offset 0, as `helloEnd` requires today, so
      the packet itself says where the real stream ends. Once real CRYPTO
      can be split across packets, that header must stay whole in the decoy
      packet. A primitive that puts decoys elsewhere needs per-connection
      reassembly state, bounded under §5, and is a separate decision;
-   - every other frame type an `engine` primitive may insert has a
-     byte-level test that tells it from anything a QUIC stack sends, as
-     Largest Acknowledged ≥ 65536 does for fake ACKs, and the compiler
-     proves every value the spec can draw passes it (§3.4's bound on
-     `ack.largest`). An `engine` insertion from a template is limited to
-     such forms. A frame type with no such test can be inserted only if a
-     stock receiver tolerates it, like PING (`client_only`, kept by the
-     normalizer). A frame no receiver tolerates, like a CONNECTION_CLOSE,
-     can't be inserted at all;
+   - every other frame form an `engine` primitive may insert has a
+     byte-level test that tells it from anything a QUIC stack sends: a
+     field value, as Largest Acknowledged ≥ 65536 is for fake ACKs, or the
+     type byte itself, for a type no stack sends in an Initial. The
+     compiler proves every value the spec can draw passes it, as §3.4's
+     bound on `ack.largest` does. An `engine` insertion from a template is
+     limited to such forms. A form with no such test can be inserted only
+     as `client_only`, when a stock receiver accepts it, like PING, which
+     the normalizer keeps. A form with no such test that no stock receiver
+     accepts, like a CONNECTION_CLOSE identical to one the stack might
+     send, can't be inserted at all;
    - overlapping CRYPTO data must be byte-identical. With conflicting
      copies, nothing in one packet says which is real, and a receiver keeps
      whichever arrives first;
    - an `engine` header edit must be one the normalizer can undo from the
-     bytes alone, as clearing the reserved bits does. Other header edits
-     can only be `client_only`.
+     bytes alone, because it knows the original value, as with the
+     reserved bits, which a real Initial always sends as zero. Other header
+     edits are allowed only if a stock receiver accepts them
+     (`client_only`); the rest can't be made at all.
 
-   Servers still compile every spec (§8.2), so a new primitive still needs a
-   server build that knows it. Its level (§8.4) gates both sides:
+   Even a primitive that needs no new normalizer code needs a server build
+   that knows it, because servers compile every spec (§8.2). Its level (§8.4) gates both sides:
    lantern-cloud assigns a spec only to clients that advertise the level and
    to tracks whose server image supports it, extending §8.3's image gate.
 
