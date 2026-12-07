@@ -1709,8 +1709,12 @@ scores 0.5.
    Content is what the peer parses: ClientHello extensions, DNS message
    structure, HTTP text. It belongs to protocol components (§17.4), which
    glamour configures through a schema and which have pluggable backends.
-   Only content changes need the receiver's tolerance, and we own our
-   servers.
+   The split says where a primitive lives, not whether a receiver accepts
+   it. Carriage changes still fall into §3.4's classes: some a stock
+   receiver accepts (`client_only`), and some it closes on (fake ACKs,
+   decoy CRYPTO, reserved bits: `engine`, needing the normalizer). Content
+   changes need a receiver that parses them. We own our servers, so both
+   are testable, but each primitive must state its class.
 3. **Every choice is a distribution** (§3), including structural ones:
    whether a frame is present, its position, its encoding width.
 4. **Raw bytes at symbolic offsets.** A spec may place bytes at "label 2 of
@@ -1729,10 +1733,14 @@ scores 0.5.
    that build the real stream from offset 0, turn every other frame into
    PADDING, and clear the header bits. That needs no new normalizer logic
    per primitive, but it stays stateless only under two limits:
-   - engine frames (fake ACKs, decoys) go only into the packet carrying
-     CRYPTO offset 0, as today. A primitive that puts them in later Initials
-     needs per-connection reassembly state, bounded under §5, and is a
-     separate decision;
+   - decoy CRYPTO frames go only into a packet carrying the ClientHello's
+     complete 4-byte header at offset 0, as `helloEnd` requires today, so
+     the packet itself says where the real stream ends. Once real CRYPTO
+     can be split across packets, that header must stay whole in the decoy
+     packet. A primitive that puts decoys elsewhere needs per-connection
+     reassembly state, bounded under §5, and is a separate decision. Fake
+     ACKs need no such limit: the normalizer recognises them by Largest
+     Acknowledged alone;
    - overlapping CRYPTO data must be byte-identical. With conflicting
      copies, nothing in one packet says which is real, and a receiver keeps
      whichever arrives first.
@@ -1750,7 +1758,7 @@ Mapping the 6 QUIC programs onto §3.4:
 |---|---|---|---|
 | PADDING placement: leading, between frames, trailing | 5 of 6 | client_only | a `padding` layout primitive |
 | Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | lower the floor to "at or past the ClientHello's end", once a HelloRetryRequest test proves it safe. Servers with the old rule keep a low decoy and close, so the relaxed floor gets its own level and goes only to tracks whose servers run the new normalizer |
-| Non-minimal varints in frame and header fields | reserved bits | client_only | an encoding-width choice for each varint field. Each widened varint counts toward the growth bound (§3.4) at its worst case |
+| Non-minimal varints in frame and header fields | reserved bits | client_only | an encoding-width choice for the varint fields that allow it: CRYPTO offset and length, token length, ACK fields. Frame types stay minimal, because RFC 9000 §12.4 requires the shortest encoding and a stock peer may reject a wider one. Each widened varint counts toward the growth bound (§3.4) at its worst case |
 | Keyword-keeping fake punycode SNI (`xn--cloudflare-9z0a.com`) | punycode | client_only | `transport.tls.sni: punycode_keyword` |
 | ClientHello edits: an unknown extension holding a decoy name, extension order, non-minimal transport parameters | punycode, reserved bits | content | the TLS component (§17.4) |
 
@@ -1777,9 +1785,11 @@ Mapping the 6 QUIC programs onto §3.4:
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
   today.
-- **TCP.** Only what an unprivileged client can do: splitting a write
-  across segments (`TCP_NODELAY` and separate writes) and delays between
-  them. Overlapping segments would need a userspace TCP stack. Bad
+- **TCP.** Only what an unprivileged client can do: chunking a write
+  into separate writes, with `TCP_NODELAY`, and delays between them. That
+  is best effort: the kernel may still coalesce writes into one segment
+  under buffering or flow and congestion control, so segment boundaries
+  aren't guaranteed. Overlapping segments would need a userspace TCP stack. Bad
   checksums, raw injection and dropping incoming RSTs need root, which
   Lantern's clients don't have, so they stay out of scope.
 
@@ -1803,6 +1813,10 @@ correct answer arrives, through the same compile-first and repeat rules.
      of KB;
    - specs that break the stack after the handshake.
 
+   Volume alone isn't enough, because the GFW's block starts a short delay
+   after the Initial (§4.7), and a fast transfer can finish first. The
+   connection must therefore also complete a final exchange after the
+   measured block-onset interval, and the result records the elapsed time.
    A stall or a mismatch scores zero.
 5. **Repeats.** Each candidate runs several times, because single runs are
    noisy (§17.1). A fresh source port isn't enough: a detected candidate
