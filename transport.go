@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"net"
+	"slices"
 	"strings"
 	"time"
 )
@@ -185,10 +186,14 @@ func (t Transport) ServerName(name string) string {
 // SNI, never the real name. A trailing dot is dropped.
 func punycodeKeyword(name string) string {
 	name = strings.TrimSuffix(name, ".")
-	if name == "" || net.ParseIP(name) != nil {
+	ip, _, _ := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(name, "["), "]"), "%")
+	if name == "" || net.ParseIP(ip) != nil {
 		return "" // no hostname to transform; crypto/tls sends no SNI for an IP
 	}
 	labels := strings.Split(name, ".")
+	if slices.Contains(labels, "") {
+		return "" // not a hostname
+	}
 	last := len(labels) - 1
 	if last == 0 {
 		last = 1 // a single label has no TLD to keep
@@ -211,6 +216,11 @@ func punycodeKeyword(name string) string {
 			return ""
 		}
 		labels[i] = l
+	}
+	for _, l := range labels {
+		if len(l) > 63 {
+			return "" // every label, kept or rewritten, must be a valid DNS label
+		}
 	}
 	if out := strings.Join(labels, "."); len(out) <= maxHostname && !strings.EqualFold(out, name) {
 		return out

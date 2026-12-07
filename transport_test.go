@@ -234,13 +234,17 @@ func TestTLSSNIPunycodeKeyword(t *testing.T) {
 		t.Fatal("the transform isn't stable")
 	}
 	for name, want := range map[string]string{
-		"a.b.example.com":                "xn--a-*.xn--b-*.xn--example-*.com",
-		"xn--bcher-kva.de":               "", // unchanged would be the real name
-		"localhost":                      "xn--localhost-*",
-		"example.com.":                   "xn--example-*.com",
-		"1.2.3.4":                        "",
-		"2001:db8::1":                    "",
-		strings.Repeat("a", 55) + ".com": "", // the label would pass 63 bytes
+		"a.b.example.com":                    "xn--a-*.xn--b-*.xn--example-*.com",
+		"xn--bcher-kva.de":                   "", // unchanged would be the real name
+		"localhost":                          "xn--localhost-*",
+		"example.com.":                       "xn--example-*.com",
+		"1.2.3.4":                            "",
+		"2001:db8::1":                        "",
+		"[2001:db8::1]":                      "",
+		"fe80::1%eth0":                       "",
+		"example." + strings.Repeat("a", 64): "", // the kept TLD is past 63 bytes
+		"a..example.com":                     "",
+		strings.Repeat("a", 55) + ".com":     "", // the label would pass 63 bytes
 	} {
 		got := tr.ServerName(name)
 		if want == "" {
