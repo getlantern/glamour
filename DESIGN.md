@@ -468,13 +468,18 @@ ML-KEM key share), it may grow the packet. The most a rewrite can add is:
   minimal 3 bytes;
 - 1 byte per PING;
 - 16 bytes for a fake ACK;
-- 5 bytes plus the content for each decoy.
+- 5 bytes plus the content for each decoy, or 1 plus both widths plus the
+  content when the varints are widened.
 
 Up to 32 bytes of that (the *growth*) is reserved. A spec with `padding`
-reserves the full 32, since placed PADDING spends whatever room the frames
-leave: QUIC's PADDING plus the rest of the reserve. Its draws are trimmed to
-that room, earliest frame first, so the frames are always exact and the
-PADDING before them may be shorter than drawn. `QUICHints` subtracts it
+or varint widths reserves the full 32. Placed PADDING spends whatever room
+the frames leave, QUIC's PADDING plus the rest of the reserve: draws are
+filled earliest frame first, and later gaps are trimmed, down to zero, so
+the frames are always exact and the PADDING may be shorter than drawn.
+Varint widths count one QUIC CRYPTO frame in the bound, but QUIC may cut
+the ClientHello into several (quic-go does by default): widths are applied
+earliest frame first while the room lasts, and later frames keep minimal
+varints. `QUICHints` subtracts it
 from the initial packet size (§6), so a grown Initial still fits 1232 bytes.
 A `client_only` spec that may add more doesn't compile. An `engine` spec
 compiles with a note: the excess must come from PADDING, and the fallback
@@ -483,7 +488,8 @@ spec the limit binds before the per-field ranges do: `pieces` 8 alone needs
 35 bytes, so its most is 7 pieces with up to 2 PINGs, or 6 with up to 4.
 
 When the full plan doesn't fit and the spec has `engine` operations, the
-rewrite tries again without the extra CRYPTO cuts and PINGs, keeping the
+rewrite tries again without the extra CRYPTO cuts, PINGs, varint widths
+and PADDING placement, keeping the
 engine operations. That second shape sends the CRYPTO frames as QUIC cut them
 (still reordered), so a `split_sni` cut is lost with it. If it doesn't fit
 either, or the spec is `client_only`, the packet goes out as QUIC wrote it. A decoy ClientHello (about
@@ -510,8 +516,8 @@ when:
 Apart from that engine fallback, which drops the cuts, PINGs, varint widths
 and PADDING placement entirely, it never applies a weaker rewrite than was
 drawn: fewer pieces or PINGs than drawn would be a different, unplanned
-shape. PADDING is the exception, trimmed to fit as above, since it is
-filler that only moves the frames.
+shape. PADDING and varint widths are the exceptions, trimmed to fit as
+above, since they only move or widen the frames.
 
 Censors look at the first Initial, and those are the ones that always
 qualify. Coalesced packets after the Initial are copied byte for byte.

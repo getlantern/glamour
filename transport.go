@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net"
 	"strings"
 	"time"
 )
@@ -179,8 +180,14 @@ func (t Transport) ServerName(name string) string {
 // evolved SNI (xn--cloudflare-9z0a.com). The suffix is a hash of the
 // label, so a name always maps to the same SNI. It isn't valid punycode,
 // which no endpoint checks. A label that already starts with "xn--" stays
-// as it is. A result past a DNS limit gets no SNI, never the real name.
+// as it is. A name it would leave unchanged (every label but the TLD
+// already punycode), an IP literal, or a result past a DNS limit gets no
+// SNI, never the real name. A trailing dot is dropped.
 func punycodeKeyword(name string) string {
+	name = strings.TrimSuffix(name, ".")
+	if name == "" || net.ParseIP(name) != nil {
+		return "" // no hostname to transform; crypto/tls sends no SNI for an IP
+	}
 	labels := strings.Split(name, ".")
 	last := len(labels) - 1
 	if last == 0 {
@@ -205,7 +212,7 @@ func punycodeKeyword(name string) string {
 		}
 		labels[i] = l
 	}
-	if out := strings.Join(labels, "."); len(out) <= maxHostname {
+	if out := strings.Join(labels, "."); len(out) <= maxHostname && !strings.EqualFold(out, name) {
 		return out
 	}
 	return ""

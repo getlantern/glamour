@@ -74,9 +74,10 @@ type DecoyHelloSpec struct {
 // InitialPaddingSpec says where PADDING goes. Bytes not placed stay at the
 // end of the packet. Placed PADDING spends the PADDING QUIC wrote plus
 // whatever of the reserved growth the other operations leave, and a spec
-// with placed PADDING reserves the full cap. Draws that don't fit that room
-// are trimmed, earliest frame first, so the frames are always exact and the
-// PADDING before them may be shorter than drawn.
+// with placed PADDING reserves the full cap. Draws are filled earliest frame
+// first, and those that don't fit that room are trimmed, down to zero for
+// the latest gaps, so the frames are always exact and the PADDING before
+// them may be shorter than drawn.
 type InitialPaddingSpec struct {
 	// Lead is how many PADDING bytes go before the first frame, 0–1024.
 	Lead *Dist `json:"lead,omitempty"`
@@ -253,16 +254,18 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 	// Each extra piece adds a frame header, and decoy headers are counted
 	// in maxEngine, both at the widest the varint widths allow. Wider
 	// varints also grow the CRYPTO frame QUIC wrote, whose header is at
-	// least 3 bytes. Any further frames QUIC cut itself spend PADDING.
+	// least 3 bytes. Further frames QUIC cut itself get wide varints only
+	// while the room lasts (see rewrite).
 	grow := int(maxPieces-1)*c.frameHdr + int(maxPings) + maxEngine
 	if c.offWidth != nil || c.lenWidth != nil {
 		grow += c.frameHdr - 3
 	}
 	c.growth, c.maxGrowth = min(grow, capInitialGrowth), grow
-	if c.padLead != nil || c.padGap != nil {
-		// Placed PADDING takes whatever of the reserve the other
-		// operations leave: a first Initial QUIC filled with CRYPTO data
-		// has no PADDING of its own to spend.
+	if c.padLead != nil || c.padGap != nil || c.offWidth != nil || c.lenWidth != nil {
+		// Placed PADDING and wider varints take whatever of the reserve
+		// the other operations leave: a first Initial QUIC filled with
+		// CRYPTO data has no PADDING of its own to spend, and QUIC may cut
+		// it into more CRYPTO frames than the bound above counts.
 		c.growth = capInitialGrowth
 		c.maxGrowth = max(grow, c.growth)
 	}
@@ -273,7 +276,7 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 		// A note, not a warning: the engine fallback is the designed answer,
 		// and every client_hello decoy is bigger than the reserve.
 		p.notes = append(p.notes, fmt.Sprintf(
-			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts and PINGs, and goes out unrewritten if the rest still doesn't fit",
+			"initial: a rewrite may add %d bytes but only %d can be reserved from the Initial (§3.4); the rest must come from the packet's PADDING. A first Initial with little PADDING (QUIC filled it with CRYPTO data, as with an ML-KEM key share) drops the extra CRYPTO cuts, PINGs, varint widths and PADDING placement, and goes out unrewritten if the rest still doesn't fit",
 			grow, capInitialGrowth))
 	}
 	p.init = c
@@ -891,6 +894,17 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 		need = 0
 		for i := range items {
 			need += items[i].size()
+		}
+		// Varint widths are applied earliest frame first while the room
+		// lasts: QUIC may have cut the ClientHello into more CRYPTO frames
+		// than the growth bound counts, so later frames keep minimal
+		// varints rather than stop the rewrite.
+		for i := len(items) - 1; i >= 0 && need > room; i-- {
+			if items[i].kind == 0x06 && (items[i].ow != 0 || items[i].lw != 0) {
+				need -= items[i].size()
+				items[i].ow, items[i].lw = 0, 0
+				need += items[i].size()
+			}
 		}
 		if need <= room {
 			break

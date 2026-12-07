@@ -1149,8 +1149,8 @@ func TestInitialPaddingLayout(t *testing.T) {
 	}
 }
 
-// Placed PADDING is all or nothing: a draw the packet's PADDING can't
-// cover leaves a client_only spec's packet as QUIC wrote it.
+// A PADDING draw bigger than the room is trimmed to it, never stopping the
+// rewrite.
 func TestInitialPaddingTooBig(t *testing.T) {
 	const spec = `{"shaping": 1, "initial": {"padding": {"lead": 1024}}}`
 	ch := testClientHello(300)
@@ -1170,6 +1170,32 @@ func TestInitialPaddingTooBig(t *testing.T) {
 	got = encodeOne(t, clientFlow(t, small, 1), pkt)
 	if frames, _ := layout(t, openPlain(t, quicVersion1, got)); frames[0].pad != 400 {
 		t.Fatalf("%d PADDING bytes first, want 400", frames[0].pad)
+	}
+}
+
+// QUIC may cut a ClientHello into more CRYPTO frames than the growth bound
+// counts, with no PADDING left (quic-go scrambles by default): widths then
+// go to the earliest frames while the room lasts, and the rewrite still
+// happens.
+func TestInitialVarintWidthsManyFrames(t *testing.T) {
+	const spec = `{"shaping": 1, "initial": {"crypto": {"offset_width": 8, "length_width": 8}}}`
+	ch := testClientHello(1000)
+	var frames []byte
+	for off := 0; off < len(ch); off += 125 {
+		frames = append(frames, cryptoFrame(off, ch[off:min(off+125, len(ch))])...)
+	}
+	pkt := buildInitial(t, quicVersion1, frames, 0)
+	got := encodeOne(t, clientFlow(t, spec, 1), pkt)
+	if bytes.Equal(got, pkt) {
+		t.Fatal("a packet with no PADDING and 9 CRYPTO frames went out unrewritten")
+	}
+	wf, _ := layout(t, openPlain(t, quicVersion1, got))
+	last := wf[len(wf)-1]
+	if len(wf) < 8 || wf[0].ow != 8 || wf[0].lw != 8 || last.ow == 8 || last.lw == 8 {
+		t.Fatalf("%d frames, first %d/%d, last %d/%d: want the first widened and the last minimal", len(wf), wf[0].ow, wf[0].lw, last.ow, last.lw)
+	}
+	if !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
+		t.Fatal("CRYPTO stream changed")
 	}
 }
 
@@ -1224,14 +1250,14 @@ func TestInitialLayoutCompile(t *testing.T) {
 			t.Errorf("%s: %v", js, err)
 		}
 	}
-	// 2-byte varints on 2 pieces: one extra 5-byte header, plus 2 bytes
-	// the widened original header may gain over its minimal 3.
+	// Widths reserve the whole cap: QUIC may cut the ClientHello into more
+	// CRYPTO frames than the bound counts, and each one widens.
 	p, err := CompileJSON([]byte(`{"shaping": 1, "initial": {"crypto": {"pieces": 2, "offset_width": 2, "length_width": 2}}}`), CompileOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g := p.initialGrowth(); g != 7 {
-		t.Fatalf("growth %d, want 7", g)
+	if g := p.initialGrowth(); g != capInitialGrowth {
+		t.Fatalf("growth %d, want %d", g, capInitialGrowth)
 	}
 	// Placed PADDING reserves the whole cap, since a first Initial full of
 	// CRYPTO data has no PADDING of its own; its draws are trimmed to fit.

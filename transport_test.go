@@ -235,8 +235,11 @@ func TestTLSSNIPunycodeKeyword(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"a.b.example.com":                "xn--a-*.xn--b-*.xn--example-*.com",
-		"xn--bcher-kva.de":               "xn--bcher-kva.de", // already punycode, left alone
+		"xn--bcher-kva.de":               "", // unchanged would be the real name
 		"localhost":                      "xn--localhost-*",
+		"example.com.":                   "xn--example-*.com",
+		"1.2.3.4":                        "",
+		"2001:db8::1":                    "",
 		strings.Repeat("a", 55) + ".com": "", // the label would pass 63 bytes
 	} {
 		got := tr.ServerName(name)

@@ -460,17 +460,9 @@ func TestInitialDecoyNeedsNormalizer(t *testing.T) {
 
 // TestInitialLayoutAgainstStockQUIC: placed PADDING and widened CRYPTO
 // varints are client_only, so a stock quic-go server completes the
-// handshake and echo, over QUIC v1 and v2.
+// handshake and echo, over QUIC v1 and v2, with quic-go's ClientHello
+// scrambling on (its default, many CRYPTO frames and no PADDING) and off.
 func TestInitialLayoutAgainstStockQUIC(t *testing.T) {
-	prog, err := glamour.CompileJSON([]byte(`{"shaping": 1, "initial": {
-		"crypto": {"pieces": 2, "offset_width": {"uniform": [1, 4]}, "length_width": {"uniform": [2, 4]}},
-		"padding": {"lead": {"uniform": [8, 200]}, "between": {"uniform": [0, 40]}}}}`), glamour.CompileOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if prog.Class() != glamour.ClientOnly {
-		t.Fatalf("class %v", prog.Class())
-	}
 	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"glamour"}},
 		&quic.Config{Versions: []quic.Version{quic.Version1, quic.Version2}})
 	if err != nil {
@@ -493,23 +485,42 @@ func TestInitialLayoutAgainstStockQUIC(t *testing.T) {
 			}()
 		}
 	}()
-	t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
-	size := prog.QUICHints(false).InitialPacketSize
-	for _, v := range []quic.Version{quic.Version1, quic.Version2} {
-		rewritten := 0
-		for seed := byte(0); seed < 12; seed++ {
-			inner, outer := dialSeed(t, prog, ln.Addr(), v, seed, []byte("blocked.example.com"), size, false)
-			if !bytes.Equal(inner, outer) {
-				rewritten++
-				if len(outer) > max(1232, len(inner)) {
-					t.Fatalf("first Initial is %d bytes (quic-go wrote %d)", len(outer), len(inner))
+	specs := map[string]string{
+		"layout": `{"shaping": 1, "initial": {
+			"crypto": {"pieces": 2, "offset_width": {"uniform": [1, 4]}, "length_width": {"uniform": [2, 4]}},
+			"padding": {"lead": {"uniform": [8, 200]}, "between": {"uniform": [0, 40]}}}}`,
+		"widths": `{"shaping": 1, "initial": {"crypto": {"offset_width": 8, "length_width": 8}}}`,
+	}
+	for _, scramble := range []bool{true, false} {
+		if !scramble {
+			t.Setenv("QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING", "true")
+		}
+		for name, js := range specs {
+			prog, err := glamour.CompileJSON([]byte(js), glamour.CompileOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prog.Class() != glamour.ClientOnly {
+				t.Fatalf("%s: class %v", name, prog.Class())
+			}
+			size := prog.QUICHints(false).InitialPacketSize
+			for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+				rewritten := 0
+				for seed := byte(0); seed < 12; seed++ {
+					inner, outer := dialSeed(t, prog, ln.Addr(), v, seed, []byte("blocked.example.com"), size, false)
+					if !bytes.Equal(inner, outer) {
+						rewritten++
+						if len(outer) > max(1232, len(inner)) {
+							t.Fatalf("first Initial is %d bytes (quic-go wrote %d)", len(outer), len(inner))
+						}
+					}
+				}
+				// Trimmed PADDING and widths never stop a rewrite, even of a
+				// first Initial an ML-KEM key share filled with CRYPTO data.
+				if rewritten != 12 {
+					t.Fatalf("%s, scrambling %v, %v: %d of 12 first Initials rewritten", name, scramble, v, rewritten)
 				}
 			}
-		}
-		// Trimmed PADDING never stops a rewrite, even of a first Initial
-		// that an ML-KEM key share filled with CRYPTO data.
-		if rewritten != 12 {
-			t.Fatalf("%v: %d of 12 first Initials rewritten", v, rewritten)
 		}
 	}
 }

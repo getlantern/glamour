@@ -91,10 +91,10 @@ library, `x/crypto` and `x/sys`. It checks:
   server, which rejects each one, and against the same server behind
   glamour's inbound, which normalizes the Initials and completes every
   handshake.
-- `initial` PADDING placement and widened CRYPTO varints, with two pieces,
-  against a stock quic-go server for QUIC v1 and v2: every first Initial is
-  rewritten, including one an ML-KEM key share filled with CRYPTO data, and
-  every handshake and echo completes.
+- `initial` PADDING placement and widened CRYPTO varints against a stock
+  quic-go server for QUIC v1 and v2, with quic-go's ClientHello scrambling
+  on (its default: many CRYPTO frames, no PADDING) and off: every first
+  Initial is rewritten and every handshake and echo completes.
 - `tls.sni` `none`, `punycode_hex` and `punycode_keyword` against a quic-go
   server with a known certificate: the real name never appears in the first Initial (a control
   dial with the real name shows it there), a correct SPKI pin connects and a
