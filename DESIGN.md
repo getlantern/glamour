@@ -889,8 +889,9 @@ What this changes for Lantern:
   fingerprint away from the censor's parser.
 - **Russia is untested.** The TSPU inspects Initials anywhere in a flow
   (§4.7), and none of these strategies were measured against it.
-- **CircumVolve will emit specs.** §17 maps all of its evolved programs onto
-  glamour and sets the primitives, components and evaluator that requires.
+- **CircumVolve will emit specs.** §17 maps its evolved programs onto glamour:
+  the QUIC ones onto this engine, the TLS, DNS and HTTP ones onto planned
+  protocol components. It also sets the primitives and evaluator that requires.
 
 ## 5. Safety
 
@@ -1679,13 +1680,16 @@ deploy. Whatever the primitives can't express goes to the v2 `wasm` stage
 
 ### 17.1 What the evolved programs use
 
-All 159 programs in the CircumVolve repository
-(`censorship-scenarios/*/successful_programs/`) were read, 2026-12-07:
+All 156 evolved programs in the CircumVolve repository
+(`censorship-scenarios/*/successful_programs/`, leaving out three helper
+files in the TCP folder) were read, 2026-12-07. Only the QUIC ones apply to
+glamour's transport today. The others say what the components of §17.4
+need:
 
 | Scenario | Programs | What they change | Fits a template plus mutations? |
 |---|---|---|---|
 | QUIC | 6 | Initial frame layout (PADDING placement, ACK, decoy CRYPTO, splits), header bits, varint widths, a few ClientHello edits | Yes |
-| TLS | 3 | ClientHello content: SNI with a trailing dot, the handshake split across 2 records, an 8 KB padding extension before the SNI | Yes |
+| TLS (over TCP) | 3 | ClientHello content: SNI with a trailing dot, the handshake split across 2 records, an 8 KB padding extension before the SNI | Yes, but Go's server rejects a trailing dot (§17.4) |
 | HTTP | 29 | Request text: Host on a continuation line, absolute-form target with another Host, LF-only line ends, whitespace and case, one h2c request | Yes |
 | DNS | 110 | One UDP message: 0x20 case, odd flags and opcodes, extra questions (duplicate, decoy, non-IN class), compression pointers and chains up to 16 deep, counts that disagree with the records, malformed EDNS0, trailing bytes | Yes, with raw bytes at symbolic offsets |
 | TCP/IP | 8 | Per-connection packet editing: splits and overlaps, decoy segments with bad checksums, extra SYNs, delays, dropping incoming RST and FIN | No: stateful, reacts to responses, needs root |
@@ -1723,8 +1727,20 @@ scores 0.5.
    engine operation by its own rule (§3.4), so every new engine primitive
    needs server code. The target rule is generic: keep the CRYPTO frames
    that build the real stream from offset 0, turn every other frame into
-   PADDING, and clear the header bits. New engine primitives then need no
-   server change.
+   PADDING, and clear the header bits. That needs no new normalizer logic
+   per primitive, but it stays stateless only under two limits:
+   - engine frames (fake ACKs, decoys) go only into the packet carrying
+     CRYPTO offset 0, as today. A primitive that puts them in later Initials
+     needs per-connection reassembly state, bounded under §5, and is a
+     separate decision;
+   - overlapping CRYPTO data must be byte-identical. With conflicting
+     copies, nothing in one packet says which is real, and a receiver keeps
+     whichever arrives first.
+
+   Servers still compile every spec (§8.2), so a new primitive still needs a
+   server build that knows it. Its level (§8.4) gates both sides:
+   lantern-cloud assigns a spec only to clients that advertise the level and
+   to tracks whose server image supports it, extending §8.3's image gate.
 
 ### 17.3 QUIC Initial gaps
 
@@ -1733,26 +1749,34 @@ Mapping the 6 QUIC programs onto §3.4:
 | Gap | Programs | Class | Change |
 |---|---|---|---|
 | PADDING placement: leading, between frames, trailing | 5 of 6 | client_only | a `padding` layout primitive |
-| Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | lower the floor to "at or past the ClientHello's end", once a HelloRetryRequest test proves the normalizer still safe |
-| Non-minimal varints in frame and header fields | reserved bits | client_only | an encoding-width choice for each varint field |
+| Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | lower the floor to "at or past the ClientHello's end", once a HelloRetryRequest test proves it safe. Servers with the old rule keep a low decoy and close, so the relaxed floor gets its own level and goes only to tracks whose servers run the new normalizer |
+| Non-minimal varints in frame and header fields | reserved bits | client_only | an encoding-width choice for each varint field. Each widened varint counts toward the growth bound (§3.4) at its worst case |
 | Keyword-keeping fake punycode SNI (`xn--cloudflare-9z0a.com`) | punycode | client_only | `transport.tls.sni: punycode_keyword` |
 | ClientHello edits: an unknown extension holding a decoy name, extension order, non-minimal transport parameters | punycode, reserved bits | content | the TLS component (§17.4) |
 
 ### 17.4 Protocol components
 
 - **TLS.** A description of the ClientHello: extension list and order,
-  padding extension, unknown extensions with arbitrary content, SNI encoding
-  (including a trailing dot), splitting the handshake across records. A
-  backend (uTLS, or photon owning QUIC and TLS together) builds it. The
-  §3.4 transcript rule then holds by construction, because the stack hashes
-  what it built.
+  padding extension, unknown extensions with arbitrary content, SNI
+  encoding. A backend (uTLS, or photon owning QUIC and TLS together) builds
+  it. The §3.4 transcript rule then holds by construction, because the
+  stack hashes what it built. Two limits:
+  - the server must accept what the backend builds. Go's `crypto/tls`
+    rejects an SNI ending in a dot (`handshake_messages.go`), so a trailing
+    dot needs a patched server parser;
+  - splitting the handshake across TLS records applies only to TLS over
+    TCP. TLS over QUIC carries the handshake in CRYPTO frames, where
+    `crypto.pieces` already cuts it.
 - **DNS.** A message builder: typed questions, flags, opcode and RCODE,
   counts set independently, OPT records with options, compression pointers
   with symbolic targets, raw bytes, and per-letter case. One UDP datagram,
-  no state. It extends the `dns_query` prelude (§3.1) and is the easiest
-  first component.
+  no state. It targets the client's own lookups under DNS censorship
+  (bootstrap and config domains), not the QUIC transport. It extends the
+  `dns_query` prelude (§3.1) and is the easiest first component.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
+  It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
+  today.
 - **TCP.** Only what an unprivileged client can do: splitting a write
   across segments (`TCP_NODELAY` and separate writes) and delays between
   them. Overlapping segments would need a userspace TCP stack. Bad
@@ -1761,7 +1785,9 @@ Mapping the 6 QUIC programs onto §3.4:
 
 ### 17.5 Evaluator contract
 
-CircumVolve's evaluator must judge a candidate the way a user would:
+CircumVolve's evaluator must judge a candidate the way a user would. This
+contract is for transport specs. A DNS spec is judged by whether the
+correct answer arrives, through the same compile-first and repeat rules.
 1. **Compile first.** The candidate must compile with glamour
    (`cmd/glamour`, or the library). An invalid spec is rejected before any
    network test, and a compile note counts against it.
@@ -1778,15 +1804,19 @@ CircumVolve's evaluator must judge a candidate the way a user would:
    - specs that break the stack after the handshake.
 
    A stall or a mismatch scores zero.
-5. **Repeats.** Each candidate runs several times, from fresh sockets and
-   ports, because single runs are noisy (§17.1).
+5. **Repeats.** Each candidate runs several times, because single runs are
+   noisy (§17.1). A fresh source port isn't enough: a detected candidate
+   leaves a residual block (§4.7: the GFW's 180 s on the server port, the
+   TSPU's 420 s on the 4-tuple, refreshed by every packet). Each run uses a
+   server port or address no earlier candidate touched within the window,
+   or waits it out, and the result records which.
 
 ### 17.6 Roadmap
 
 | Phase | Work |
 |---|---|
 | C1 | QUIC Initial gaps (§17.3): `padding` layout, varint widths, `punycode_keyword`, the decoy floor with a HelloRetryRequest test. All six QUIC programs, minus their ClientHello edits, become specs |
-| C2 | The generic normalizer (§17.2 item 7), then frame primitives in place of the named Initial operations: insert from a template, duplicate or overlap a CRYPTO range, split, reorder, set a header field, split across packets. Today's operations become specs over them |
+| C2 | The generic normalizer (§17.2 item 7), then frame primitives: insert from a template, duplicate a CRYPTO range (byte-identical), split, reorder, set a header field, split real CRYPTO across packets. Today's named operations stay, as aliases for specs over the primitives, because fields are only ever added within a major version (§8.4) |
 | C3 | The component interface, then the DNS builder, then the TLS component on its first backend |
 | C4 | CircumVolve emits specs; the evaluator harness of §17.5 |
 
