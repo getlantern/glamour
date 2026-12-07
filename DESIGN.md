@@ -930,7 +930,8 @@ but never loosen them.
 
 | Limit | Value | Why |
 |---|---|---|
-| Spec JSON size / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
+| Spec JSON size, as written and as expanded (§17.3) / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
+| Defs per spec / params per def / name length (§17.3) | 16 / 8 / 32 | keeps expansion small; a def's steps count toward its rule's caps |
 | Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
 | `delay` per unit; blocking per write, total: the write's prelude `gap_ms`, its rules' gaps and delays, and any timer tick it waits out (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
@@ -2000,12 +2001,22 @@ That makes growth safe:
   HTTP server) stays code, with a registry entry, a class and interop
   tests, and so does binding any layer to a transport.
 - **Reuse.** A spec's `defs` name step lists, and `{ "use": "name", "with":
-  { ... } }` expands one, with parameters, at compile time. There is no
-  recursion, and an expansion counts toward the bounds. New named
-  strategies ship as defs, so a named strategy is a library spec, never a
-  code path; today's builtins (`initial-split`, `initial-decoy`, §4) move
-  there in `"shaping": 2` (§17.2). A shipped def is a registry entry like
-  any other, with a level.
+  { ... } }` expands one, with parameters, at compile time. A def declares
+  its parameters with defaults, `"params": { "pieces": { "uniform": [2, 4]
+  } }`, and its body writes `{ "param": "pieces" }` wherever a distribution
+  goes, so a parameter is always a number and `with` may set only declared
+  ones. A def can't use another, so there is no recursion, and an expansion
+  counts toward the bounds. The compiler expands defs before it hashes:
+  the canonical JSON holds neither `defs` nor `use`, a spec and its
+  expansion are one arm, and defs need no newer client. lantern-cloud
+  sends clients that canonical JSON, never the spec as written, which also
+  keeps each client's `Parse` under the 16 KiB cap (§5) however much
+  expansion adds. New named strategies ship as defs, so a named strategy
+  is a library spec, never a code path; today's builtins (`initial-split`,
+  `initial-decoy`, §4) move there in `"shaping": 2` (§17.2). A shipped def
+  is a registry entry like any other, with a level. G1 ships none: shipped
+  names are permanent, so they wait until CircumVolve shows which
+  strategies earn one.
 - **Fixed caps.** Rules per spec, steps per tree, tree depth and outputs per
   unit have caps (§5's table), so compile time and per-packet work stay bounded
   however large the vocabulary grows.

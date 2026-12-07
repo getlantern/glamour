@@ -30,8 +30,12 @@ type Spec struct {
 	// Initial rewrites the frames of the client's QUIC Initials (§3.4).
 	Initial *InitialSpec `json:"initial,omitempty"`
 	// Rules are Geneva-style rules: a trigger and an action tree (§17.2).
-	Rules  []RuleSpec  `json:"rules,omitempty"`
-	Limits *LimitsSpec `json:"limits,omitempty"`
+	Rules []RuleSpec `json:"rules,omitempty"`
+	// Defs name step lists that rules expand with a use step (§17.3).
+	// Compile expands them before hashing, so CanonicalJSON holds neither
+	// defs nor use, and the spec a client is sent is the expanded one.
+	Defs   map[string]DefSpec `json:"defs,omitempty"`
+	Limits *LimitsSpec        `json:"limits,omitempty"`
 	// Transport carries the hysteria2 and QUIC knobs (§3.3).
 	Transport *TransportSpec  `json:"transport,omitempty"`
 	Expect    *ExpectSpec     `json:"expect,omitempty"`
@@ -230,6 +234,17 @@ type StepSpec struct {
 	// Branches are the step lists for a duplicate's outputs, the original
 	// first. The last list also serves any outputs beyond those listed.
 	Branches [][]StepSpec `json:"branches,omitempty"`
+	// Use names a def to expand in this step's place, with With setting
+	// its params; a use step has no action of its own.
+	Use  string          `json:"use,omitempty"`
+	With map[string]Dist `json:"with,omitempty"`
+}
+
+// DefSpec is a named step list. Params declares each parameter with its
+// default; the body writes {"param": "name"} wherever a distribution goes.
+type DefSpec struct {
+	Params map[string]Dist `json:"params,omitempty"`
+	Do     []StepSpec      `json:"do"`
 }
 
 // InjectSpec sends extra units built like a prelude's datagrams (§3.1),

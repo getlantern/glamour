@@ -19,6 +19,9 @@ type Dist struct {
 	// PerFlow draws the value once per flow (per peer on a server) and
 	// reuses it.
 	PerFlow bool
+	// Param names one of a def's parameters, written {"param": "name"}.
+	// Only a def's body may hold one; expansion replaces it (§17.3).
+	Param string
 }
 
 // NormalSpec is a normal distribution clamped to [Min, Max].
@@ -36,6 +39,8 @@ func (d Dist) MarshalJSON() ([]byte, error) {
 		return json.Marshal(*d.Fixed)
 	case d.MatchNext:
 		return json.Marshal("match_next")
+	case d.Param != "":
+		return json.Marshal(map[string]string{"param": d.Param})
 	case d.Uniform != nil:
 		o["uniform"] = d.Uniform
 	case d.Choice != nil:
@@ -70,9 +75,20 @@ func (d *Dist) UnmarshalJSON(b []byte) error {
 		Choice   [][2]int64  `json:"choice"`
 		Normal   *NormalSpec `json:"normal"`
 		Resample string      `json:"resample"`
+		Param    *string     `json:"param"`
 	}
 	if err := strictUnmarshal(b, &o); err != nil {
 		return fmt.Errorf("distribution: %w", err)
+	}
+	if o.Param != nil {
+		if o.Uniform != nil || o.Choice != nil || o.Normal != nil || o.Resample != "" {
+			return errors.New("distribution: a param stands alone")
+		}
+		if *o.Param == "" {
+			return errors.New("distribution: param needs a name")
+		}
+		d.Param = *o.Param
+		return nil
 	}
 	forms := 0
 	if o.Uniform != nil {
@@ -121,6 +137,9 @@ const (
 func compileDist(d *Dist, what string, id int, allowMatchNext bool) (*dist, error) {
 	if d == nil {
 		return nil, fmt.Errorf("%s: missing", what)
+	}
+	if d.Param != "" {
+		return nil, fmt.Errorf("%s: param %q is outside a def", what, d.Param)
 	}
 	out := &dist{perFlow: d.PerFlow, id: uint64(id)*0x9e3779b97f4a7c15 + 1}
 	switch {
