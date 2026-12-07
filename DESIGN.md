@@ -1730,8 +1730,11 @@ scores 0.5.
 7. **A generic normalizer.** Today the server's normalizer recognises each
    engine operation by its own rule (§3.4), so every new engine primitive
    needs server code. The target rule is generic: keep the CRYPTO frames
-   that build the real stream from offset 0, turn every other frame into
-   PADDING, and clear the header bits. That needs no new normalizer logic
+   that build the real stream from offset 0 and every frame a QUIC stack
+   sends itself (a real ACK of the server's Initial has Largest
+   Acknowledged below 65536), turn only engine-built frames into PADDING,
+   and clear the header bits. A real Initial stays unchanged, as it does
+   today. That needs no new normalizer logic
    per primitive, but it stays stateless only under two limits:
    - decoy CRYPTO frames go only into a packet carrying the ClientHello's
      complete 4-byte header at offset 0, as `helloEnd` requires today, so
@@ -1822,8 +1825,9 @@ correct answer arrives, through the same compile-first and repeat rules.
    noisy (§17.1). A fresh source port isn't enough: a detected candidate
    leaves a residual block (§4.7: the GFW's 180 s on the server port, the
    TSPU's 420 s on the 4-tuple, refreshed by every packet). Each run uses a
-   server port or address no earlier candidate touched within the window,
-   or waits it out, and the result records which.
+   server port or address that no earlier run touched within the window,
+   including earlier runs of the same candidate, or waits it out, and the
+   result records which.
 
 ### 17.6 Roadmap
 
