@@ -265,8 +265,10 @@ func TestDefsBudgetWithinAUse(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "expands the spec past") {
 		t.Fatalf("got %v", err)
 	}
-	if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; mb > 4 {
-		t.Fatalf("compiling allocated %d MB before it refused", mb)
+	// Under 1 MiB with the budget checked per param; about 5 MiB when it is
+	// checked only once the whole use is decoded.
+	if n := after.TotalAlloc - before.TotalAlloc; n > 2<<20 {
+		t.Fatalf("compiling allocated %d KiB before it refused", n>>10)
 	}
 }
 
