@@ -648,7 +648,12 @@ func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64)
 			// A copy is charged what it put on the wire: framing may
 			// pad it or cut it into fragments.
 			if it.copy {
-				for _, d := range out.d[n0:] {
+				// Handshake messages go out with the first unit sent,
+				// whichever it is; they belong to the flow, not the copy.
+				if o {
+					n0 += len(f.p.hsInit)
+				}
+				for _, d := range out.d[min(n0, len(out.d)):] {
 					f.injBytes += len(d.B)
 				}
 			}

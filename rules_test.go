@@ -490,3 +490,28 @@ func TestRuleCopiesCounted(t *testing.T) {
 		t.Fatalf("sent %d datagrams; the tree fit a budget of 2", len(dgs))
 	}
 }
+
+// TestRuleCopyChargesNoHandshake: when the original is dropped and a copy
+// goes first, the handshake messages it opens with aren't charged to it.
+func TestRuleCopyChargesNoHandshake(t *testing.T) {
+	s := mustParse(t, "utp-bt")
+	if err := json.Unmarshal([]byte(`[{"on":{`+dgOut+`},"do":[{"duplicate":{},"branches":[[{"drop":{}}],[]]}]}]`), &s.Rules); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Compile(s, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.hsInit) == 0 {
+		t.Fatal("utp-bt sends no handshake first; the test needs one")
+	}
+	pr := newPair(t, p)
+	pkt := shortHeader(100, 1)
+	_, dgs := pr.send(t, pkt)
+	if len(dgs) != len(p.hsInit)+1 {
+		t.Fatalf("sent %d datagrams", len(dgs))
+	}
+	if want := len(dgs[len(dgs)-1].B); pr.c.injBytes != want {
+		t.Fatalf("charged %d bytes; the copy itself is %d", pr.c.injBytes, want)
+	}
+}
