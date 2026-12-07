@@ -26,7 +26,7 @@ func (p *Program) openersDistinct() bool {
 		if len(p.layers) > 0 && !constsDiffer(a.tmpl, p.wire()) {
 			return false
 		}
-		for _, b := range p.preludes {
+		for _, b := range append(p.preludes[:len(p.preludes):len(p.preludes)], p.ruleInjects...) {
 			if b.trig == tFlowStart || b.tmpl == nil {
 				continue
 			}
@@ -163,6 +163,9 @@ type Program struct {
 
 	preludes     []*prelude
 	preludeOrder []int // flow_start rules first, then the rest, each in spec order
+
+	rules       []*rule
+	ruleInjects []*prelude // every rule's inject steps, for the server to recognise
 
 	frag   *fragCfg // when set, layers[0] is the fragment layer
 	layers []*layer // inner → outer; the last is the wire layer
@@ -393,6 +396,10 @@ func (p *Program) compile(s *Spec) error {
 		}
 	}
 
+	if err := p.compileRules(s.Rules, &nfields, nextID); err != nil {
+		return err
+	}
+
 	if s.Framing != nil {
 		if err := p.compileFraming(s.Framing, &nfields, names, nextID); err != nil {
 			return err
@@ -424,6 +431,11 @@ func (p *Program) compile(s *Spec) error {
 	// Only a fresh opener prelude may open a flow (packetconn.go), so the
 	// spec must send one at every flow start.
 	opener := false
+	for _, pr := range p.ruleInjects {
+		if !pr.tagged() || pr.tmpl.unixTS < 0 {
+			p.masq = false
+		}
+	}
 	for _, pr := range p.preludes {
 		if !pr.tagged() || pr.tmpl.unixTS < 0 {
 			p.masq = false
@@ -1471,6 +1483,12 @@ func (p *Program) warn() {
 		if pr.longHeaderAtLeast1200(p.lim.wire) {
 			p.notes = append(p.notes, fmt.Sprintf(
 				"prelude[%d] emits a long-header datagram of 1200 bytes or more; a stock hysteria2 server answers it with Version Negotiation, as any QUIC server would (§4.2). A glamour inbound running the spec drops it instead", i))
+		}
+	}
+	for _, pr := range p.ruleInjects {
+		if pr.longHeaderAtLeast1200(p.lim.wire) {
+			p.notes = append(p.notes, "a rule injects a long-header datagram of 1200 bytes or more; a stock hysteria2 server answers it with Version Negotiation, as any QUIC server would (§4.2). A glamour inbound running the spec drops it instead")
+			break
 		}
 	}
 }

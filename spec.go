@@ -29,7 +29,9 @@ type Spec struct {
 	Framing *FramingSpec  `json:"framing,omitempty"`
 	// Initial rewrites the frames of the client's QUIC Initials (§3.4).
 	Initial *InitialSpec `json:"initial,omitempty"`
-	Limits  *LimitsSpec  `json:"limits,omitempty"`
+	// Rules are Geneva-style rules: a trigger and an action tree (§17.2).
+	Rules  []RuleSpec  `json:"rules,omitempty"`
+	Limits *LimitsSpec `json:"limits,omitempty"`
 	// Transport carries the hysteria2 and QUIC knobs (§3.3).
 	Transport *TransportSpec  `json:"transport,omitempty"`
 	Expect    *ExpectSpec     `json:"expect,omitempty"`
@@ -147,6 +149,100 @@ type BitEdit struct {
 	Or   *int `json:"or,omitempty"`
 	And  *int `json:"and,omitempty"`
 	Xor  *int `json:"xor,omitempty"`
+}
+
+// RuleSpec is one rule (§17.2): when it fires, and the steps it applies to
+// the unit it fires on.
+type RuleSpec struct {
+	On OnSpec     `json:"on"`
+	Do []StepSpec `json:"do"`
+}
+
+// OnSpec is a rule's trigger: a unit with predicates, or the periodic_ms
+// timer event, which carries no unit.
+type OnSpec struct {
+	// Unit is the protocol unit the rule sees: "quic.datagram".
+	Unit string `json:"unit,omitempty"`
+	// Dir is "out", from client to server. "in" is reserved.
+	Dir   string     `json:"dir,omitempty"`
+	Where *WhereSpec `json:"where,omitempty"`
+	// PeriodicMS names the timer event instead of a unit, with
+	// WhileActiveMS as in a periodic prelude (§3.1).
+	PeriodicMS    *Dist `json:"periodic_ms,omitempty"`
+	WhileActiveMS int   `json:"while_active_ms,omitempty"`
+	// P is the percent chance the rule fires on a matching unit, 0–100.
+	// Absent means always.
+	P *Dist `json:"p,omitempty"`
+}
+
+// WhereSpec holds a trigger's predicates; a unit must meet all of them.
+type WhereSpec struct {
+	// FlowStart matches the flow's first unit.
+	FlowStart bool `json:"flow_start,omitempty"`
+	// ClientHello matches a datagram that may carry a ClientHello (§3.1).
+	ClientHello bool `json:"client_hello,omitempty"`
+	// EveryPackets matches every n-th unit, n drawn after each match.
+	EveryPackets *Dist `json:"every_packets,omitempty"`
+	// AfterIdleMS matches the unit that resumes a flow idle this long.
+	AfterIdleMS *Dist `json:"after_idle_ms,omitempty"`
+	// Nth matches units whose 1-based position in the flow is in range.
+	Nth *Span `json:"nth,omitempty"`
+}
+
+// Span is an inclusive integer range, written as a number or [lo, hi].
+type Span [2]int64
+
+func (s Span) MarshalJSON() ([]byte, error) { return json.Marshal([2]int64(s)) }
+
+func (s *Span) UnmarshalJSON(b []byte) error {
+	var n int64
+	if err := json.Unmarshal(b, &n); err == nil {
+		*s = Span{n, n}
+		return nil
+	}
+	var r [2]int64
+	if err := json.Unmarshal(b, &r); err != nil {
+		return errors.New("want a number or [lo, hi]")
+	}
+	*s = r
+	return nil
+}
+
+// StepSpec is one step of an action tree: exactly one action, plus, for a
+// branching action, a step list per output.
+type StepSpec struct {
+	Inject    *InjectSpec  `json:"inject,omitempty"`
+	Duplicate *struct{}    `json:"duplicate,omitempty"`
+	Drop      *struct{}    `json:"drop,omitempty"`
+	Delay     *DelaySpec   `json:"delay,omitempty"`
+	Choose    []ChoiceSpec `json:"choose,omitempty"`
+	// Branches are the step lists for a duplicate's outputs, the original
+	// first. The last list also serves any outputs beyond those listed.
+	Branches [][]StepSpec `json:"branches,omitempty"`
+}
+
+// InjectSpec sends extra units built like a prelude's datagrams (§3.1),
+// before or after the unit.
+type InjectSpec struct {
+	// At is "before" (the default) or "after".
+	At           string      `json:"at,omitempty"`
+	Count        *Dist       `json:"count,omitempty"`
+	GapMS        *Dist       `json:"gap_ms,omitempty"`
+	Size         *Dist       `json:"size,omitempty"`
+	SizeFallback int         `json:"size_fallback,omitempty"`
+	Content      ContentSpec `json:"content"`
+	Set          []BitEdit   `json:"set,omitempty"`
+}
+
+// DelaySpec holds a unit a rule created.
+type DelaySpec struct {
+	MS *Dist `json:"ms"`
+}
+
+// ChoiceSpec is one of a choose step's step lists, picked by weight.
+type ChoiceSpec struct {
+	Weight int64      `json:"weight"`
+	Do     []StepSpec `json:"do"`
 }
 
 // FramingSpec lists the framing stages, inner (next to QUIC) to outer.

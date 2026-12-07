@@ -32,6 +32,8 @@ type flow struct {
 	rng        *prng
 	peer       peerState
 	pre        []preState
+	rst        []ruleState
+	units      uint64 // datagrams QUIC wrote, for nth
 	started    bool
 	injected   int
 	injBytes   int
@@ -41,6 +43,7 @@ type flow struct {
 	reasmOut   [capWire]byte
 	replyBuf   [capWire]byte
 	sc         scratch
+	plan       plan
 	snap       flowSnapshot
 	decodes    uint64 // Decode calls, to tell whether the peer moved on since snap
 }
@@ -55,6 +58,8 @@ type flowSnapshot struct {
 	injected int
 	injBytes int
 	pre      [capPreludeRules]preState
+	rst      [capRules]ruleState
+	units    uint64
 	decodes  uint64
 	opened   bool
 }
@@ -77,6 +82,7 @@ func (p *Program) newFlow(e Env, clk clock, df bool) (*flow, error) {
 		role:  e.Role,
 		rng:   newPRNG(seed),
 		pre:   make([]preState, len(p.preludes)),
+		rst:   make([]ruleState, len(p.rules)),
 	}
 	p.initPeer(&f.peer, f.rng)
 	if p.frag != nil {
@@ -100,6 +106,7 @@ func (f *flow) Encode(out *Batch, pkt []byte, now int64) error {
 
 func (f *flow) encode(out *Batch, pkt []byte, now int64) error {
 	f.lastActive = now
+	first, idleNS := !f.started, now-f.peer.lastSend
 	if f.role == RoleClient {
 		// flow_start rules go first, so a masquerading server sees the
 		// opener before any other prelude, and no other rule can spend the
@@ -143,6 +150,12 @@ func (f *flow) encode(out *Batch, pkt []byte, now int64) error {
 		pkt = f.rewriteInitial(out, pkt)
 	}
 	var err error
+	if len(f.p.rules) > 0 && f.role == RoleClient {
+		if r := f.matchRule(pkt, first, idleNS); r != nil {
+			f.snap.opened, err = f.runRule(out, r, pkt, true, now)
+			return err
+		}
+	}
 	f.snap.opened, err = f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
 	return err
 }
@@ -156,6 +169,8 @@ func (f *flow) unsent() {
 	s := &f.snap
 	f.started, f.injected, f.injBytes = s.started, s.injected, s.injBytes
 	copy(f.pre, s.pre[:])
+	copy(f.rst, s.rst[:])
+	f.units = s.units
 	if f.decodes == s.decodes {
 		f.peer = s.peer
 	} else if s.opened {
@@ -165,8 +180,9 @@ func (f *flow) unsent() {
 }
 
 func (f *flow) save() {
-	f.snap = flowSnapshot{peer: f.peer, started: f.started, injected: f.injected, injBytes: f.injBytes, decodes: f.decodes}
+	f.snap = flowSnapshot{peer: f.peer, started: f.started, injected: f.injected, injBytes: f.injBytes, units: f.units, decodes: f.decodes}
 	copy(f.snap.pre[:], f.pre)
+	copy(f.snap.rst[:], f.rst)
 }
 
 // inject appends one trigger's prelude datagrams, within the per-flow
@@ -205,6 +221,16 @@ func (f *flow) Tick(out *Batch, now int64) {
 		}
 		st.next = now + pr.periodic.sample(f.rng, f.peer.seed)*1e6
 	}
+	for i, r := range f.p.rules {
+		st := &f.rst[i]
+		if !r.timer || st.next == 0 || now < st.next {
+			continue
+		}
+		if now-f.lastActive <= r.whileActiveNS && (r.p == nil || int64(f.rng.Uint64()%100) < r.p.sample(f.rng, f.peer.seed)) {
+			f.runRule(out, r, nil, false, now)
+		}
+		st.next = now + r.periodic.sample(f.rng, f.peer.seed)*1e6
+	}
 	out.pending = 0
 }
 
@@ -213,6 +239,15 @@ func (f *flow) NextTimer() int64 {
 	for i, pr := range f.p.preludes {
 		st := &f.pre[i]
 		if pr.trig != tPeriodic || st.next == 0 || st.next > f.lastActive+pr.whileActiveNS {
+			continue
+		}
+		if next == 0 || st.next < next {
+			next = st.next
+		}
+	}
+	for i, r := range f.p.rules {
+		st := &f.rst[i]
+		if !r.timer || st.next == 0 || st.next > f.lastActive+r.whileActiveNS {
 			continue
 		}
 		if next == 0 || st.next < next {
@@ -254,6 +289,11 @@ func (f *flow) Decode(d []byte, now int64) ([]byte, []byte, bool) {
 func (p *Program) hasPeriodic() bool {
 	for _, pr := range p.preludes {
 		if pr.trig == tPeriodic {
+			return true
+		}
+	}
+	for _, r := range p.rules {
+		if r.timer {
 			return true
 		}
 	}

@@ -15,6 +15,7 @@ const (
 	tEvery
 	tIdle
 	tPeriodic
+	tRule // a rule's inject step, which has no trigger of its own
 )
 
 const (
@@ -174,33 +175,42 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 	default:
 		return nil, fmt.Errorf("when: unknown trigger %q", r.When.Kind)
 	}
+	if err := p.compileInjection(pr, r, nfields, nextID); err != nil {
+		return nil, err
+	}
+	return pr, nil
+}
 
+// compileInjection compiles what a prelude rule or a rule's inject step
+// sends: its count, gap, size, content and edits. r.When is not read.
+func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, nextID func() int) error {
+	var err error
 	one := int64(1)
 	cnt := r.Count
 	if cnt == nil {
 		cnt = &Dist{Fixed: &one}
 	}
 	if pr.count, err = compileDist(cnt, "count", nextID(), false); err != nil {
-		return nil, err
+		return err
 	}
 	if pr.count.lo < 0 || pr.count.hi > int64(p.lim.perTrigger) {
-		return nil, fmt.Errorf("count: must be 0–%d", p.lim.perTrigger)
+		return fmt.Errorf("count: must be 0–%d", p.lim.perTrigger)
 	}
 	if r.GapMS != nil {
 		if pr.gap, err = compileDist(r.GapMS, "gap_ms", nextID(), false); err != nil {
-			return nil, err
+			return err
 		}
 		if pr.gap.lo < 0 || pr.gap.hi > int64(p.lim.gapMS) {
-			return nil, fmt.Errorf("gap_ms: must be 0–%d", p.lim.gapMS)
+			return fmt.Errorf("gap_ms: must be 0–%d", p.lim.gapMS)
 		}
 	}
 	if r.Size != nil {
 		if pr.size, err = compileDist(r.Size, "size", nextID(), true); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if r.SizeFallback != 0 && (pr.size == nil || pr.size.kind != distMatchNext) {
-		return nil, errors.New("size_fallback only applies to size match_next")
+		return errors.New("size_fallback only applies to size match_next")
 	}
 	pr.sizeFallback = r.SizeFallback
 
@@ -212,7 +222,7 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		}
 	}
 	if kinds != 1 {
-		return nil, errors.New("content: exactly one kind is required")
+		return errors.New("content: exactly one kind is required")
 	}
 	minSize := 1
 	natural := false
@@ -220,38 +230,38 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 	case c.Random != nil:
 		pr.content = cRandom
 		if pr.size == nil {
-			return nil, errors.New("content random: needs a size")
+			return errors.New("content random: needs a size")
 		}
 	case c.Hex != nil:
 		pr.content = cHex
 		b, err := hex.DecodeString(strings.TrimPrefix(*c.Hex, "0x"))
 		if err != nil || len(b) == 0 {
-			return nil, errors.New("content hex: not valid non-empty hex")
+			return errors.New("content hex: not valid non-empty hex")
 		}
 		pr.hex = b
 		if pr.size != nil && !(pr.size.kind == distFixed && pr.size.lo == int64(len(b))) {
-			return nil, errors.New("content hex: size must be absent or equal to the byte length")
+			return errors.New("content hex: size must be absent or equal to the byte length")
 		}
 		pr.size = nil
 		natural = true
 		if len(b) > p.lim.wire {
-			return nil, errors.New("content hex: longer than the wire cap")
+			return errors.New("content hex: longer than the wire cap")
 		}
 	case c.Template != nil:
 		pr.content = cTemplate
 		l, err := compileFields(c.Template, map[string]bool{}, nfields)
 		if err != nil {
-			return nil, fmt.Errorf("content template: %w", err)
+			return fmt.Errorf("content template: %w", err)
 		}
 		for _, f := range l.fields {
 			switch f.kind {
 			case fConst, fRandom, fTimestamp, fTag:
 			case fLength:
 				if f.lenOf != lenDatagram {
-					return nil, errors.New("content template: a length field must be of datagram")
+					return errors.New("content template: a length field must be of datagram")
 				}
 			default:
-				return nil, fmt.Errorf("content template: field kind %s is not available in templates", fieldKindNames[f.kind])
+				return fmt.Errorf("content template: field kind %s is not available in templates", fieldKindNames[f.kind])
 			}
 		}
 		if l.tagField >= 0 {
@@ -274,28 +284,28 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		default:
 			v, err := parseHexVersion(q.Version)
 			if err != nil {
-				return nil, fmt.Errorf("content quic_invalid_initial: %w", err)
+				return fmt.Errorf("content quic_invalid_initial: %w", err)
 			}
 			pr.invVer, pr.invFixed = versionFixed, v
 		}
 		if q.DCIDLen < 0 || q.DCIDLen > 20 || q.SCIDLen < 0 || q.SCIDLen > 20 {
-			return nil, errors.New("content quic_invalid_initial: connection IDs are 0–20 bytes")
+			return errors.New("content quic_invalid_initial: connection IDs are 0–20 bytes")
 		}
 		pr.dcid, pr.scid = q.DCIDLen, q.SCIDLen
 		minSize = invalidInitialHeaderLen(pr.dcid, pr.scid) + 1
 		if pr.size == nil {
-			return nil, errors.New("content quic_invalid_initial: needs a size")
+			return errors.New("content quic_invalid_initial: needs a size")
 		}
 	case c.DNSQuery != nil:
 		pr.content = cDNS
 		natural = true
 		if len(c.DNSQuery.Names) == 0 || len(c.DNSQuery.Names) > 16 {
-			return nil, errors.New("content dns_query: needs 1–16 names")
+			return errors.New("content dns_query: needs 1–16 names")
 		}
 		for _, n := range c.DNSQuery.Names {
 			q, err := encodeQName(n)
 			if err != nil {
-				return nil, fmt.Errorf("content dns_query: %w", err)
+				return fmt.Errorf("content dns_query: %w", err)
 			}
 			pr.dnsNames = append(pr.dnsNames, q)
 		}
@@ -306,13 +316,13 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 			if json.Unmarshal(c.DNSQuery.QType, &s) == nil {
 				t, ok := qtypes[strings.ToUpper(s)]
 				if !ok {
-					return nil, fmt.Errorf("content dns_query: unknown qtype %q", s)
+					return fmt.Errorf("content dns_query: unknown qtype %q", s)
 				}
 				pr.qtype = t
 			} else if json.Unmarshal(c.DNSQuery.QType, &n) == nil && n != 0 {
 				pr.qtype = n
 			} else {
-				return nil, errors.New("content dns_query: qtype must be a name or a number")
+				return errors.New("content dns_query: qtype must be a name or a number")
 			}
 		}
 	case c.STUNBindingRequest != nil:
@@ -323,32 +333,32 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		natural = true
 	}
 	if natural && pr.size != nil {
-		return nil, errors.New("size: this content kind has a natural size, so size must be absent")
+		return errors.New("size: this content kind has a natural size, so size must be absent")
 	}
 	if natural {
 		if n := pr.maxSize(p.lim.wire); n > p.lim.wire {
-			return nil, fmt.Errorf("content: %d-byte datagrams exceed the %d-byte wire cap", n, p.lim.wire)
+			return fmt.Errorf("content: %d-byte datagrams exceed the %d-byte wire cap", n, p.lim.wire)
 		}
 	}
 	if pr.size != nil && pr.size.kind != distMatchNext {
 		if pr.size.lo < int64(minSize) || pr.size.hi > int64(p.lim.wire) {
-			return nil, fmt.Errorf("size: must be %d–%d for this content", minSize, p.lim.wire)
+			return fmt.Errorf("size: must be %d–%d for this content", minSize, p.lim.wire)
 		}
 	}
 	if pr.content == cInvalidInitial && pr.size.hi > int64(invalidInitialHeaderLen(pr.dcid, pr.scid)+16383) {
-		return nil, errors.New("size: too long for a two-byte QUIC length")
+		return errors.New("size: too long for a two-byte QUIC length")
 	}
 	if pr.size != nil && pr.size.kind == distMatchNext {
 		if pr.sizeFallback == 0 {
 			pr.sizeFallback = 1280
 		}
 		if pr.sizeFallback < minSize || pr.sizeFallback > p.lim.wire {
-			return nil, fmt.Errorf("size_fallback: must be %d–%d", minSize, p.lim.wire)
+			return fmt.Errorf("size_fallback: must be %d–%d", minSize, p.lim.wire)
 		}
 	}
 	for _, e := range r.Set {
 		if e.Byte < 0 || e.Byte >= p.lim.wire {
-			return nil, fmt.Errorf("set: byte %d out of range", e.Byte)
+			return fmt.Errorf("set: byte %d out of range", e.Byte)
 		}
 		ed := edit{at: e.Byte, and: 0xff}
 		ops := 0
@@ -360,16 +370,16 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 				continue
 			}
 			if *op.v < 0 || *op.v > 255 {
-				return nil, errors.New("set: values are bytes, 0–255")
+				return errors.New("set: values are bytes, 0–255")
 			}
 			*op.dst = byte(*op.v)
 			ops++
 		}
 		if ops == 0 {
-			return nil, errors.New("set: needs or, and or xor")
+			return errors.New("set: needs or, and or xor")
 		}
 		if pr.content == cTemplate && pr.tmpl.tagField >= 0 {
-			return nil, errors.New("set: cannot edit a tagged template, which would break its tag")
+			return errors.New("set: cannot edit a tagged template, which would break its tag")
 		}
 		pr.edits = append(pr.edits, ed)
 	}
@@ -382,11 +392,11 @@ func (p *Program) compilePrelude(r *PreludeRule, nfields *int, nextID func() int
 		}
 		for _, f := range pr.tmpl.fields {
 			if f.kind == fLength && uint64(maxSize+f.adjust) > f.mask() {
-				return nil, fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
+				return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
 			}
 		}
 	}
-	return pr, nil
+	return nil
 }
 
 // checkPreludeBudget bounds the time one write can block in gaps.
@@ -428,10 +438,29 @@ func encodeQName(name string) ([]byte, error) {
 	return append(out, 0), nil
 }
 
+// sized reports whether the rule draws its datagrams' size, rather than
+// the content kind fixing it.
+func (pr *prelude) sized() bool {
+	switch pr.content {
+	case cHex, cDNS, cSTUN, cUTPSyn:
+		return false
+	}
+	return true
+}
+
 // generate builds one prelude datagram into buf (capacity capWire) and
 // returns its length, or 0 if the datagram would not fit.
 func (pr *prelude) generate(buf []byte, f *flow, next []byte, now int64) int {
-	var n int
+	n := 0
+	if pr.sized() {
+		n = pr.drawSize(f, next)
+	}
+	return pr.build(buf, f, n, now)
+}
+
+// build writes one datagram of n bytes, an already drawn size that only
+// sized content uses, and returns its length, or 0 if it would not fit.
+func (pr *prelude) build(buf []byte, f *flow, n int, now int64) int {
 	switch pr.content {
 	case cHex:
 		n = copy(buf, pr.hex)
@@ -461,7 +490,6 @@ func (pr *prelude) generate(buf []byte, f *flow, next []byte, now int64) int {
 		binary.BigEndian.PutUint16(buf[16:], 1)
 		binary.BigEndian.PutUint16(buf[18:], 0)
 	default:
-		n = pr.drawSize(f, next)
 		if n <= 0 || n > len(buf) {
 			return 0
 		}

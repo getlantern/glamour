@@ -10,6 +10,7 @@ func FuzzCompile(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte(`{"shaping":1}`))
+	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[1,3]},"p":50},"do":[{"inject":{"count":2,"size":"match_next","content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":2,"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":5}}]]}]}]}]},{"on":{"periodic_ms":1000,"while_active_ms":2000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}]}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := CompileJSON(b, CompileOptions{})
 		if err != nil {
@@ -21,6 +22,14 @@ func FuzzCompile(f *testing.F) {
 		for _, pr := range p.preludes {
 			if pr.count.hi > capPreludePerTrigger {
 				t.Fatal("prelude count over cap")
+			}
+		}
+		if len(p.rules) > capRules {
+			t.Fatalf("%d rules", len(p.rules))
+		}
+		for _, r := range p.rules {
+			if r.maxInjected > capPreludePerTrigger || r.maxBlockMS > capGapMS {
+				t.Fatalf("rule bound over cap: %d injected, %d ms", r.maxInjected, r.maxBlockMS)
 			}
 		}
 		key := testKey
@@ -38,8 +47,17 @@ func FuzzCompile(f *testing.F) {
 					t.Fatalf("wire datagram of %d bytes", len(d.B))
 				}
 			}
-			if p.HasFraming() && (len(got) != 1 || string(got[0]) != string(pkt)) {
+			if !p.HasFraming() {
+				continue
+			}
+			// Rules may drop or copy the packet, but never change it.
+			if len(p.rules) == 0 && len(got) != 1 {
 				t.Fatalf("round trip failed (%d payloads)", len(got))
+			}
+			for _, g := range got {
+				if string(g) != string(pkt) {
+					t.Fatal("round trip changed the packet")
+				}
 			}
 		}
 	})
