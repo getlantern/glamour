@@ -473,3 +473,20 @@ func TestRuleCopyBytesBudget(t *testing.T) {
 		t.Fatalf("copies put %d bytes on the wire; the budget is %d", copyBytes, capPreludeBytesPerFlow)
 	}
 }
+
+// TestRuleCopiesCounted: every copy counts as created, even when the
+// original is dropped and a copy is the only one left of it.
+func TestRuleCopiesCounted(t *testing.T) {
+	p, err := CompileJSON([]byte(`{"shaping":1,"limits":{"max_prelude_per_flow":2},"rules":[{"on":{`+dgOut+`},"do":[
+		{"inject":{"size":30,"content":{"random":{}}}},
+		{"duplicate":{},"branches":[[{"drop":{}}],[{"duplicate":{}}]]}]}]}`), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := newPair(t, p)
+	// One injected unit and two copies is three created units, over the
+	// budget of 2, so the tree is skipped and the packet goes out alone.
+	if _, dgs := pr.send(t, shortHeader(50, 1)); len(dgs) != 1 {
+		t.Fatalf("sent %d datagrams; the tree fit a budget of 2", len(dgs))
+	}
+}

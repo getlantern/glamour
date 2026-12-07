@@ -460,6 +460,7 @@ func treeBound(l []step, unit bool) bound {
 type planItem struct {
 	inj  *prelude
 	size int
+	copy bool          // a copy a duplicate made, not the unit QUIC wrote
 	gap  time.Duration // an injected unit's gap, which holds what follows it
 	hold time.Duration
 }
@@ -486,8 +487,8 @@ func (pl *plan) add(it planItem) {
 // draw walks a list in tree order, drawing every value, and appends what
 // it sends: injected units before the unit, the unit (or what a branching
 // step made of it), then injected units after it. hasUnit is false for a
-// timer tree.
-func (f *flow) draw(pl *plan, l []step, unit []byte, hasUnit bool) {
+// timer tree, and isCopy says whether the list's unit is a duplicate's copy.
+func (f *flow) draw(pl *plan, l []step, unit []byte, hasUnit, isCopy bool) {
 	var hold time.Duration
 	var afterBuf [capPreludePerTrigger]planItem
 	after := afterBuf[:0]
@@ -528,7 +529,7 @@ func (f *flow) draw(pl *plan, l []step, unit []byte, hasUnit bool) {
 				if len(st.branches) > 0 {
 					br = st.branches[min(j, len(st.branches)-1)]
 				}
-				f.draw(pl, br, unit, true)
+				f.draw(pl, br, unit, true, isCopy || j == 1)
 			}
 			hold, hasUnit = 0, false
 		case sChoose:
@@ -538,13 +539,13 @@ func (f *flow) draw(pl *plan, l []step, unit []byte, hasUnit bool) {
 				v -= st.weights[k]
 			}
 			pl.hold += hold
-			f.draw(pl, st.branches[k], unit, hasUnit)
+			f.draw(pl, st.branches[k], unit, hasUnit, isCopy)
 			hold, hasUnit = 0, false
 		}
 	}
 	if hasUnit {
 		pl.hold += hold
-		pl.add(planItem{})
+		pl.add(planItem{copy: isCopy})
 	}
 	for _, it := range after {
 		pl.add(it)
@@ -620,14 +621,11 @@ func (f *flow) predicates(r *rule, st *ruleState, pkt []byte, first bool, idleNS
 func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64) (opened bool, err error) {
 	pl := &f.plan
 	*pl = plan{}
-	f.draw(pl, r.do, pkt, hasUnit)
+	f.draw(pl, r.do, pkt, hasUnit, false)
 	for i := 0; i < pl.n; i++ {
-		if pl.items[i].inj == nil {
+		if pl.items[i].copy {
 			pl.copies++
 		}
-	}
-	if hasUnit && pl.copies > 0 {
-		pl.copies-- // the first is the unit itself
 	}
 	pl.bytes += pl.copies * f.copyBound(pkt)
 	if f.injected+pl.injected+pl.copies > f.p.lim.perFlow || f.injBytes+pl.bytes > f.p.lim.bytesPerFlow {
@@ -637,7 +635,6 @@ func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64)
 		return f.encodeData(out, pkt, &f.peer, f.rng, now, &f.sc)
 	}
 	f.injected += pl.copies
-	units := 0
 	for i := 0; i < pl.n; i++ {
 		it := &pl.items[i]
 		out.pending += it.hold
@@ -650,7 +647,7 @@ func (f *flow) runRule(out *Batch, r *rule, pkt []byte, hasUnit bool, now int64)
 			}
 			// A copy is charged what it put on the wire: framing may
 			// pad it or cut it into fragments.
-			if units++; units > 1 || !hasUnit {
+			if it.copy {
 				for _, d := range out.d[n0:] {
 					f.injBytes += len(d.B)
 				}
