@@ -97,8 +97,15 @@ func checkDefs(defs map[string]DefSpec) error {
 			if !validName(k) {
 				return fmt.Errorf("%s.params.%s: a name is up to 32 of a-z, 0-9 and _", at, k)
 			}
-			if d.Params[k].Param != "" {
+			v := d.Params[k]
+			if v.Param != "" {
 				return fmt.Errorf("%s.params.%s: a default is a distribution, not a param", at, k)
+			}
+			// A default every use overrides is never substituted, so it is
+			// checked here, as a distribution: its range is the place's
+			// where it is used.
+			if _, err := compileDist(&v, fmt.Sprintf("%s.params.%s", at, k), 0, true); err != nil {
+				return err
 			}
 		}
 		if len(d.Do) == 0 {
