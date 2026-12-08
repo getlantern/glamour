@@ -15,9 +15,7 @@ const (
 
 // validName is the rule Parse applies to every key, plus a length cap, so
 // a spec built in Go meets the same rule as one parsed from JSON.
-// "messages" is reserved: Parse exempts the keys under it from that rule,
-// for framing's message names.
-func validName(s string) bool { return len(s) <= 32 && snakeCase(s) && s != "messages" }
+func validName(s string) bool { return len(s) <= 32 && snakeCase(s) }
 
 // expandDefs returns s with each use step replaced by its def's steps, params
 // substituted, and no defs: the spec Compile hashes and compiles (§17.3). s is

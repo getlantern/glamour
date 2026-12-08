@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"shaping\":1,\"framing\":{\"stages\":[{\"header\":[{\"bits\":4,\"kind\":\"message\"},{\"bits\":4,\"kind\":\"conn_id\"}],\"messages\":{\"\":{\"payload\":true},\"0\":{\"value\":1}},\"conn_id\":{\"initiator_recv\":\"random\",\"send\":\"recv\"},\"handshake\":{\"adopt_on\":\"0\"}}]}}")

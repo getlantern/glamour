@@ -552,8 +552,8 @@ func strictUnmarshal(b []byte, v any) error {
 func checkDuplicateKeys(b []byte) error {
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
-	var walk func(depth int, parent string) error
-	walk = func(depth int, parent string) error {
+	var walk func(depth int) error
+	walk = func(depth int) error {
 		if depth > 32 {
 			return errors.New("spec nests too deeply")
 		}
@@ -577,17 +577,17 @@ func checkDuplicateKeys(b []byte) error {
 				if seen[key] {
 					return fmt.Errorf("duplicate key %q", key)
 				}
-				if parent != "messages" && !snakeCase(key) {
+				if !snakeCase(key) {
 					return fmt.Errorf("key %q: keys are lowercase snake_case", key)
 				}
 				seen[key] = true
-				if err := walk(depth+1, key); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
 		case '[':
 			for d.More() {
-				if err := walk(depth+1, ""); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
@@ -595,7 +595,7 @@ func checkDuplicateKeys(b []byte) error {
 		_, err = d.Token() // closing delimiter
 		return err
 	}
-	return walk(0, "")
+	return walk(0)
 }
 
 func snakeCase(s string) bool {

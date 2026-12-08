@@ -207,8 +207,8 @@ type obj = map[string]any
 
 func ref(name string) obj { return obj{"$ref": "#/$defs/" + name} }
 
-// nameSchema is validName: up to 32 of a-z, 0-9 and _, and not "messages".
-var nameSchema = obj{"type": "string", "pattern": "^[a-z0-9_]{1,32}$", "not": obj{"const": "messages"}}
+// nameSchema is validName: up to 32 of a-z, 0-9 and _.
+var nameSchema = obj{"type": "string", "pattern": "^[a-z0-9_]{1,32}$"}
 
 type vocabBuilder struct {
 	level int

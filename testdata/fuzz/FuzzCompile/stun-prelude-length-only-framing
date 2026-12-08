@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"shaping\":1,\"prelude\":[{\"when\":\"flow_start\",\"gap_ms\":{\"uniform\":[]},\"content\":{\"stun_binding_request\":{}}},{\"when\":{\"periodic_ms\":{\"uniform\":[1000,1000]},\"while_active_ms\":1},\"content\":{\"stun_binding_request\":{}}}],\"framing\":{\"stages\":[{\"pad\":{\"wire_size\":{\"choice\":[[0,1],[0,1]]},\"length_field\":\"pad_len\"},\"header\":[{\"name\":\"pad_len\",\"bytes\":1,\"kind\":\"length\",\"of\":\"padding\"}]}]}}")

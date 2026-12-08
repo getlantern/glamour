@@ -434,6 +434,9 @@ func (p *Program) compile(s *Spec) error {
 		return err
 	}
 	p.classify()
+	if err := p.checkInjectsRefused(); err != nil {
+		return err
+	}
 	// Masquerade needs every datagram that can open a flow to be tagged and
 	// to carry a unix timestamp, so the server can refuse replays (§5.1).
 	p.masq = p.class == Engine && p.outer == OuterQUIC && len(p.layers) > 0 && p.wire().tagField >= 0 && p.wire().unixTS >= 0
@@ -991,6 +994,9 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 		// Deterministic order: sort by value.
 		seen := map[uint64]bool{}
 		for name, m := range ws.Messages {
+			if !snakeCase(name) {
+				return fmt.Errorf("message %q: a name is lowercase snake_case", name)
+			}
 			if m.Value&^mf.mask() != 0 {
 				return fmt.Errorf("message %q: value %d does not fit the message field", name, m.Value)
 			}
@@ -1125,6 +1131,13 @@ func (p *Program) compileControl(ws *StageSpec, w *layer) error {
 		// adopt_on one lost datagram strands the connection.
 		if p.adoptOn < 0 {
 			return errors.New("conn_id needs adopt_on, so a lost opening message does not strand the connection")
+		}
+		// Every datagram the initiator sends after its handshake is data,
+		// so only the data message is sure to reach the responder; adopting
+		// on a control message strands the connection when that message is
+		// lost or never sent.
+		if p.adoptOn != p.dataMsg {
+			return fmt.Errorf("handshake.adopt_on: %q is a control message; adopt on the data message, %q, which every connection sends", p.msgs[p.adoptOn].name, p.msgs[p.dataMsg].name)
 		}
 	}
 	switch ws.UnauthenticatedReplies {

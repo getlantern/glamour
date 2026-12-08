@@ -767,7 +767,9 @@ stages, exactly as in `GeckoPacketConn.WriteTo`. The bandit can now vary
 including after a lost SYN, and `TestUTPHeaderSemantics` checks the fields'
 meaning across a conversation. utpshape draws its IDs and clock internally,
 so byte-identical vectors aren't possible. `adopt_on: data`
-is utpshape's recovery path when a SYN is lost.
+is utpshape's recovery path when a SYN is lost. Under `conn_id`, `adopt_on`
+must name the data message: a control message can be lost or never sent,
+and a responder that adopts only on one would never deliver the flow.
 
 This spec has no `tag`, so any structurally valid SYN draws a STATE: fine for
 warren P2P, where that is the cover. A VPS variant would add a 4-byte `tag` in
@@ -1870,7 +1872,23 @@ rules with the same JSON-pointer edits as everything else.
 6. **Framing.** Framing wraps the units built from what QUIC wrote,
    within the same 1232-byte budget. Injected units bypass it, as prelude
    datagrams do today (§3.1), so a framed server never passes them to
-   QUIC. In v1, `quic.initial` rules can't be combined with framing, for
+   QUIC. The compiler proves that for every engine framing, since its
+   server is glamour's: each prelude and inject must be refused by the
+   framing's parse, because the framing carries a tag the datagram doesn't
+   share (a template tag at the same offset and width, under the same
+   key, would verify), or the datagram is
+   shorter than its header, or a bit the content fixes contradicts a const
+   bit of the wire header or leaves its message field at a value no
+   message has. Otherwise the spec is refused: the compiler can't rule out
+   QUIC getting the junk and answering it with Version Negotiation. The
+   proof is conservative, so a spec it refuses may in fact be safe. A content kind's
+   fixed bits come from its layout (STUN's type and magic cookie, a
+   template's const fields, all of hex) and its `set` edits; a bit drawn
+   at random or set from the clock, the datagram's size or the key never
+   counts. A stock-compatible framing (salamander, gecko) accepts any
+   datagram long enough for its header, so its server passes such preludes
+   to QUIC whatever the spec does, and the compiler notes it.
+   In v1, `quic.initial` rules can't be combined with framing, for
    the reasons `initial` can't (§3.4): framing already hides the Initial
    from the censor, and the server's normalizer runs only on the unframed
    path. Lifting that would also need the compiler to sum a tree's growth

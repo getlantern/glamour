@@ -128,7 +128,6 @@ func TestVocabSchemas(t *testing.T) {
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":8}}]}]}`,
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"insert":{"frame":"ping"}}]}]}`,
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":{"param":"n"},"content":{"random":{}}}}]}]}`,
-		`{"shaping":1,"defs":{"messages":{"do":[{"drop":{}}]}},"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[]}]}`,
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"content":{"random":{}}}}]}]}`,
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":20,"content":{"stun_binding_request":{}}}}]}]}`,
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":30,"size_fallback":1200,"content":{"random":{}}}}]}]}`,
