@@ -2,6 +2,7 @@ package glamour
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -198,5 +199,94 @@ func TestEngineRulesExplain(t *testing.T) {
 		if !strings.Contains(e, w) {
 			t.Errorf("Explain lacks %q:\n%s", w, e)
 		}
+	}
+}
+
+// A decoy that doesn't fit is dropped before any width is: the rest of the
+// tree, encode included, applies as drawn.
+func TestEngineRulesDroppedDecoyKeepsWidths(t *testing.T) {
+	ch := testClientHello(300)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
+	spec := iniSpec(iniRule("", `[{"split":{"field":"crypto","pieces":3}},{"encode":{"field":"crypto.offset","width":8}},
+		{"insert":{"frame":"crypto","offset":9000,"size":1024}}]`))
+	got, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt)))
+	n := 0
+	for _, f := range got {
+		if f.kind != 0x06 {
+			continue
+		}
+		if f.off >= decoyOffsetMin {
+			t.Fatal("a decoy too big for the room was sent")
+		}
+		if f.ow != 8 {
+			t.Fatalf("offset width %d, not 8", f.ow)
+		}
+		n++
+	}
+	if n != 3 {
+		t.Fatalf("%d pieces", n)
+	}
+}
+
+// A decoy goes past the ClientHello's end even when that is past 8192, so
+// the normalizer, which strips only frames at or past it, still strips it.
+func TestEngineRulesDecoyPastLongClientHello(t *testing.T) {
+	ch := testClientHello(300)
+	long := append([]byte(nil), ch...)
+	long[1], long[2], long[3] = 0, 0x23, 0x28 // declares 9000 bytes after the header, so it ends at 9004
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, long), 1252)
+	spec := iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":{"uniform":[8192,8500]},"size":4}}]`))
+	for seed := byte(0); seed < 16; seed++ {
+		got := encodeOne(t, clientFlow(t, spec, seed), pkt)
+		var off int
+		for _, f := range openInitial(t, quicVersion1, got) {
+			if f.kind == 0x06 && f.off >= decoyOffsetMin {
+				off = f.off
+			}
+		}
+		if off < 9004 {
+			t.Fatalf("seed %d: decoy at %d, inside the ClientHello", seed, off)
+		}
+		var s initialState
+		if !s.normalize(got) || slices.ContainsFunc(openInitial(t, quicVersion1, got), func(f iframe) bool { return f.off >= decoyOffsetMin }) {
+			t.Fatalf("seed %d: the normalizer kept the decoy", seed)
+		}
+	}
+}
+
+// Two decoys don't overlap, each keeps its own content, and when only one
+// fits the latest is the one left out.
+func TestEngineRulesTwoDecoys(t *testing.T) {
+	ch := testClientHello(300)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
+	decoys := func(spec string) []iframe {
+		var out []iframe
+		for _, f := range openInitial(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt)) {
+			if f.kind == 0x06 && f.off >= decoyOffsetMin {
+				out = append(out, f)
+			}
+		}
+		slices.SortFunc(out, func(a, b iframe) int { return a.off - b.off })
+		return out
+	}
+	d := decoys(iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":9000,"size":40}},{"insert":{"frame":"crypto","offset":9000,"size":40}}]`)))
+	if len(d) != 2 || d[0].off != 9000 || d[1].off != 9040 || bytes.Equal(d[0].data, d[1].data) {
+		t.Fatalf("decoys at %v", d)
+	}
+	d = decoys(iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":9000,"size":500,"fill":"zero"}},{"insert":{"frame":"crypto","offset":12000,"size":500}}]`)))
+	if len(d) != 1 || d[0].off != 9000 {
+		t.Fatalf("with room for one: %v", d)
+	}
+}
+
+// A tamper sets the bits of the Initial it fires on, not the next one's.
+func TestEngineRulesTamperDoesNotLeak(t *testing.T) {
+	ch := testClientHello(300)
+	f := clientFlow(t, iniSpec(iniRule(`{"nth":1}`, `[`+tamperStep+`]`), iniRule(`{"nth":2}`, `[{"insert":{"frame":"ping"}}]`)), 1)
+	if b := firstByte(t, quicVersion1, encodeOne(t, f, buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252))); b&0x0c == 0 {
+		t.Fatal("the first Initial wasn't tampered")
+	}
+	if b := firstByte(t, quicVersion1, encodeOne(t, f, buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252))); b&0x0c != 0 {
+		t.Fatal("the tamper leaked into the next Initial")
 	}
 }

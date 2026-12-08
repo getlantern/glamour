@@ -313,6 +313,12 @@ func (f *flow) ruleInitial(out *Batch, pkt []byte) []byte {
 	if items, ok = s.runList(r.do, items, f.rng, f.peer.seed); !ok {
 		return pkt
 	}
+	// fitWidths drops widths to fit, so keep the drawn ones: a decoy that
+	// doesn't fit goes before any width does.
+	var widths [capInitialFrames][2]uint8
+	for i := range items {
+		widths[i] = [2]uint8{items[i].ow, items[i].lw}
+	}
 	need, ok := fitWidths(items, o.room)
 	for !ok {
 		// Decoys are fillers: the latest goes first when the rest doesn't
@@ -328,6 +334,10 @@ func (f *flow) ruleInitial(out *Batch, pkt []byte) []byte {
 			return pkt
 		}
 		items = append(items[:j], items[j+1:]...)
+		copy(widths[j:], widths[j+1:len(items)+1])
+		for i := range items {
+			items[i].ow, items[i].lw = widths[i][0], widths[i][1]
+		}
 		need, ok = fitWidths(items, o.room)
 	}
 	for i := range items {

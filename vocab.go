@@ -15,8 +15,9 @@ const maxRulePieces = capInitialGrowth/maxCryptoFrameHdr + 1
 const LevelMax = levelEngineRules
 
 // VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
-// a timer event, a trigger predicate, an action, a symbolic position or an
-// inject content kind.
+// a timer event, a trigger predicate, an action, a frame insert adds, a
+// field tamper changes, a symbolic position, an inject content kind, or
+// defs.
 type VocabEntry struct {
 	Name string `json:"name"`
 	Kind string `json:"kind"`
@@ -194,6 +195,7 @@ func Vocab(level int) ([]byte, error) {
 				"outputs_per_unit": capRuleOutputs, "injected_per_tree": capPreludePerTrigger,
 				"blocking_ms_per_write": capGapMS, "initial_growth_bytes": capInitialGrowth,
 				"pings_per_tree": capInitialPings, "defs": capDefs, "params_per_def": capDefParams,
+				"fake_acks_per_tree": 1, "decoys_per_tree": capInitialDecoys,
 				"spec_bytes": capSpecBytes,
 			},
 		},

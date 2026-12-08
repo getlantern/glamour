@@ -1941,7 +1941,8 @@ header. `insert` adds the positions `before_crypto` and `after_crypto`.
 `initial`'s header edit is `{ "tamper": { "field":
 "header.reserved_bits", "op": "set", "value": { "uniform": [1, 3] } } }`,
 where `op` is `set` (the default), `or` or `xor`, applied in step order.
-Any of these makes a spec `engine` class at `glamour_v1.4`; `split` never
+Any of these makes a spec `engine` class at `glamour_v1.4`; the two
+positions alone need that level too but stay `client_only`. `split` never
 cuts a decoy. The Pakistan program adds leading PADDING and
 puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
 range, once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from

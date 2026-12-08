@@ -92,6 +92,16 @@ func FuzzCompile(f *testing.F) {
 					if firstByte(t, quicVersion1, d)&0x0c != 0 {
 						t.Fatal("reserved bits survived the normalizer")
 					}
+					for _, fr := range openInitial(t, quicVersion1, d) {
+						if fr.kind == 0x06 && fr.off >= decoyOffsetMin {
+							t.Fatalf("a decoy at %d survived the normalizer", fr.off)
+						}
+						if fr.kind == 0x02 {
+							if largest, _, _ := readVarint(fr.data, 1); largest >= fakeACKMin {
+								t.Fatal("a fake ACK survived the normalizer")
+							}
+						}
+					}
 				}
 				if !bytes.Equal(stream(t, openInitial(t, quicVersion1, d)), ch) {
 					t.Fatal("CRYPTO stream changed")

@@ -60,7 +60,8 @@ decoy CRYPTO frame past the ClientHello (`frame: crypto`), and `tamper`
 sets the header's reserved bits, as `initial`'s engine operations do and
 within their bounds; the server's normalizer undoes them.
 A spec with rules needs `glamour_v1.2`, one with `quic.initial` rules
-`glamour_v1.3`, and one with their engine forms `glamour_v1.4`.
+`glamour_v1.3`, and one with their engine forms, or with insert's
+`before_crypto` and `after_crypto` positions, `glamour_v1.4`.
 `defs` names step lists for rules to reuse (§17.3). A def declares its
 `params`, each with a default distribution, and writes `{"param": "n"}`
 wherever a distribution goes; a rule's step

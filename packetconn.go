@@ -77,7 +77,7 @@ type PacketConn struct {
 	rbuf []byte
 	obuf []byte // original bytes of a datagram that may be forwarded
 	rsc  scratch
-	norm *initialState // for engine-class initial specs, allocated on the first Initial
+	norm *initialState // for specs with engine Initial operations, from initial or rules; allocated on the first Initial
 
 	replies replyLimiter
 	batches sync.Pool
