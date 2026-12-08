@@ -156,6 +156,7 @@ type Program struct {
 	overhead  int
 	warnings  []string
 	notes     []string
+	spans     map[int]string // for each rule with a use, where its expanded steps came from
 	canonical []byte
 
 	kdf, info string
@@ -335,7 +336,7 @@ func Compile(s *Spec, o CompileOptions) (*Program, error) {
 		return nil, errors.New("glamour: nil spec")
 	}
 	p := &Program{name: s.Name, level: 1, dataMsg: -1, adoptOn: -1}
-	if err := p.compile(s); err != nil {
+	if err := p.compileExpanded(s); err != nil {
 		if p.name != "" {
 			return nil, fmt.Errorf("glamour: spec %q: %w", p.name, err)
 		}
@@ -469,9 +470,27 @@ func (p *Program) compile(s *Spec) error {
 	if err != nil {
 		return err
 	}
+	// The canonical JSON is what a client parses, so it meets Parse's cap,
+	// however much defs, or spelling every field out, made it outgrow the
+	// spec as written.
+	if len(canon) > capSpecBytes {
+		return fmt.Errorf("the canonical spec is %d bytes, over the %d-byte cap", len(canon), capSpecBytes)
+	}
 	p.canonical = canon
 	p.hash = sha256.Sum256(canon)
 	return nil
+}
+
+// compileExpanded expands the spec's defs, then compiles and hashes the
+// result, so a spec and its expansion are one program with one hash.
+func (p *Program) compileExpanded(s *Spec) error {
+	e, notes, spans, err := expandDefs(s)
+	if err != nil {
+		return err
+	}
+	p.notes = append(p.notes, notes...)
+	p.spans = spans
+	return p.compile(e)
 }
 
 func (p *Program) compileLimits(l *LimitsSpec) error {

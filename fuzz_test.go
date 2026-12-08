@@ -19,10 +19,27 @@ func FuzzCompile(f *testing.F) {
 	// A tagged prelude needs the key, so the Initial check builds its flow
 	// with one.
 	f.Add([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"fuzz"},"prelude":[{"when":"flow_start","size":40,"content":{"template":[{"name":"a","bytes":4,"kind":"random"},{"name":"t","bytes":8,"kind":"tag"}]}}],"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":2}}]}]}`))
+	f.Add([]byte(`{"shaping":1,"defs":{"cut":{"params":{"n":{"uniform":[2,4]},"lead":0},"do":[{"pad":{"lead":{"param":"lead"}}},{"split":{"field":"crypto","pieces":{"param":"n"},"at":["tls.sni.middle"]}}]},"junk":{"params":{"size":30},"do":[{"inject":{"size":{"param":"size"},"content":{"random":{}}}}]}},"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"choose":[{"weight":1,"do":[{"use":"cut","with":{"n":3}}]},{"weight":1,"do":[{"use":"cut","with":{"lead":{"uniform":[1,40]}}}]}]}]},{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":3}},"do":[{"use":"junk"}]}]}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := CompileJSON(b, CompileOptions{})
 		if err != nil {
 			return
+		}
+		// A def's computed size is its expansion's, exactly.
+		if s, err := Parse(b); err == nil {
+			for name, d := range s.Defs {
+				sz, err := sizeDef(d)
+				got, _ := jsonSize((&expander{}).substitute(d, nil))
+				if err != nil || sz.body != got {
+					t.Fatalf("defs.%s: sized %d, expands to %d bytes (%v)", name, sz.body, got, err)
+				}
+			}
+		}
+		// The canonical JSON is what clients must be sent: expanded, and
+		// the same program again.
+		c, err := CompileJSON(p.CanonicalJSON(), CompileOptions{})
+		if err != nil || c.Hash() != p.Hash() || c.Level() != p.Level() {
+			t.Fatalf("canonical JSON recompiles to %v: %s", err, p.CanonicalJSON())
 		}
 		if p.MaxOverhead() > capOverhead || len(p.preludes) > capPreludeRules || len(p.layers) > capStages {
 			t.Fatalf("compiled program exceeds caps: overhead %d", p.MaxOverhead())

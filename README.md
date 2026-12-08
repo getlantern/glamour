@@ -58,6 +58,16 @@ framing, and a tree that doesn't fit the room QUIC left goes out as QUIC
 wrote it.
 A spec with rules needs `glamour_v1.2`, and one with `quic.initial` rules
 `glamour_v1.3`.
+`defs` names step lists for rules to reuse (§17.3). A def declares its
+`params`, each with a default distribution, and writes `{"param": "n"}`
+wherever a distribution goes; a rule's step
+`{"use": "name", "with": {"n": 3}}` expands it in place. A def can't use
+another def, and the expansion counts toward the caps (16 defs, 8 params
+each, and the 16 KiB spec size). `Compile` expands defs before hashing, so
+`prog.CanonicalJSON()` holds neither `defs` nor `use`, a spec and its
+expansion share one hash and level, and defs need no newer client. Send
+clients `prog.CanonicalJSON()`, never the spec as written: a client that
+predates defs can't parse them.
 `prog.Transport(df)` returns the values to apply over
 hysteria2's `ClientOptions`/`ServiceOptions`.
 
