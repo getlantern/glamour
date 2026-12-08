@@ -1,0 +1,122 @@
+package glamour
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// withInjects is a built-in spec with preludes and rules swapped for these.
+func withInjects(t *testing.T, name, prelude, rules string) error {
+	t.Helper()
+	b, err := BuiltinJSON(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, "prelude")
+	delete(m, "rules")
+	delete(m, "expect")
+	if prelude != "" {
+		m["prelude"] = json.RawMessage(prelude)
+	}
+	if rules != "" {
+		m["rules"] = json.RawMessage(rules)
+	}
+	js, _ := json.Marshal(m)
+	_, err = CompileJSON(js, CompileOptions{})
+	return err
+}
+
+// A framed server never passes a prelude or inject to QUIC (§17.2 item 6):
+// the compiler refuses an engine framing that can't tell one from framed
+// data.
+func TestInjectsRefusedByFraming(t *testing.T) {
+	random := func(size string, set string) string {
+		return `[{"when":"flow_start","size":` + size + `,"content":{"random":{}}` + set + `}]`
+	}
+	inject := func(set string) string {
+		return `[{"on":{"unit":"quic.datagram","dir":"out","where":{"flow_start":true}},"do":[{"inject":{"size":40,"content":{"random":{}}` + set + `}}]}]`
+	}
+	for _, c := range []struct {
+		name, base, prelude, rules, want string
+	}{
+		// The fuzzer's case: a length-only framing parses a STUN request.
+		{"length-only framing", "", "", "", "can't tell this stun_binding_request content"},
+		// webrtc-dtls's header starts with the const content type 23.
+		{"random against a const header", "webrtc-dtls", random(`{"uniform":[20,60]}`, ""), "", "can't tell this random content"},
+		{"STUN against a const header", "webrtc-dtls", `[{"when":"flow_start","content":{"stun_binding_request":{}}}]`, "", ""},
+		{"a set edit contradicting it", "webrtc-dtls", random(`{"uniform":[20,60]}`, `,"set":[{"byte":0,"and":0}]`), "", ""},
+		{"shorter than the header", "webrtc-dtls", random(`{"uniform":[1,12]}`, ""), "", ""},
+		// A per-flow size is fixed within a flow but not across them: a
+		// length byte that equals 23 in some flow can't be proven otherwise.
+		{"a per-flow length", "webrtc-dtls", `[{"when":"flow_start","size":{"uniform":[20,60],"resample":"per_flow"},
+			"content":{"template":[{"name":"l","bytes":1,"kind":"length","of":"datagram"}]}}]`, "", "can't tell this template content"},
+		{"a rule's random inject", "webrtc-dtls", "", inject(""), "a rule's inject"},
+		{"a rule's inject it contradicts", "webrtc-dtls", "", inject(`,"set":[{"byte":0,"or":255}]`), ""},
+		// utp-bt's first byte holds the message type (data 0, state 2,
+		// syn 4) over a const version of 1; these headers match its other
+		// const fields (ext 0, wnd 1 MiB), so only the type can refuse them.
+		{"no message has the type", "utp-bt", `[{"when":"flow_start","content":{"hex":"f1000000000000000000000000100000000000000000"}}]`, "", ""},
+		{"a data message's type", "utp-bt", `[{"when":"flow_start","content":{"hex":"01000000000000000000000000100000000000000000"}}]`, "", "can't tell this hex content"},
+		// A tag refuses every datagram it didn't sign.
+		{"a tagged framing", "h3-tagged", random(`{"uniform":[20,60]}`, ""), "", ""},
+		// Only glamour's server parses an engine framing; a stock one runs
+		// salamander.
+		{"a stock-compatible framing", "salamander-compat", random(`{"uniform":[20,60]}`, ""), "", ""},
+	} {
+		var err error
+		if c.base == "" {
+			_, err = CompileJSON([]byte(`{"shaping":1,"prelude":[{"when":"flow_start","content":{"stun_binding_request":{}}}],
+				"framing":{"stages":[{"pad":{"wire_size":{"choice":[[0,1],[0,1]]},"length_field":"pad_len"},"header":[{"name":"pad_len","bytes":1,"kind":"length","of":"padding"}]}]}}`), CompileOptions{})
+		} else {
+			err = withInjects(t, c.base, c.prelude, c.rules)
+		}
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v", c.name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
+// Under conn_id the responder adopts a connection from its data, which
+// every connection sends; a control message may be lost or never sent.
+func TestAdoptOnData(t *testing.T) {
+	spec := func(adopt string) string {
+		return `{"shaping":1,"framing":{"stages":[{"header":[{"name":"type","bits":4,"kind":"message"},{"name":"cid","bits":4,"kind":"conn_id"}],
+			"messages":{"data":{"value":0,"payload":true},"hello":{"value":1}},"conn_id":{"initiator_recv":"random","send":"recv"},
+			"handshake":{"adopt_on":"` + adopt + `"}}]}}`
+	}
+	if _, err := CompileJSON([]byte(spec("hello")), CompileOptions{}); err == nil || !strings.Contains(err.Error(), `adopt_on: "hello" is a control message`) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := CompileJSON([]byte(spec("data")), CompileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Message names are keys like any other: lowercase snake_case, so a message
+// can't be named "" or hide case-folded duplicates under its name.
+func TestMessageNames(t *testing.T) {
+	for _, js := range []string{
+		`{"shaping":1,"framing":{"stages":[{"header":[{"name":"t","bits":8,"kind":"message"}],"messages":{"Data":{"value":0,"payload":true}}}]}}`,
+		`{"shaping":1,"framing":{"stages":[{"header":[{"name":"t","bits":8,"kind":"message"}],"messages":{"":{"value":0,"payload":true}}}]}}`,
+		`{"shaping":1,"framing":{"stages":[{"header":[{"name":"t","bits":8,"kind":"message"}],"messages":{"messages":{"value":0,"Value":1,"payload":true}}}]}}`,
+	} {
+		if _, err := Parse([]byte(js)); err == nil || !strings.Contains(err.Error(), "snake_case") {
+			t.Errorf("%s: got %v", js, err)
+		}
+	}
+	s := &Spec{Shaping: 1, Framing: &FramingSpec{Stages: []StageSpec{{
+		Header:   []FieldSpec{{Name: "t", Bits: 8, Kind: "message"}},
+		Messages: map[string]MessageSpec{"Data": {Value: 0, Payload: true}},
+	}}}}
+	if _, err := Compile(s, CompileOptions{}); err == nil || !strings.Contains(err.Error(), "lowercase snake_case") {
+		t.Fatalf("a spec built in Go: got %v", err)
+	}
+}

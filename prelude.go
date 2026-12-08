@@ -574,3 +574,125 @@ func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 	}
 	return l.tagField >= 0 && checkTag(d, &l.fields[l.tagField], k)
 }
+
+// injectSamples is how many datagrams checkInjectsRefused draws from each
+// prelude and inject: a bit equal in all of them is fixed by the content,
+// unless it is random with odds of 2^-63.
+const injectSamples = 64
+
+// checkInjectsRefused proves that a framed server never passes a prelude
+// or a rule's inject to QUIC (§17.2 item 6). Such datagrams skip framing,
+// so the server sees them on its framed path, and one its parse accepts
+// would reach QUIC as junk, which a QUIC stack may answer with Version
+// Negotiation. Only glamour's server parses an engine-class framing, so the
+// check covers those. The parse refuses a datagram when the framing carries
+// a tag, when the datagram is shorter than the framing's header, or when
+// a bit the content fixes contradicts a const bit of the wire header or
+// leaves its message field at a value no message has. A content kind's
+// fixed bits come from drawing it injectSamples times, with the flow's
+// randomness, per-flow draws and clock all varied, so set edits, templates
+// and every kind's own structure count without a table of their layouts.
+func (p *Program) checkInjectsRefused() error {
+	if len(p.layers) == 0 || p.class != Engine || p.wireTagged() {
+		return nil
+	}
+	w := p.wire()
+	type inj struct {
+		pr   *prelude
+		what string
+	}
+	var all []inj
+	for i, pr := range p.preludes {
+		all = append(all, inj{pr, fmt.Sprintf("prelude[%d]", i)})
+	}
+	for _, pr := range p.ruleInjects {
+		all = append(all, inj{pr, "a rule's inject"})
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i)
+	}
+	f, err := p.newFlow(Env{Key: key[:], Role: RoleClient}, clock{}, false)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, capWire)
+	ones, zeros := make([]byte, w.hdrLen), make([]byte, w.hdrLen)
+	for _, in := range all {
+		if in.pr.maxSize(p.lim.wire) < w.hdrLen {
+			continue // too short for the header, so never parsed
+		}
+		for i := range ones {
+			ones[i], zeros[i] = 0xff, 0xff
+		}
+		long := 0
+		for i := range injectSamples {
+			var seed [32]byte
+			seed[0], seed[1] = byte(i), 0xa5
+			f.rng.c.Seed(seed)
+			p.initPeer(&f.peer, f.rng)
+			now := int64(i) * 104729 * 1e9 * 3607 // hours to years apart
+			n := in.pr.generate(buf, f, nil, now)
+			if n < w.hdrLen {
+				continue
+			}
+			long++
+			for j := range ones {
+				ones[j] &= buf[j]
+				zeros[j] &^= buf[j]
+			}
+		}
+		if long == 0 || !refuses(p, w, ones, zeros) {
+			return fmt.Errorf("%s: the server can't tell this %s content from framed data, so it would pass it to QUIC; give the framing a tag field, or a const header field this content contradicts", in.what, contentNames[in.pr.content])
+		}
+	}
+	return nil
+}
+
+// refuses reports whether the wire header's parse refuses every datagram
+// whose header bits are 1 where ones has them and 0 where zeros does.
+func refuses(p *Program, w *layer, ones, zeros []byte) bool {
+	known := func(b int) (bool, bool) {
+		m := byte(0x80) >> (b % 8)
+		switch {
+		case ones[b/8]&m != 0:
+			return true, true
+		case zeros[b/8]&m != 0:
+			return false, true
+		}
+		return false, false
+	}
+	for b := 0; b < w.hdrLen*8; b++ {
+		want, ok := constBit(w, b)
+		if !ok {
+			continue
+		}
+		if got, ok := known(b); ok && got != want {
+			return true
+		}
+	}
+	if w.msgField >= 0 {
+		mf := w.fields[w.msgField]
+		var v uint64
+		for b := mf.bitOff; b < mf.bitOff+mf.bits; b++ {
+			bit, ok := known(b)
+			if !ok {
+				return false
+			}
+			v <<= 1
+			if bit {
+				v |= 1
+			}
+		}
+		for _, m := range p.msgs {
+			if m.value == v {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
