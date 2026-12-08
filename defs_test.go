@@ -2,6 +2,7 @@ package glamour
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -287,5 +288,52 @@ func TestDefsReservedName(t *testing.T) {
 	_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"messages":{"do":[{"insert":{"frame":"ping"}}]}},"rules":[{"on":{`+iniOut+`},"do":[{"use":"messages"}]}]}`), CompileOptions{})
 	if err == nil || !strings.Contains(err.Error(), "defs.messages: a name") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A use is sized exactly, with values in place of placeholders: a long
+// param name standing for a short value never counts against the budget.
+func TestDefsBudgetIsExact(t *testing.T) {
+	long := strings.Repeat("p", 32)
+	body := strings.TrimSuffix(strings.Repeat(`{"pad":{"lead":{"param":"`+long+`"}}},`, capRuleSteps), ",")
+	rules := strings.TrimSuffix(strings.Repeat(`{"on":{`+iniOut+`},"do":[{"use":"d"}]},`, capRules), ",")
+	js := `{"shaping":1,"defs":{"d":{"params":{"` + long + `":0},"do":[` + body + `]}},"rules":[` + rules + `]}`
+	compileSpec(t, js)
+	d := DefSpec{Params: map[string]Dist{"n": {Uniform: &[2]int64{1, 9}}}}
+	if err := json.Unmarshal([]byte(`[{"insert":{"frame":"ping","count":{"param":"n"}}},{"choose":[{"weight":1,"do":[{"pad":{"lead":{"param":"n"}}}]}]}]`), &d.Do); err != nil {
+		t.Fatal(err)
+	}
+	sz, err := sizeDef(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []map[string]Dist{nil, {"n": {Choice: [][2]int64{{1, 1}, {300, 2}}}}} {
+		got, _ := json.Marshal((&expander{}).substitute(d, w))
+		want := sz.body
+		for k, v := range w {
+			b, _ := json.Marshal(v)
+			want += sz.refs[k] * (len(b) - sz.dflt[k])
+		}
+		if len(got) != want {
+			t.Fatalf("with %v: sized %d, expands to %d bytes", w, want, len(got))
+		}
+	}
+}
+
+// A def's steps are copied exactly, so an empty list the author wrote is
+// judged as it is in a rule, not dropped.
+func TestDefsKeepEmptyLists(t *testing.T) {
+	for do, want := range map[string]string{
+		`[{"drop":{},"choose":[]}]`:                   "exactly one action",
+		`[{"insert":{"frame":"ping"},"branches":[]}]`: "only duplicate takes branches",
+	} {
+		for _, form := range []string{
+			`{"shaping":1,"rules":[{"on":{` + iniOut + `},"do":` + do + `}]}`,
+			`{"shaping":1,"defs":{"d":{"do":` + do + `}},"rules":[{"on":{` + iniOut + `},"do":[{"use":"d"}]}]}`,
+		} {
+			if _, err := CompileJSON([]byte(form), CompileOptions{}); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: got %v, want %q", form, err, want)
+			}
+		}
 	}
 }

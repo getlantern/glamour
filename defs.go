@@ -32,9 +32,9 @@ func expandDefs(s *Spec) (out *Spec, notes []string, spans map[int]string, err e
 	if len(s.Rules) > capRules {
 		return nil, nil, nil, fmt.Errorf("rules: %d rules, over the cap of %d", len(s.Rules), capRules)
 	}
-	e := expander{defs: s.Defs, used: map[string]bool{}, body: map[string][]byte{}}
+	e := expander{defs: s.Defs, used: map[string]bool{}, sizes: map[string]defSize{}}
 	for name, d := range s.Defs {
-		if e.body[name], err = json.Marshal(d.Do); err != nil {
+		if e.sizes[name], err = sizeDef(d); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -184,7 +184,7 @@ func countSteps(ss []StepSpec) int {
 
 type expander struct {
 	defs  map[string]DefSpec
-	body  map[string][]byte // each def's steps as JSON, marshalled once
+	sizes map[string]defSize
 	used  map[string]bool
 	bytes int      // JSON bytes the uses so far have added
 	spans []string // the current rule's expanded steps, by the use they came from
@@ -250,18 +250,6 @@ func (e *expander) list(ss []StepSpec, path, xpath string, n *int) ([]StepSpec, 
 		if !ok {
 			return nil, fmt.Errorf("%s: use %q: no such def", at, st.Use)
 		}
-		vals := make(map[string][]byte, len(d.Params))
-		for _, k := range sortedKeys(d.Params) {
-			v := d.Params[k]
-			if w, ok := st.With[k]; ok {
-				v = w
-			}
-			b, err := json.Marshal(v)
-			if err != nil {
-				return nil, fmt.Errorf("%s: use %q: %w", at, st.Use, err)
-			}
-			vals[k] = b
-		}
 		for _, k := range sortedKeys(st.With) {
 			if !hasKey(d.Params, k) {
 				return nil, fmt.Errorf("%s.with.%s: def %q has no such param", at, k, st.Use)
@@ -273,10 +261,22 @@ func (e *expander) list(ss []StepSpec, path, xpath string, n *int) ([]StepSpec, 
 		if *n += countSteps(d.Do); *n > capRuleSteps {
 			return nil, fmt.Errorf("%s: use %q expands past the cap of %d steps", at, st.Use, capRuleSteps)
 		}
-		steps, err := e.substitute(st.Use, vals)
-		if err != nil {
-			return nil, fmt.Errorf("%s: use %q: %w", at, st.Use, err)
+		// The bytes this use adds to the spec, exactly, before any copying:
+		// the body as written, with each param's value in place of its
+		// placeholder.
+		sz := e.sizes[st.Use]
+		add := sz.body
+		for _, k := range sortedKeys(st.With) {
+			b, err := json.Marshal(st.With[k])
+			if err != nil {
+				return nil, fmt.Errorf("%s.with.%s: %w", at, k, err)
+			}
+			add += sz.refs[k] * (len(b) - sz.dflt[k])
 		}
+		if e.bytes += add; e.bytes > capSpecBytes {
+			return nil, fmt.Errorf("%s: use %q: %w", at, st.Use, errExpandCap)
+		}
+		steps := e.substitute(d, st.With)
 		e.used[st.Use] = true
 		first := len(out)
 		out = append(out, steps...)
@@ -289,35 +289,119 @@ func (e *expander) list(ss []StepSpec, path, xpath string, n *int) ([]StepSpec, 
 	return out, nil
 }
 
-// substitute decodes a fresh copy of a def's steps, which shares nothing
-// with the def, and puts each param's value in its place. It counts the
-// bytes this adds to the spec, and stops at the spec size cap before
-// decoding a value that would pass it.
-func (e *expander) substitute(name string, vals map[string][]byte) ([]StepSpec, error) {
-	body := e.body[name]
-	if e.bytes += len(body); e.bytes > capSpecBytes {
-		return nil, errExpandCap
-	}
-	var out []StepSpec
-	if err := strictUnmarshal(body, &out); err != nil {
-		return nil, err
-	}
-	err := walkDists(reflect.ValueOf(out), "", func(_ string, d *Dist) error {
-		if d.Param == "" {
+// substitute copies a def's steps, sharing nothing with the def, and puts
+// each param's value, from with or its default, in its place. The copy is
+// exact: an empty list the author wrote stays, so the compiler judges the
+// steps as written.
+func (e *expander) substitute(d DefSpec, with map[string]Dist) []StepSpec {
+	out := deepCopy(reflect.ValueOf(d.Do)).Interface().([]StepSpec)
+	_ = walkDists(reflect.ValueOf(out), "", func(_ string, x *Dist) error {
+		if x.Param == "" {
 			return nil
 		}
-		v := vals[d.Param]
-		if e.bytes += len(v); e.bytes > capSpecBytes {
-			return errExpandCap
+		v, ok := with[x.Param]
+		if !ok {
+			v = d.Params[x.Param]
 		}
-		var x Dist
-		if err := json.Unmarshal(v, &x); err != nil {
-			return err
-		}
-		*d = x
+		*x = deepCopy(reflect.ValueOf(v)).Interface().(Dist)
 		return nil
 	})
-	return out, err
+	return out
+}
+
+// defSize is a def's size in canonical JSON: its body with every param at
+// its default, and how often each param appears, so a use's size is known
+// before it is expanded.
+type defSize struct {
+	body int
+	refs map[string]int
+	dflt map[string]int // each default's size
+}
+
+func sizeDef(d DefSpec) (defSize, error) {
+	sz := defSize{refs: map[string]int{}, dflt: map[string]int{}}
+	b, err := json.Marshal(d.Do)
+	if err != nil {
+		return sz, err
+	}
+	sz.body = len(b)
+	for k, v := range d.Params {
+		dv, err := json.Marshal(v)
+		if err != nil {
+			return sz, err
+		}
+		sz.dflt[k] = len(dv)
+	}
+	// The marshalled body holds placeholders: count each default instead.
+	err = walkDists(reflect.ValueOf(d.Do), "", func(_ string, x *Dist) error {
+		if x.Param == "" {
+			return nil
+		}
+		ph, err := json.Marshal(Dist{Param: x.Param})
+		if err != nil {
+			return err
+		}
+		sz.refs[x.Param]++
+		sz.body += sz.dflt[x.Param] - len(ph)
+		return nil
+	})
+	return sz, err
+}
+
+// deepCopy copies a spec value, following pointers, slices and maps, and
+// keeps nil and empty apart.
+func deepCopy(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		n := reflect.New(v.Type().Elem())
+		n.Elem().Set(deepCopy(v.Elem()))
+		return n
+	case reflect.Interface:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		n := reflect.New(v.Type()).Elem()
+		n.Set(deepCopy(v.Elem()))
+		return n
+	case reflect.Slice:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		n := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := 0; i < v.Len(); i++ {
+			n.Index(i).Set(deepCopy(v.Index(i)))
+		}
+		return n
+	case reflect.Map:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		n := reflect.MakeMapWithSize(v.Type(), v.Len())
+		it := v.MapRange()
+		for it.Next() {
+			n.SetMapIndex(it.Key(), deepCopy(it.Value()))
+		}
+		return n
+	case reflect.Struct, reflect.Array:
+		n := reflect.New(v.Type()).Elem()
+		n.Set(v)
+		if v.Kind() == reflect.Array {
+			for i := 0; i < v.Len(); i++ {
+				n.Index(i).Set(deepCopy(v.Index(i)))
+			}
+			return n
+		}
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				n.Field(i).Set(deepCopy(v.Field(i)))
+			}
+		}
+		return n
+	}
+	return v
 }
 
 var errExpandCap = fmt.Errorf("expands the spec past the %d-byte cap", capSpecBytes)

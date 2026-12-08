@@ -2,6 +2,7 @@ package glamour
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 )
 
@@ -24,6 +25,16 @@ func FuzzCompile(f *testing.F) {
 		p, err := CompileJSON(b, CompileOptions{})
 		if err != nil {
 			return
+		}
+		// A def's computed size is its expansion's, exactly.
+		if s, err := Parse(b); err == nil {
+			for name, d := range s.Defs {
+				sz, err := sizeDef(d)
+				got, _ := json.Marshal((&expander{}).substitute(d, nil))
+				if err != nil || sz.body != len(got) {
+					t.Fatalf("defs.%s: sized %d, expands to %d bytes (%v)", name, sz.body, len(got), err)
+				}
+			}
 		}
 		// The canonical JSON is the spec a client is sent: expanded, and
 		// the same program again.
