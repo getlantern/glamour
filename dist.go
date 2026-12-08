@@ -57,6 +57,9 @@ func (d Dist) MarshalJSON() ([]byte, error) {
 }
 
 func (d *Dist) UnmarshalJSON(b []byte) error {
+	// Each form sets only its own fields, so clear what an earlier decode
+	// into the same Dist left.
+	*d = Dist{}
 	var n int64
 	if err := json.Unmarshal(b, &n); err == nil {
 		d.Fixed = &n

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -342,6 +343,24 @@ func TestDefsKeepEmptyLists(t *testing.T) {
 			if _, err := CompileJSON([]byte(form), CompileOptions{}); err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: got %v, want %q", form, err, want)
 			}
+		}
+	}
+}
+
+// Decoding into a Dist that holds a value replaces it: no field of the
+// earlier form survives next to the new one.
+func TestDistDecodeReplaces(t *testing.T) {
+	var d Dist
+	for _, js := range []string{`{"uniform":[1,2],"resample":"per_flow"}`, `{"param":"n"}`, `7`, `{"choice":[[1,1]]}`} {
+		if err := json.Unmarshal([]byte(js), &d); err != nil {
+			t.Fatal(err)
+		}
+		var fresh Dist
+		if err := json.Unmarshal([]byte(js), &fresh); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(d, fresh) {
+			t.Fatalf("%s: decoded over a value gives %+v, not %+v", js, d, fresh)
 		}
 	}
 }
