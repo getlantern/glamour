@@ -159,3 +159,53 @@ func TestInjectsRefusedOnlyByFixedBits(t *testing.T) {
 		}
 	}
 }
+
+// Every bit fixedBits says a content kind fixes holds on the wire, through
+// the real build path, with the clock, the datagram's size and every draw
+// varied, and with and, or and xor edits.
+func TestFixedBitsHold(t *testing.T) {
+	edits := `,"set":[{"byte":0,"xor":90},{"byte":1,"and":15,"or":64},{"byte":3,"or":1,"xor":3},{"byte":6,"and":0,"xor":255}]`
+	for _, c := range []string{
+		`"size":{"uniform":[8,64]},"content":{"random":{}}`,
+		`"content":{"hex":"0x0102030405060708"}`,
+		`"size":{"uniform":[16,80]},"content":{"template":[{"name":"a","bits":3,"kind":"const","value":5},{"name":"b","bits":5,"kind":"random"},
+			{"name":"ts","bytes":2,"kind":"timestamp","unit":"us"},{"name":"c","bytes":2,"kind":"const","value":4660},{"name":"l","bytes":2,"kind":"length","of":"datagram"}]}`,
+		`"size":{"uniform":[60,200]},"content":{"quic_invalid_initial":{"version":"reserved_random","dcid_len":8,"scid_len":3}}`,
+		`"size":{"uniform":[60,200]},"content":{"quic_invalid_initial":{"version":"draft_random","dcid_len":0,"scid_len":20}}`,
+		`"size":{"uniform":[60,200]},"content":{"quic_invalid_initial":{"version":"0x6b3343cf","dcid_len":4,"scid_len":4}}`,
+		`"content":{"dns_query":{"names":["a.example"],"qtype":"TXT"}}`,
+		`"content":{"dns_query":{"names":["a.example","bb.example"]}}`,
+		`"content":{"stun_binding_request":{}}`,
+		`"content":{"utp_syn":{}}`,
+	} {
+		for _, set := range []string{"", edits} {
+			js := `{"shaping":1,"prelude":[{"when":"flow_start",` + c + set + `}]}`
+			p := compileSpec(t, js)
+			pr := p.preludes[0]
+			const n = 64
+			ones, zeros := pr.fixedBits(n)
+			for i := range ones {
+				if ones[i]&zeros[i] != 0 {
+					t.Fatalf("%s: byte %d both fixed 1 and fixed 0", js, i)
+				}
+			}
+			f, err := p.newFlow(Env{Role: RoleClient}, clock{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, capWire)
+			for i := range 2000 {
+				var seed [32]byte
+				seed[0], seed[1] = byte(i), byte(i>>8)
+				f.rng.c.Seed(seed)
+				p.initPeer(&f.peer, f.rng)
+				d := pr.generate(buf, f, nil, int64(i)*7919*1e6+int64(i*i)*13)
+				for j := range min(d, n) {
+					if buf[j]&zeros[j] != 0 || ^buf[j]&ones[j] != 0 {
+						t.Fatalf("%s: draw %d byte %d is %#02x, but fixedBits says ones %#02x zeros %#02x", js, i, j, buf[j], ones[j], zeros[j])
+					}
+				}
+			}
+		}
+	}
+}
