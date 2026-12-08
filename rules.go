@@ -20,6 +20,9 @@ const (
 	// levelEngineRules adds quic.initial's engine forms: insert ack and
 	// crypto, and tamper, which the server's normalizer undoes.
 	levelEngineRules = 4
+	// levelLowDecoys lets decoy CRYPTO offsets fall below 8192, which only
+	// a server with the floorless normalizer strips (§17.5).
+	levelLowDecoys = 5
 )
 
 const (
@@ -91,6 +94,7 @@ type rule struct {
 	carries       bool // carries: client_hello
 	engine        bool // quic.initial: the tree may fake an ACK, add a decoy or tamper
 	engineLevel   bool // quic.initial: the tree uses levelEngineRules vocabulary
+	lowDecoys     bool // quic.initial: a decoy's offset may fall below 8192
 	timer         bool
 	periodic      *dist
 	whileActiveNS int64
@@ -137,6 +141,9 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 			p.level = max(p.level, levelInitialRules)
 			if r.engineLevel {
 				p.level = max(p.level, levelEngineRules)
+			}
+			if r.lowDecoys {
+				p.level = max(p.level, levelLowDecoys)
 			}
 			p.engineRules = p.engineRules || r.engine
 			p.initRules = append(p.initRules, r)
@@ -295,7 +302,7 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 		if g.decoys > capInitialDecoys {
 			return nil, fmt.Errorf("do: up to %d decoys, over the cap of %d", g.decoys, capInitialDecoys)
 		}
-		r.engine, r.engineLevel = g.engine, g.engine || g.crypto
+		r.engine, r.engineLevel, r.lowDecoys = g.engine, g.engine || g.crypto, g.low
 		r.growth = g.growth
 		if g.filler {
 			// pad and encode take whatever of the reserve the other steps

@@ -21,6 +21,8 @@ func FuzzCompile(f *testing.F) {
 	f.Add([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"fuzz"},"prelude":[{"when":"flow_start","size":40,"content":{"template":[{"name":"a","bytes":4,"kind":"random"},{"name":"t","bytes":8,"kind":"tag"}]}}],"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":2}}]}]}`))
 	f.Add([]byte(`{"shaping":1,"defs":{"cut":{"params":{"n":{"uniform":[2,4]},"lead":0},"do":[{"pad":{"lead":{"param":"lead"}}},{"split":{"field":"crypto","pieces":{"param":"n"},"at":["tls.sni.middle"]}}]},"junk":{"params":{"size":30},"do":[{"inject":{"size":{"param":"size"},"content":{"random":{}}}}]}},"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"choose":[{"weight":1,"do":[{"use":"cut","with":{"n":3}}]},{"weight":1,"do":[{"use":"cut","with":{"lead":{"uniform":[1,40]}}}]}]}]},{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":3}},"do":[{"use":"junk"}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"}},"do":[{"insert":{"frame":"ack","largest":{"uniform":[65536,16777215]},"ranges":{"uniform":[0,2]},"at":"start"}},{"insert":{"frame":"crypto","offset":{"uniform":[8192,12288]},"size":{"uniform":[1,8]},"fill":"zero","at":"before_crypto"}},{"insert":{"frame":"crypto","offset":9000,"client_hello":{"sni":"allowed.example"},"at":"after_crypto"}},{"tamper":{"field":"header.reserved_bits","op":"xor","value":{"uniform":[1,3]}}},{"split":{"field":"crypto","pieces":2}}]}]}`))
+	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"insert":{"frame":"crypto","offset":{"uniform":[0,4096]},"size":{"uniform":[1,8]}}},{"split":{"field":"crypto","pieces":2}}]}]}`))
+	f.Add([]byte(`{"shaping":1,"initial":{"decoy":[{"offset":0,"size":8},{"offset":{"uniform":[0,600]},"size":4,"fill":"zero"}]}}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := CompileJSON(b, CompileOptions{})
 		if err != nil {
@@ -93,7 +95,7 @@ func FuzzCompile(f *testing.F) {
 						t.Fatal("reserved bits survived the normalizer")
 					}
 					for _, fr := range openInitial(t, quicVersion1, d) {
-						if fr.kind == 0x06 && fr.off >= decoyOffsetMin {
+						if fr.kind == 0x06 && fr.off >= len(ch) {
 							t.Fatalf("a decoy at %d survived the normalizer", fr.off)
 						}
 						if fr.kind == 0x02 {

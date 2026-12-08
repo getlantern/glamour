@@ -303,7 +303,8 @@ type InsertSpec struct {
 	// ranges, 0–4.
 	Largest *Dist `json:"largest,omitempty"`
 	Ranges  *Dist `json:"ranges,omitempty"`
-	// Offset is a decoy's stream offset, at least 8192; it moves past the
+	// Offset is a decoy's stream offset, 8192 or more, or, at
+	// glamour_v1.5, any offset; it moves past the
 	// ClientHello's end and past earlier decoys, as initial's do (§3.4).
 	// Size (1–1024) and Fill (random or zero) give its content, or
 	// ClientHello makes it a minimal ClientHello for that name.

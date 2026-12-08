@@ -210,6 +210,7 @@ type initialGrowthBound struct {
 	// crypto says an insert is placed before_crypto or after_crypto,
 	// positions added with the engine forms, at their level.
 	crypto bool
+	low    bool // a decoy's offset may fall below 8192, levelLowDecoys
 }
 
 // initialBound bounds a quic.initial tree: each CRYPTO frame beyond those
@@ -244,6 +245,7 @@ func walkBound(l []step, b initialGrowthBound, extra int) initialGrowthBound {
 			case frameCrypto:
 				b.decoys++
 				b.engine, b.filler = true, true
+				b.low = b.low || st.decoy.low
 			}
 		case sTamper:
 			b.engine = true
@@ -260,6 +262,7 @@ func walkBound(l []step, b initialGrowthBound, extra int) initialGrowthBound {
 				worst.filler = worst.filler || o.filler
 				worst.engine = worst.engine || o.engine
 				worst.crypto = worst.crypto || o.crypto
+				worst.low = worst.low || o.low
 			}
 			return worst
 		}

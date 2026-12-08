@@ -241,7 +241,7 @@ var rangeProbes = []struct {
 	{"span", 1, maxEveryPackets, `{"on":{` + dgOut + `,"where":{"nth":%d}},"do":[{"drop":{}}]}`, false, nil},
 	{"largest", fakeACKMin, 1<<30 - 1, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ack","largest":%d}}]}`, false, nil},
 	{"ranges", 0, 4, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ack","largest":70000,"ranges":%d}}]}`, false, nil},
-	{"offset", decoyOffsetMin, maxCryptoOffset - 1, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":%d,"size":1}}]}`, false, nil},
+	{"offset", 0, maxCryptoOffset - 1, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":%d,"size":1}}]}`, false, nil},
 	{"size", 1, capDecoySize, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":9000,"size":%d}}]}`, false, nil},
 	{"value", 1, 3, `{"on":{` + iniOut + `},"do":[{"tamper":{"field":"header.reserved_bits","value":%d}}]}`, false, nil},
 }
@@ -334,6 +334,7 @@ var vocabExamples = map[string]func(unit string) string{
 	"ping":                 stepRule(`{"insert":{"frame":"ping","count":2}}`),
 	"ack":                  stepRule(`{"insert":{"frame":"ack","largest":70000}}`),
 	"crypto":               stepRule(`{"insert":{"frame":"crypto","offset":9000,"size":4}}`),
+	"low_decoy_offset":     stepRule(`{"insert":{"frame":"crypto","offset":100,"size":4}}`),
 	"tamper":               stepRule(`{"tamper":{"field":"header.reserved_bits","op":"or","value":2}}`),
 	"header.reserved_bits": stepRule(`{"tamper":{"field":"header.reserved_bits","value":1}}`),
 	"before_crypto":        stepRule(`{"insert":{"frame":"ping","at":"before_crypto"}}`),

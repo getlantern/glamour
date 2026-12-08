@@ -52,8 +52,9 @@ type InitialACKSpec struct {
 // InitialDecoySpec is a CRYPTO frame at an offset beyond any real
 // ClientHello.
 type InitialDecoySpec struct {
-	// Offset is at least 8192, so the server can tell decoys from real
-	// CRYPTO data.
+	// Offset is 8192 or more, or, at glamour_v1.5, any offset; the decoy
+	// moves past the ClientHello's end, where the server's normalizer
+	// tells it from real CRYPTO data.
 	Offset *Dist `json:"offset"`
 	// Size is the content length for random or zero content, 1–1024.
 	Size *Dist `json:"size,omitempty"`
@@ -165,6 +166,7 @@ type decoyCfg struct {
 	zero   bool
 	hello  []byte // a decoy ClientHello; its random field is filled per packet
 	last   bool
+	low    bool // offsets may fall below decoyOffsetMin (levelLowDecoys)
 }
 
 func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
@@ -283,6 +285,11 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 			grow, capInitialGrowth))
 	}
 	p.init = c
+	for _, d := range c.decoys {
+		if d.low {
+			p.level = max(p.level, levelLowDecoys)
+		}
+	}
 	return nil
 }
 
@@ -380,9 +387,13 @@ func compileDecoy(offset, size *Dist, fill string, hello *DecoyHelloSpec, what s
 		}
 		dc.size, maxLen = sz, int(sz.hi)
 	}
-	if off.lo < decoyOffsetMin || off.hi > int64(maxCryptoOffset-maxLen) {
-		return dc, 0, fmt.Errorf("%s.offset: values must be %d or more, and offset plus content at most %d", what, decoyOffsetMin, maxCryptoOffset)
+	// A decoy moves past the ClientHello's end, where the normalizer
+	// strips it (§3.4); offsets below decoyOffsetMin need a server whose
+	// normalizer has no 8192 floor, levelLowDecoys.
+	if off.lo < 0 || off.hi > int64(maxCryptoOffset-maxLen) {
+		return dc, 0, fmt.Errorf("%s.offset: values must be 0 or more, and offset plus content at most %d", what, maxCryptoOffset)
 	}
+	dc.low = off.lo < decoyOffsetMin
 	return dc, maxLen, nil
 }
 
@@ -1064,9 +1075,8 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 		}
 	}
 	// Decoys go only into the Initial carrying the ClientHello's header,
-	// past both decoyOffsetMin and the ClientHello's end, which is where the
-	// normalizer looks for them. One that no longer fits the crypto stream
-	// is left out.
+	// at or past the ClientHello's end, which is where the normalizer looks
+	// for them. One that no longer fits the crypto stream is left out.
 	var last []iframe
 	end, first := helloEnd(crypto)
 	var spans [capInitialDecoys][2]int
@@ -1402,12 +1412,13 @@ func sniRange(m []byte) (lo, hi int, ok bool) {
 // decoy CRYPTO frames become PADDING of the same length, and the reserved
 // bits are cleared. The packet keeps its length, so neither the Length
 // field nor the datagram size changes. It needs no state, because the
-// compiler bounds what a client sends (fakeACKMin, decoyOffsetMin) and the
-// client puts decoys only into the packet carrying the ClientHello's
-// header, past its end; so CRYPTO frames are stripped only from such a
-// packet, at or past both bounds, and a ClientHello over 8 KiB keeps all
-// its frames. It reports whether it changed anything. A packet it can't parse is left for
-// QUIC to judge.
+// compiler bounds what a client sends (fakeACKMin) and the client puts
+// decoys only into the packet carrying the ClientHello's header, past its
+// end; so CRYPTO frames are stripped only from such a packet, at or past
+// the end that header gives. No real first Initial carries CRYPTO data past
+// the ClientHello: after a HelloRetryRequest, the second ClientHello
+// follows in later Initials, which carry no header. It reports whether it
+// changed anything. A packet it can't parse is left for QUIC to judge.
 func (s *initialState) normalize(d []byte) bool {
 	version, ok := longHeaderVersion(d)
 	if !ok {
@@ -1475,7 +1486,9 @@ func (s *initialState) normalize(d []byte) bool {
 					return false
 				}
 				heads = append(heads, iframe{kind: 0x06, off: int(off), data: data})
-			case off >= decoyOffsetMin:
+			default:
+				// Any frame past the header may be a decoy; which ones are
+				// depends on where the header says the ClientHello ends.
 				if len(cand) == cap(cand) {
 					return false
 				}
