@@ -120,6 +120,23 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	sameSet(t, "on", on, jsonFields(OnSpec{}))
 	sameSet(t, "where", where, jsonFields(WhereSpec{}))
 	sameSet(t, "step", step, jsonFields(StepSpec{}))
+	// A def's body takes every action some unit's list takes.
+	actions := func(name string) []string {
+		var out []string
+		for _, alt := range d(name)["oneOf"].([]any) {
+			for _, k := range propNames(deref(t, s, alt.(map[string]any))) {
+				if k != "branches" && k != "use" && k != "with" {
+					out = append(out, k)
+				}
+			}
+		}
+		return out
+	}
+	var all []string
+	for _, u := range []string{uDatagram, uTimer, uInitial} {
+		all = append(all, actions("step_"+u)...)
+	}
+	sameSet(t, "def step", actions("step_any_in_def"), all)
 	sameSet(t, "def", propNames(d("def")), jsonFields(DefSpec{}))
 	sameSet(t, "inject", propNames(in("inject")), jsonFields(InjectSpec{}))
 	sameSet(t, "set", propNames(node(t, s, "$defs", "inject", "properties", "inject", "properties", "set", "items")), jsonFields(BitEdit{}))
@@ -173,31 +190,60 @@ var rangeProbes = []struct {
 	key    string
 	lo, hi int64
 	spec   string // %d is the value
+	// zeroAbsent says a 0 just below the range means absent, which
+	// glamour never writes, rather than an error.
+	zeroAbsent bool
+	// build, when set, writes the rule instead of spec.
+	build func(v int64) string
 }{
-	{"p", 0, 100, `{"on":{` + dgOut + `,"p":%d},"do":[{"drop":{}}]}`},
-	{"every_packets", 1, maxEveryPackets, `{"on":{` + dgOut + `,"where":{"every_packets":%d}},"do":[{"drop":{}}]}`},
-	{"after_idle_ms", 1, maxTriggerMS, `{"on":{` + dgOut + `,"where":{"after_idle_ms":%d}},"do":[{"drop":{}}]}`},
-	{"periodic_ms", capMinPeriodicMS, maxTriggerMS, `{"on":{"periodic_ms":%d,"while_active_ms":1000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}`},
-	{"count", 0, capPreludePerTrigger, `{"on":{` + dgOut + `},"do":[{"inject":{"count":%d,"size":30,"content":{"random":{}}}}]}`},
-	{"gap_ms", 0, capGapMS, `{"on":{` + dgOut + `},"do":[{"inject":{"gap_ms":%d,"size":30,"content":{"random":{}}}}]}`},
-	{"size", 1, capWire, `{"on":{` + dgOut + `},"do":[{"inject":{"size":%d,"content":{"random":{}}}}]}`},
-	{"ms", 0, capGapMS, `{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":%d}}]]}]}`},
-	{"pieces", 1, maxRulePieces, `{"on":{` + iniOut + `},"do":[{"split":{"field":"crypto","pieces":%d}}]}`},
-	{"count", 0, capInitialPings, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ping","count":%d}}]}`},
-	{"lead", 0, capInitialPad, `{"on":{` + iniOut + `},"do":[{"pad":{"lead":%d}}]}`},
-	{"between", 0, capInitialPad, `{"on":{` + iniOut + `},"do":[{"pad":{"between":%d}}]}`},
-	{"width", 1, 8, `{"on":{` + iniOut + `},"do":[{"encode":{"field":"crypto.offset","width":%d}}]}`},
+	{"p", 0, 100, `{"on":{` + dgOut + `,"p":%d},"do":[{"drop":{}}]}`, false, nil},
+	{"every_packets", 1, maxEveryPackets, `{"on":{` + dgOut + `,"where":{"every_packets":%d}},"do":[{"drop":{}}]}`, false, nil},
+	{"after_idle_ms", 1, maxTriggerMS, `{"on":{` + dgOut + `,"where":{"after_idle_ms":%d}},"do":[{"drop":{}}]}`, false, nil},
+	{"periodic_ms", capMinPeriodicMS, maxTriggerMS, `{"on":{"periodic_ms":%d,"while_active_ms":1000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}`, false, nil},
+	{"count", 0, capPreludePerTrigger, `{"on":{` + dgOut + `},"do":[{"inject":{"count":%d,"size":30,"content":{"random":{}}}}]}`, false, nil},
+	{"gap_ms", 0, capGapMS, `{"on":{` + dgOut + `},"do":[{"inject":{"gap_ms":%d,"size":30,"content":{"random":{}}}}]}`, false, nil},
+	{"size", 1, capWire, `{"on":{` + dgOut + `},"do":[{"inject":{"size":%d,"content":{"random":{}}}}]}`, false, nil},
+	{"ms", 0, capGapMS, `{"on":{` + dgOut + `},"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":%d}}]]}]}`, false, nil},
+	{"pieces", 1, maxRulePieces, `{"on":{` + iniOut + `},"do":[{"split":{"field":"crypto","pieces":%d}}]}`, false, nil},
+	{"count", 0, capInitialPings, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ping","count":%d}}]}`, false, nil},
+	{"lead", 0, capInitialPad, `{"on":{` + iniOut + `},"do":[{"pad":{"lead":%d}}]}`, false, nil},
+	{"between", 0, capInitialPad, `{"on":{` + iniOut + `},"do":[{"pad":{"between":%d}}]}`, false, nil},
+	{"width", 1, 8, `{"on":{` + iniOut + `},"do":[{"encode":{"field":"crypto.offset","width":%d}}]}`, false, nil},
+	{"while_active_ms", 1, capWhileActiveMS, `{"on":{"periodic_ms":2000,"while_active_ms":%d},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}`, false, nil},
+	{"size_fallback", 1, capWire, `{"on":{` + dgOut + `},"do":[{"inject":{"size":"match_next","size_fallback":%d,"content":{"random":{}}}}]}`, true, nil},
+	{"byte", 0, capWire - 1, `{"on":{` + dgOut + `},"do":[{"inject":{"size":30,"content":{"random":{}},"set":[{"byte":%d,"or":1}]}}]}`, false, nil},
+	{"or", 0, 255, `{"on":{` + dgOut + `},"do":[{"inject":{"size":30,"content":{"random":{}},"set":[{"byte":0,"or":%d}]}}]}`, false, nil},
+	{"and", 0, 255, `{"on":{` + dgOut + `},"do":[{"inject":{"size":30,"content":{"random":{}},"set":[{"byte":0,"and":%d}]}}]}`, false, nil},
+	{"xor", 0, 255, `{"on":{` + dgOut + `},"do":[{"inject":{"size":30,"content":{"random":{}},"set":[{"byte":0,"xor":%d}]}}]}`, false, nil},
+	{"weight", 1, 1000, `{"on":{` + dgOut + `},"do":[{"choose":[{"weight":%d,"do":[]},{"weight":1,"do":[]}]}]}`, false, nil},
+	{"bytes", 1, 8, `{"on":{` + dgOut + `},"do":[{"inject":{"size":40,"content":{"template":[{"name":"a","bytes":%d,"kind":"random"}]}}}]}`, false, nil},
+	{"bits", 1, 64, "", false, func(v int64) string {
+		// A template's fields fill whole bytes, so another field rounds up.
+		fill := ""
+		if r := (8 - v%8) % 8; r > 0 && v >= 1 && v <= 64 {
+			fill = fmt.Sprintf(`,{"name":"b","bits":%d,"kind":"random"}`, r)
+		}
+		return fmt.Sprintf(`{"on":{`+dgOut+`},"do":[{"inject":{"size":40,"content":{"template":[{"name":"a","bits":%d,"kind":"random"}%s]}}}]}`, v, fill)
+	}},
+	{"dcid_len", 0, 20, `{"on":{` + dgOut + `},"do":[{"inject":{"size":100,"content":{"quic_invalid_initial":{"version":"reserved_random","dcid_len":%d}}}}]}`, false, nil},
+	{"scid_len", 0, 20, `{"on":{` + dgOut + `},"do":[{"inject":{"size":100,"content":{"quic_invalid_initial":{"version":"reserved_random","scid_len":%d}}}}]}`, false, nil},
+	{"qtype", 1, 65535, `{"on":{` + dgOut + `},"do":[{"inject":{"content":{"dns_query":{"names":["a.example"],"qtype":%d}}}}]}`, false, nil},
+	{"span", 1, maxEveryPackets, `{"on":{` + dgOut + `,"where":{"nth":%d}},"do":[{"drop":{}}]}`, false, nil},
 }
 
 // Each range the schema gives compiles at its ends and fails just past them,
 // and every range in the schema has a probe.
 func TestVocabRanges(t *testing.T) {
-	compiles := func(rule string, v int64) error {
-		_, err := CompileJSON([]byte(`{"shaping":1,"rules":[`+fmt.Sprintf(rule, v)+`]}`), CompileOptions{})
-		return err
-	}
 	probed := map[string]bool{}
 	for _, p := range rangeProbes {
+		compiles := func(rule string, v int64) error {
+			r := fmt.Sprintf(rule, v)
+			if p.build != nil {
+				r = p.build(v)
+			}
+			_, err := CompileJSON([]byte(`{"shaping":1,"rules":[`+r+`]}`), CompileOptions{})
+			return err
+		}
 		probed[fmt.Sprintf("%s %d %d", p.key, p.lo, p.hi)] = true
 		for _, v := range []int64{p.lo, p.hi} {
 			if err := compiles(p.spec, v); err != nil {
@@ -205,6 +251,9 @@ func TestVocabRanges(t *testing.T) {
 			}
 		}
 		for _, v := range []int64{p.lo - 1, p.hi + 1} {
+			if v == 0 && p.zeroAbsent {
+				continue
+			}
 			if compiles(p.spec, v) == nil {
 				t.Errorf("%s = %d compiles, outside [%d, %d]", p.key, v, p.lo, p.hi)
 			}
@@ -221,7 +270,12 @@ func TestVocabRanges(t *testing.T) {
 				}
 			}
 			for k, c := range x {
-				walk(k, c)
+				switch k {
+				case "oneOf", "anyOf", "allOf", "items", "prefixItems", "if", "then", "not":
+					walk(key, c) // a combinator: the range is still key's
+				default:
+					walk(k, c)
+				}
 			}
 		case []any:
 			for _, c := range x {
@@ -305,9 +359,6 @@ func content(c string, size int) func(string) string {
 		in := `{"inject":{"content":` + c
 		if size > 0 {
 			in += fmt.Sprintf(`,"size":%d`, size)
-		}
-		if u == uInitial {
-			return ruleOn(u, "", in+`}}`) // fails: quic.initial takes no inject
 		}
 		return ruleOn(u, "", in+`}}`)
 	}

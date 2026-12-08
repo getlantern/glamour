@@ -1996,7 +1996,10 @@ That makes growth safe:
   takes 1–8 pieces, but the schema says 1–7, since seven extra frame
   headers alone pass the 32-byte growth cap. The schema describes specs as
   glamour writes them (a marshalled `Spec`, or `CanonicalJSON`), which
-  leave out fields that are null or empty strings. Compile stays the
+  leave out fields that are null or empty strings, so a validator checks
+  a spec after `Parse` and `json.Marshal`, never the bytes as submitted.
+  Its annotations are the keywords `x-glamour` and `x-glamour-range`,
+  which a strict validator such as Ajv must be told of. Compile stays the
   judge: a schema can't express a tree's growth or where `delay` may go,
   but every spec Compile accepts at a level is valid under that level's
   schema and invalid under the level below, which a fuzz target checks

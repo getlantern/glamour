@@ -25,8 +25,9 @@ type VocabEntry struct {
 	// Units are those the entry applies to; periodic_ms stands for a timer
 	// rule, which carries no unit.
 	Units []string `json:"units,omitempty"`
-	// Class is client_only for every entry so far; engine entries come in
-	// G2 (§17.8).
+	// Class is an action's: client_only for every action so far, as engine
+	// actions come in G2 (§17.8). Other kinds take the class of the action
+	// that uses them.
 	Class string `json:"class,omitempty"`
 	// Fit is exact (the tree fails when it doesn't fit) or trimmable (its
 	// draws shrink to the room), for actions that grow a unit.
@@ -69,7 +70,7 @@ var vocabEntries = []VocabEntry{
 	{Name: "choose", Kind: "action", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer}, Class: "client_only", Fit: "exact",
 		Bound: "its costliest choice", Doc: "runs one of 2–8 step lists, picked by weight; ends its list"},
 	{Name: "split", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
-		Bound: "growth: 5 bytes per CRYPTO frame beyond QUIC's, pieces − 1, and one more for an SNI cut; at most 32 bytes per tree",
+		Bound: "growth: 5 bytes per CRYPTO frame beyond QUIC's, up to pieces − 1; an SNI cut adds one more only when earlier splits already reach that count; at most 32 bytes per tree",
 		Doc:   "cuts the CRYPTO data into pieces; frames already there count, and an at position adds a cut there"},
 	{Name: "reorder", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
 		Bound: "none", Doc: "keeps, reverses or shuffles the CRYPTO frames among their positions, or every frame"},
@@ -133,7 +134,9 @@ func unitLevel(u string) int {
 // class, fit and bound under "x-glamour", and the caps at the root (§17.3).
 // It describes specs as glamour writes them, a Spec marshalled or a
 // Program's CanonicalJSON, which leave out fields that are null or empty
-// strings. Compile is the final judge: the schema can't express every check,
+// strings: validate json.Marshal of Parse's result, or CanonicalJSON, never
+// the bytes as submitted. Annotations use the keywords x-glamour and
+// x-glamour-range, which a strict validator such as Ajv must be told of. Compile is the final judge: the schema can't express every check,
 // such as a tree's growth or where delay may go, but every spec Compile
 // accepts at the level is valid under it, written either way.
 func Vocab(level int) ([]byte, error) {
@@ -150,7 +153,7 @@ func Vocab(level int) ([]byte, error) {
 	s := obj{
 		"$schema":     "https://json-schema.org/draft/2020-12/schema",
 		"title":       fmt.Sprintf("glamour rules, glamour_v1.%d", level),
-		"description": "A shaping spec's rules and defs, as glamour writes them: absent fields are left out, not null or empty. Other sections are checked by Compile.",
+		"description": "A shaping spec's rules and defs, as glamour writes them: absent fields are left out, not null or empty, so validate a spec as glamour marshals it (or its canonical JSON), not as submitted. Other sections are checked by Compile. x-glamour and x-glamour-range are annotations.",
 		"type":        "object",
 		"required":    []string{"shaping", "rules"},
 		"properties": obj{
@@ -194,10 +197,16 @@ type vocabBuilder struct {
 
 func (b *vocabBuilder) has(level int) bool { return b.level >= level }
 
+// entry is an entry's annotation, encoded as the root's list encodes it.
 func (b *vocabBuilder) entry(name string) obj {
 	for _, e := range VocabEntries(b.level) {
 		if e.Name == name {
-			return obj{"name": e.Name, "kind": e.Kind, "level": e.Level, "units": e.Units, "class": e.Class, "fit": e.Fit, "bound": e.Bound}
+			e.Doc = ""
+			js, _ := json.Marshal(e)
+			var o obj
+			_ = json.Unmarshal(js, &o)
+			delete(o, "doc")
+			return o
 		}
 	}
 	panic("vocab: no entry " + name)
@@ -212,6 +221,13 @@ func (b *vocabBuilder) suffix() string {
 }
 
 func integer(lo, hi int64) obj { return obj{"type": "integer", "minimum": lo, "maximum": hi} }
+
+// ranged is an integer field's range, annotated so tests probe it.
+func ranged(lo, hi int64) obj {
+	o := integer(lo, hi)
+	o["x-glamour-range"] = []int64{lo, hi}
+	return o
+}
 
 // dist is a distribution whose every value lies in [lo, hi] (dist.go). In
 // a def's body it may also be a param.
@@ -297,22 +313,41 @@ func (b *vocabBuilder) build(def bool) {
 		})
 		d["dist"] = anyDist()
 		d["span"] = obj{"oneOf": []any{integer(1, maxEveryPackets),
-			obj{"type": "array", "prefixItems": []any{integer(1, maxEveryPackets), integer(1, maxEveryPackets)}, "items": false, "minItems": 2}}}
+			obj{"type": "array", "prefixItems": []any{integer(1, maxEveryPackets), integer(1, maxEveryPackets)}, "items": false, "minItems": 2}},
+			"x-glamour-range": []int64{1, maxEveryPackets}}
 		b.content()
 		b.triggers()
 	}
 
-	d["inject"+sfx] = b.action("inject", props([]string{"content"}, obj{
+	inject := props([]string{"content"}, obj{
 		"at":            obj{"enum": []string{"before", "after"}},
 		"count":         b.dist(0, capPreludePerTrigger, false),
 		"gap_ms":        b.dist(0, capGapMS, false),
 		"size":          b.dist(1, capWire, true),
-		"size_fallback": integer(1, capWire),
+		"size_fallback": ranged(1, capWire),
 		"content":       ref("content"),
 		"set": obj{"type": "array", "items": obj{"type": "object", "required": []string{"byte"}, "additionalProperties": false,
 			"anyOf":      []any{obj{"required": []string{"or"}}, obj{"required": []string{"and"}}, obj{"required": []string{"xor"}}},
-			"properties": obj{"byte": integer(0, capWire-1), "or": integer(0, 255), "and": integer(0, 255), "xor": integer(0, 255)}}},
-	}), nil)
+			"properties": obj{"byte": ranged(0, capWire-1), "or": ranged(0, 255), "and": ranged(0, 255), "xor": ranged(0, 255)}}},
+	})
+	// What a content kind does with size, as compileInjection checks it.
+	has := func(kinds ...string) obj {
+		var any []any
+		for _, k := range kinds {
+			any = append(any, obj{"required": []string{k}})
+		}
+		return obj{"required": []string{"content"}, "properties": obj{"content": obj{"anyOf": any}}}
+	}
+	matchNext := obj{"const": "match_next"}
+	if def {
+		matchNext = obj{"anyOf": []any{matchNext, ref("param")}}
+	}
+	inject["allOf"] = []any{
+		obj{"if": has("random", "quic_invalid_initial"), "then": obj{"required": []string{"size"}}},
+		obj{"if": has("dns_query", "stun_binding_request", "utp_syn"), "then": obj{"not": obj{"required": []string{"size"}}}},
+		obj{"if": obj{"required": []string{"size_fallback"}}, "then": obj{"required": []string{"size"}, "properties": obj{"size": matchNext}}},
+	}
+	d["inject"+sfx] = b.action("inject", inject, nil)
 	empty := obj{"type": "object", "maxProperties": 0}
 	d["duplicate"+sfx] = b.action("duplicate", empty, obj{
 		"branches": obj{"type": "array", "maxItems": 2, "items": obj{"oneOf": []any{b.steps(uDatagram), obj{"type": "null"}}}}})
@@ -327,7 +362,7 @@ func (b *vocabBuilder) build(def bool) {
 	}
 	for _, l := range lists {
 		d["choose_"+l+sfx] = b.action("choose", obj{"type": "array", "minItems": 2, "maxItems": capRuleOutputs,
-			"items": props([]string{"weight", "do"}, obj{"weight": integer(1, 1000), "do": b.steps(l)})}, nil)
+			"items": props([]string{"weight", "do"}, obj{"weight": ranged(1, 1000), "do": b.steps(l)})}, nil)
 	}
 	if b.has(levelInitialRules) {
 		d["split"+sfx] = b.action("split", props([]string{"field", "pieces"}, obj{
@@ -382,8 +417,8 @@ func (b *vocabBuilder) build(def bool) {
 func (b *vocabBuilder) content() {
 	field := props([]string{"kind"}, obj{
 		"name":   obj{"type": "string"},
-		"bytes":  integer(1, 8),
-		"bits":   integer(1, 64),
+		"bytes":  ranged(1, 8),
+		"bits":   ranged(1, 64),
 		"le":     obj{"type": "boolean"},
 		"kind":   obj{"enum": []string{"const", "random", "timestamp", "tag", "length"}},
 		"value":  obj{"type": "integer", "minimum": 0},
@@ -399,12 +434,12 @@ func (b *vocabBuilder) content() {
 		"template": obj{"type": "array", "minItems": 1, "items": field},
 		"quic_invalid_initial": props([]string{"version"}, obj{
 			"version":  obj{"oneOf": []any{obj{"enum": []string{"reserved_random", "draft_random"}}, obj{"type": "string", "pattern": "^0x[0-9a-fA-F]+$"}}},
-			"dcid_len": integer(0, 20),
-			"scid_len": integer(0, 20),
+			"dcid_len": ranged(0, 20),
+			"scid_len": ranged(0, 20),
 		}),
 		"dns_query": props([]string{"names"}, obj{
 			"names": obj{"type": "array", "minItems": 1, "maxItems": 16, "items": obj{"type": "string"}},
-			"qtype": obj{"oneOf": []any{obj{"type": "string"}, integer(1, 65535)}},
+			"qtype": obj{"oneOf": []any{obj{"type": "string"}, ranged(1, 65535)}},
 		}),
 		"stun_binding_request": empty,
 		"utp_syn":              empty,
@@ -442,7 +477,7 @@ func (b *vocabBuilder) triggers() {
 	})
 	b.defs["on_"+uTimer] = props([]string{"periodic_ms", "while_active_ms"}, obj{
 		"periodic_ms":     pred(uTimer, b.dist(capMinPeriodicMS, maxTriggerMS, false)),
-		"while_active_ms": integer(1, capWhileActiveMS),
+		"while_active_ms": ranged(1, capWhileActiveMS),
 		"p":               p,
 	})
 	if b.has(levelInitialRules) {

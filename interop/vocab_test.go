@@ -63,6 +63,8 @@ var vocabSeeds = []string{
 	  "rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"use":"cut","with":{"n":3}}]},
 	           {"on":{"unit":"quic.datagram","dir":"out","where":{"nth":3}},"do":[{"use":"junk","with":{"size":{"choice":[[20,1],[40,1]]}}}]},
 	           {"on":{"unit":"quic.datagram","dir":"out","where":{"nth":5}},"do":[]}]}`,
+	`{"shaping":1,"defs":{"j":{"params":{"s":"match_next"},"do":[{"inject":{"size":{"param":"s"},"size_fallback":1200,"content":{"random":{}}}}]}},
+	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"use":"j"}]}]}`,
 	`{"shaping":1,"name":"with-framing","framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,
 }
@@ -124,6 +126,9 @@ func TestVocabSchemas(t *testing.T) {
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"insert":{"frame":"ping"}}]}]}`,
 		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":{"param":"n"},"content":{"random":{}}}}]}]}`,
 		`{"shaping":1,"defs":{"messages":{"do":[{"drop":{}}]}},"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[]}]}`,
+		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"content":{"random":{}}}}]}]}`,
+		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":20,"content":{"stun_binding_request":{}}}}]}]}`,
+		`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":30,"size_fallback":1200,"content":{"random":{}}}}]}]}`,
 	} {
 		inst, _ := jsonschema.UnmarshalJSON(bytes.NewReader([]byte(bad)))
 		if schemas[glamour.LevelMax].Validate(inst) == nil {
