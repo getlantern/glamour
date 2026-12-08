@@ -1,5 +1,7 @@
 package glamour
 
+import "strings"
+
 // The field-kind registry: every kind a header field (§3.2) or an inject
 // template's field can have, with where it may sit and which parameters it
 // takes. compileFields, the template check and the vocab's template schema
@@ -64,6 +66,9 @@ type fieldKindDef struct {
 	// when set, the only values of of a template's field may take.
 	template   bool
 	templateOf []string
+	// wholeBytes kinds are byte fields of minBytes to 8 bytes.
+	wholeBytes bool
+	minBytes   int
 	doc        string
 	// templateDoc, when set, is what the kind means in an inject template,
 	// which nothing parses, for the vocab.
@@ -93,7 +98,7 @@ var fieldKindDefs = []fieldKindDef{
 		doc: "this fragment's index, set by the fragment stage"},
 	{name: "fragment_count", kind: fFragCount, fragOnly: true,
 		doc: "the message's fragment count, set by the fragment stage"},
-	{name: "tag", kind: fTag, wireOnly: true, template: true,
+	{name: "tag", kind: fTag, wireOnly: true, template: true, wholeBytes: true, minBytes: 4,
 		doc: "a keyed SipHash over the rest of the datagram, 4–8 whole bytes; a parse checks it before any state", templateDoc: "a keyed SipHash over the rest of the datagram, 4–8 whole bytes, which lets the server tell the datagram from framed data"},
 }
 
@@ -122,6 +127,21 @@ var (
 		return m
 	}()
 )
+
+// templateKinds lists, for the vocab's docs, the kinds a template takes.
+func templateKinds() string {
+	var out []string
+	for _, d := range fieldKindDefs {
+		switch {
+		case !d.template:
+		case d.templateOf != nil:
+			out = append(out, d.name+" (of "+strings.Join(d.templateOf, " or ")+")")
+		default:
+			out = append(out, d.name)
+		}
+	}
+	return strings.Join(out, ", ")
+}
 
 // takes reports whether the kind takes key p.
 func (d *fieldKindDef) takes(p fieldParam) bool {

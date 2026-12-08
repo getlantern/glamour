@@ -118,11 +118,11 @@ var vocabEntries = []VocabEntry{
 	{Name: "random", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "random bytes; needs a size"},
 	{Name: "hex", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "fixed bytes; the size is theirs"},
 	{Name: "template", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer},
-		Doc: "random bytes with const, random, timestamp, tag and datagram-length fields; a tag needs the spec's key, and the server recognises the datagram"},
+		Doc: "random bytes with fields of the kinds " + templateKinds() + "; a tag needs the spec's key, and the server recognises the datagram"},
 	{Name: "quic_invalid_initial", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a long-header Initial with an unused version; needs a size or match_next"},
 	{Name: "dns_query", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a DNS query for 1–16 names; the size is its own"},
-	{Name: "stun_binding_request", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a 20-byte STUN Binding Request"},
-	{Name: "utp_syn", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a 20-byte uTP SYN"},
+	{Name: "stun_binding_request", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: fmt.Sprintf("a %d-byte STUN Binding Request", builtinLayouts[cSTUN].hdrLen)},
+	{Name: "utp_syn", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: fmt.Sprintf("a %d-byte uTP SYN", builtinLayouts[cUTPSyn].hdrLen)},
 
 	{Name: "defs", Kind: "reuse", Level: levelRules,
 		Bound: "16 defs, 8 params each; an expansion counts toward its rule's caps and the 16 KiB spec size",
@@ -515,6 +515,15 @@ func templateFieldSchema() obj {
 			"bits":  ranged(1, 64),
 			"le":    obj{"type": "boolean"},
 			"kind":  obj{"const": d.name},
+		}
+		if d.wholeBytes {
+			// bits may name the same widths, in bits.
+			p["bytes"] = ranged(int64(d.minBytes), 8)
+			var bits []int
+			for n := d.minBytes; n <= 8; n++ {
+				bits = append(bits, 8*n)
+			}
+			p["bits"] = obj{"enum": bits}
 		}
 		req := []string{"kind"}
 		for _, k := range d.params {

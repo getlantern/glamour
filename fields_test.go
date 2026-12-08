@@ -90,10 +90,11 @@ func TestTemplateFieldKinds(t *testing.T) {
 			t.Errorf("%s: got %v, want it refused in templates", d.name, err)
 		}
 	}
+	// Pinned here: a template has no payload or padding to measure.
+	if got := fieldKindByID[fLength].templateOf; !slices.Equal(got, []string{"datagram"}) {
+		t.Fatalf("a template's length may be of %v, want only datagram", got)
+	}
 	for _, of := range []string{"payload", "padding"} {
-		if slices.Contains(fieldKindByID[fLength].templateOf, of) {
-			continue
-		}
 		spec := `{"shaping":1,"prelude":[{"when":"flow_start","size":40,"content":{"template":[{"name":"l","bytes":2,"kind":"length","of":"` + of + `"}]}}]}`
 		if _, err := CompileJSON([]byte(spec), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "a length field must be of datagram") {
 			t.Errorf("length of %s: got %v", of, err)

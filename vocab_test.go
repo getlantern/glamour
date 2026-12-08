@@ -247,6 +247,7 @@ var rangeProbes = []struct {
 	{"xor", 0, 255, `{"on":{` + dgOut + `},"do":[{"inject":{"size":30,"content":{"random":{}},"set":[{"byte":0,"xor":%d}]}}]}`, false, nil},
 	{"weight", 1, 1000, `{"on":{` + dgOut + `},"do":[{"choose":[{"weight":%d,"do":[]},{"weight":1,"do":[]}]}]}`, false, nil},
 	{"bytes", 1, 8, `{"on":{` + dgOut + `},"do":[{"inject":{"size":40,"content":{"template":[{"name":"a","bytes":%d,"kind":"random"}]}}}]}`, false, nil},
+	{"bytes", 4, 8, `{"on":{` + dgOut + `},"do":[{"inject":{"size":40,"content":{"template":[{"name":"t","bytes":%d,"kind":"tag"}]}}}]}`, false, nil},
 	{"bits", 1, 64, "", false, func(v int64) string {
 		// A template's fields fill whole bytes, so another field rounds up.
 		fill := ""

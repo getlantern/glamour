@@ -284,7 +284,7 @@ Content kinds:
 |---|---|
 | `random` | random bytes of length `size` |
 | `hex` | fixed bytes; `size` must be absent or equal to their length |
-| `template` | the same field list headers use (§3.2); bytes after the fields are random |
+| `template` | §3.2's fields, of the kinds a template takes: `const`, `random`, `timestamp`, `tag` and `length` of the datagram (§17.3); bytes after the fields are random |
 | `quic_invalid_initial` | `{version: "reserved_random"\|"draft_random"\|"0x6b3343cf", dcid_len, scid_len}`; port of `invalidInitial` |
 | `dns_query` | `{names: [...], qtype}`; natural size, so `size` must be absent |
 | `stun_binding_request` | RFC 5389 header, magic cookie, random transaction ID |

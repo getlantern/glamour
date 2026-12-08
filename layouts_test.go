@@ -66,3 +66,32 @@ func TestBuiltinLayoutSizes(t *testing.T) {
 		}
 	}
 }
+
+// What the inject check proves of each built-in content, pinned: which
+// bytes are wholly fixed, the rest wholly free. A layout that claims less
+// (a const made random, a tail dropped) would stop specs that compile today
+// from compiling, and one that claims more is caught by TestBuiltinLayouts.
+func TestBuiltinFixedBytes(t *testing.T) {
+	one := len("\x01a\x07example\x00") // the encoded name
+	for name, fixed := range map[string][][2]int{
+		"stun":     {{0, 8}},
+		"utp_syn":  {{0, 2}, {8, 20}},
+		"dns one":  {{2, 12 + one + 4}},
+		"dns many": {{2, 12}},
+	} {
+		pr := compileSpec(t, `{"shaping":1,"prelude":[{"when":"flow_start","content":`+builtinSpecs[name]+`}]}`).preludes[0]
+		n := pr.maxSize(capWire)
+		ones, zeros := pr.fixedBits(n)
+		for i := range n {
+			want := byte(0)
+			for _, r := range fixed {
+				if i >= r[0] && i < r[1] {
+					want = 0xff
+				}
+			}
+			if got := ones[i] | zeros[i]; got != want {
+				t.Fatalf("%s: byte %d has known bits %#02x, want %#02x", name, i, got, want)
+			}
+		}
+	}
+}

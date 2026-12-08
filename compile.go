@@ -556,6 +556,9 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 			local[fsp.Name] = i
 		}
 		def := fieldKindByID[k]
+		if def.wholeBytes && (!f.aligned() || f.bits < 8*def.minBytes) {
+			return nil, fmt.Errorf("field %q: %s must be %d–8 whole bytes", fsp.Name, def.name, def.minBytes)
+		}
 		for p := range fieldParamNames {
 			if fsp.set(fieldParam(p)) && !def.takes(fieldParam(p)) {
 				return nil, fmt.Errorf("field %q: %s does not apply to kind %s", fsp.Name, fieldParamGroups[p], fsp.Kind)
@@ -636,9 +639,6 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 			}
 			f.adjust = fsp.Adjust
 		case fTag:
-			if !f.aligned() || f.bits < 32 {
-				return nil, fmt.Errorf("field %q: tag must be 4–8 whole bytes", fsp.Name)
-			}
 			if l.tagField >= 0 {
 				return nil, errors.New("only one tag per header")
 			}
