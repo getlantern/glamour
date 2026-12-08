@@ -575,11 +575,6 @@ func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 	return l.tagField >= 0 && checkTag(d, &l.fields[l.tagField], k)
 }
 
-// injectSamples is how many datagrams checkInjectsRefused draws from each
-// prelude and inject: a bit equal in all of them is fixed by the content,
-// unless it is random with odds of 2^-63.
-const injectSamples = 64
-
 // checkInjectsRefused proves that a framed server never passes a prelude
 // or a rule's inject to QUIC (§17.2 item 6). Such datagrams skip framing,
 // so the server sees them on its framed path, and one its parse accepts
@@ -587,69 +582,140 @@ const injectSamples = 64
 // Negotiation. Only glamour's server parses an engine-class framing, so the
 // check covers those. The parse refuses a datagram when the framing carries
 // a tag, when the datagram is shorter than the framing's header, or when
-// a bit the content fixes contradicts a const bit of the wire header or
-// leaves its message field at a value no message has. A content kind's
-// fixed bits come from drawing it injectSamples times, with the flow's
-// randomness, per-flow draws and clock all varied, so set edits, templates
-// and every kind's own structure count without a table of their layouts.
+// a bit the content always fixes contradicts a const bit of the wire header
+// or leaves its message field at a value no message has. fixedBits says
+// which bits those are, from each content kind's layout: random, time,
+// size and key never fix a bit.
 func (p *Program) checkInjectsRefused() error {
-	if len(p.layers) == 0 || p.class != Engine || p.wireTagged() {
+	n := len(p.preludes) + len(p.ruleInjects)
+	if n == 0 || len(p.layers) == 0 {
+		return nil
+	}
+	if p.class == StockCompatible {
+		// The stock framing (salamander, gecko) takes any long enough
+		// datagram, so its server, stock or glamour, passes these to QUIC.
+		p.notes = append(p.notes, "a stock-compatible framing accepts any datagram, so its server passes the spec's preludes and injects to QUIC as junk, which drops them or, for a long header of 1200 bytes or more, may answer with Version Negotiation")
+		return nil
+	}
+	if p.class != Engine || p.wireTagged() {
 		return nil
 	}
 	w := p.wire()
-	type inj struct {
-		pr   *prelude
-		what string
+	check := func(pr *prelude, what string) error {
+		if pr.maxSize(p.lim.wire) < w.hdrLen {
+			return nil // too short for the header, so never parsed
+		}
+		ones, zeros := pr.fixedBits(w.hdrLen)
+		if refuses(p, w, ones, zeros) {
+			return nil
+		}
+		return fmt.Errorf("%s: the server can't tell this %s content from framed data, so it would pass it to QUIC; give the framing a tag field, or a const header field this content contradicts", what, contentNames[pr.content])
 	}
-	var all []inj
 	for i, pr := range p.preludes {
-		all = append(all, inj{pr, fmt.Sprintf("prelude[%d]", i)})
+		if err := check(pr, fmt.Sprintf("prelude[%d]", i)); err != nil {
+			return err
+		}
 	}
 	for _, pr := range p.ruleInjects {
-		all = append(all, inj{pr, "a rule's inject"})
-	}
-	if len(all) == 0 {
-		return nil
-	}
-	var key [32]byte
-	for i := range key {
-		key[i] = byte(i)
-	}
-	f, err := p.newFlow(Env{Key: key[:], Role: RoleClient}, clock{}, false)
-	if err != nil {
-		return err
-	}
-	buf := make([]byte, capWire)
-	ones, zeros := make([]byte, w.hdrLen), make([]byte, w.hdrLen)
-	for _, in := range all {
-		if in.pr.maxSize(p.lim.wire) < w.hdrLen {
-			continue // too short for the header, so never parsed
-		}
-		for i := range ones {
-			ones[i], zeros[i] = 0xff, 0xff
-		}
-		long := 0
-		for i := range injectSamples {
-			var seed [32]byte
-			seed[0], seed[1] = byte(i), 0xa5
-			f.rng.c.Seed(seed)
-			p.initPeer(&f.peer, f.rng)
-			now := int64(i) * 104729 * 1e9 * 3607 // hours to years apart
-			n := in.pr.generate(buf, f, nil, now)
-			if n < w.hdrLen {
-				continue
-			}
-			long++
-			for j := range ones {
-				ones[j] &= buf[j]
-				zeros[j] &^= buf[j]
-			}
-		}
-		if long == 0 || !refuses(p, w, ones, zeros) {
-			return fmt.Errorf("%s: the server can't tell this %s content from framed data, so it would pass it to QUIC; give the framing a tag field, or a const header field this content contradicts", in.what, contentNames[in.pr.content])
+		if err := check(pr, "a rule's inject"); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// fixedBits returns, for the first n bytes of every datagram pr sends, the
+// bits that are always 1 (ones) and always 0 (zeros). A bit drawn at random,
+// or set from the clock, the datagram's size or the key, is in neither.
+func (pr *prelude) fixedBits(n int) (ones, zeros []byte) {
+	ones, zeros = make([]byte, n), make([]byte, n)
+	set := func(at int, b []byte) {
+		for i, v := range b {
+			if at+i < n {
+				ones[at+i], zeros[at+i] = v, ^v
+			}
+		}
+	}
+	var be [4]byte
+	u16 := func(v uint16) []byte { binary.BigEndian.PutUint16(be[:], v); return be[:2] }
+	u32 := func(v uint32) []byte { binary.BigEndian.PutUint32(be[:], v); return be[:4] }
+	switch pr.content {
+	case cHex:
+		set(0, pr.hex)
+	case cSTUN:
+		set(0, u16(0x0001))
+		set(2, u16(0))
+		set(4, u32(0x2112a442))
+	case cUTPSyn:
+		set(0, []byte{4<<4 | 1, 0}) // bytes 2–3 connection ID, 4–7 timestamp
+		set(8, u32(0))
+		set(12, u32(1<<20))
+		set(16, u16(1))
+		set(18, u16(0))
+	case cDNS:
+		set(2, u16(0x0100))
+		set(4, u16(1))
+		set(6, make([]byte, 6))
+		if len(pr.dnsNames) == 1 {
+			name := pr.dnsNames[0]
+			set(12, name)
+			set(12+len(name), u16(pr.qtype))
+			set(14+len(name), u16(1))
+		}
+	case cInvalidInitial:
+		// The long-header type bits; the low four are random.
+		hi := byte(0xc0)
+		if pr.invVer == versionFixed && pr.invFixed == quicVersion2 {
+			hi = 0xd0
+		}
+		if n > 0 {
+			ones[0], zeros[0] = hi, 0xf0&^hi
+		}
+		switch pr.invVer {
+		case versionFixed:
+			set(1, u32(pr.invFixed))
+		case versionReservedRandom:
+			// v&0xf0f0f0f0 | 0x0a0a0a0a: each byte's low nibble is 0xa.
+			for i := 1; i < 5 && i < n; i++ {
+				ones[i], zeros[i] = 0x0a, 0x05
+			}
+		case versionDraftRandom:
+			set(1, []byte{0xff, 0, 0}) // the last byte is the draft number
+		}
+		set(5, []byte{byte(pr.dcid)})
+		o := 6 + pr.dcid
+		set(o, []byte{byte(pr.scid)})
+		o += 1 + pr.scid
+		set(o, []byte{0}) // token length
+		// The Length field's two top bits say it is two bytes; its value
+		// is the datagram's size.
+		if o+1 < n {
+			ones[o+1], zeros[o+1] = 0x40, 0x80
+		}
+	case cTemplate:
+		for b := 0; b < min(pr.tmpl.hdrLen, n)*8; b++ {
+			if v, ok := constBit(pr.tmpl, b); ok {
+				m := byte(0x80) >> (b % 8)
+				if v {
+					ones[b/8] |= m
+				} else {
+					zeros[b/8] |= m
+				}
+			}
+		}
+	}
+	// set edits: and clears where its bit is 0, or sets where its bit is
+	// 1, and xor flips what is known.
+	for _, e := range pr.edits {
+		if e.at >= n {
+			continue
+		}
+		o, z := ones[e.at], zeros[e.at]
+		o, z = o&e.and, z|^e.and
+		o, z = o|e.or, z&^e.or
+		ones[e.at], zeros[e.at] = o&^e.xor|z&e.xor, z&^e.xor|o&e.xor
+	}
+	return ones, zeros
 }
 
 // refuses reports whether the wire header's parse refuses every datagram
@@ -674,7 +740,9 @@ func refuses(p *Program, w *layer, ones, zeros []byte) bool {
 			return true
 		}
 	}
-	if w.msgField >= 0 {
+	// A little-endian message field reads its bytes the other way round;
+	// rather than mirror getField, it proves nothing.
+	if w.msgField >= 0 && !w.fields[w.msgField].le {
 		mf := w.fields[w.msgField]
 		var v uint64
 		for b := mf.bitOff; b < mf.bitOff+mf.bits; b++ {

@@ -120,3 +120,42 @@ func TestMessageNames(t *testing.T) {
 		t.Fatalf("a spec built in Go: got %v", err)
 	}
 }
+
+// Bits the clock, the datagram's size or the key set are never taken as
+// fixed, however a flow happens to draw them: these specs leak some
+// fraction of their preludes and are refused.
+func TestInjectsRefusedOnlyByFixedBits(t *testing.T) {
+	// A framing whose first two bytes must be 0x0100, then any 6.
+	constHdr := `"framing":{"stages":[{"header":[{"name":"c","bytes":2,"kind":"const","value":256},{"name":"r","bytes":6,"kind":"random"}]}]}`
+	for name, js := range map[string]string{
+		"little-endian message field": `{"shaping":1,"prelude":[{"when":"flow_start","content":{"hex":"010000000000"}}],
+			"framing":{"stages":[{"header":[{"name":"t","bytes":2,"kind":"message","le":true},{"name":"r","bytes":2,"kind":"random"}],
+			"messages":{"data":{"value":1,"payload":true},"ctl":{"value":2}}}]}}`,
+		"ms timestamp": `{"shaping":1,"prelude":[{"when":"flow_start","size":20,"content":{"template":[{"name":"ts","bytes":2,"kind":"timestamp","unit":"ms","epoch":"unix"}]}}],` + constHdr + `}`,
+		"utp_syn timestamp": `{"shaping":1,"prelude":[{"when":"flow_start","content":{"utp_syn":{}}}],
+			"framing":{"stages":[{"header":[{"name":"r","bytes":7,"kind":"random"},{"name":"c","bytes":1,"kind":"const","value":7}]}]}}`,
+		"match_next length": `{"shaping":1,"prelude":[{"when":"client_hello","size":"match_next","size_fallback":40,
+			"content":{"template":[{"name":"l","bytes":2,"kind":"length","of":"datagram"}]}}],` + constHdr + `}`,
+		"rare size": `{"shaping":1,"prelude":[{"when":"flow_start","size":{"choice":[[40,1000],[256,1]]},
+			"content":{"template":[{"name":"l","bytes":2,"kind":"length","of":"datagram"}]}}],` + constHdr + `}`,
+		"tag": `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"t"},"prelude":[{"when":"flow_start","size":20,
+			"content":{"template":[{"name":"t","bytes":4,"kind":"tag"},{"name":"c","bytes":4,"kind":"const","value":7}]}}],` + constHdr + `}`,
+	} {
+		_, err := CompileJSON([]byte(js), CompileOptions{})
+		if err == nil || !strings.Contains(err.Error(), "can't tell this") {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	// What does fix bits still proves: a set edit, hex, and a kind's own
+	// layout, here STUN's magic cookie against a zero const.
+	for name, js := range map[string]string{
+		"STUN's cookie": `{"shaping":1,"prelude":[{"when":"flow_start","content":{"stun_binding_request":{}}}],
+			"framing":{"stages":[{"header":[{"name":"r","bytes":4,"kind":"random"},{"name":"c","bytes":4,"kind":"const","value":0}]}]}}`,
+		"set edit": `{"shaping":1,"prelude":[{"when":"flow_start","size":20,"content":{"random":{}},"set":[{"byte":0,"and":0,"or":2}]}],` + constHdr + `}`,
+		"hex":      `{"shaping":1,"prelude":[{"when":"flow_start","content":{"hex":"02000000000000000000"}}],` + constHdr + `}`,
+	} {
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

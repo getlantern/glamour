@@ -1879,8 +1879,13 @@ rules with the same JSON-pointer edits as everything else.
    bit of the wire header or leaves its message field at a value no
    message has. Otherwise the spec is refused, since QUIC would get the
    junk and might answer it with Version Negotiation. A content kind's
-   fixed bits come from drawing it 64 times with every random input
-   varied, so `set` edits and templates count. In v1, `quic.initial` rules can't be combined with framing, for
+   fixed bits come from its layout (STUN's type and magic cookie, a
+   template's const fields, all of hex) and its `set` edits; a bit drawn
+   at random or set from the clock, the datagram's size or the key never
+   counts. A stock-compatible framing (salamander, gecko) accepts any
+   datagram, so its server passes preludes to QUIC whatever the spec does,
+   and the compiler notes it.
+   In v1, `quic.initial` rules can't be combined with framing, for
    the reasons `initial` can't (§3.4): framing already hides the Initial
    from the censor, and the server's normalizer runs only on the unframed
    path. Lifting that would also need the compiler to sum a tree's growth

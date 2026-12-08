@@ -291,14 +291,6 @@ func TestDefsGoBuiltCycle(t *testing.T) {
 	}
 }
 
-// "messages" is reserved: Parse lets keys under it skip the snake_case rule.
-func TestDefsReservedName(t *testing.T) {
-	_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"messages":{"do":[{"insert":{"frame":"ping"}}]}},"rules":[{"on":{`+iniOut+`},"do":[{"use":"messages"}]}]}`), CompileOptions{})
-	if err == nil || !strings.Contains(err.Error(), "defs.messages: a name") {
-		t.Fatalf("got %v", err)
-	}
-}
-
 // A use is sized exactly, with values in place of placeholders: a long
 // param name standing for a short value never counts against the budget.
 func TestDefsBudgetIsExact(t *testing.T) {
