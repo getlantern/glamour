@@ -95,7 +95,7 @@ var vocabEntries = []VocabEntry{
 		Bound: "reserves the 32-byte growth cap and spends the Initial's PADDING; at most 2 per tree, left out latest first when the room is short",
 		Doc:   "a decoy CRYPTO frame at offset 8192 or more (0 or more from low_decoy_offset's level), moved past the ClientHello's end and other decoys, only in the Initial carrying the ClientHello's header; the normalizer strips it"},
 	{Name: "low_decoy_offset", Kind: "range", Level: levelLowDecoys, Units: []string{uInitial}, Class: "engine",
-		Doc: "insert crypto's offset may fall below 8192, so a decoy sits just past the ClientHello; only a server whose normalizer has no 8192 floor strips it (§17.5)"},
+		Doc: "insert crypto's offset may fall below 8192, so a decoy sits just past the ClientHello. Such a decoy carries an 8-byte keyed tag, so the spec needs a key and the decoy random fill of 8 bytes or more, or client_hello; only a server that checks the tag strips it (§17.5)"},
 	{Name: "pad", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "trimmable",
 		Bound: "reserves the 32-byte growth cap; draws shrink to the room",
 		Doc:   "places PADDING before the first frame and between later ones; each draw belongs to the frame it precedes"},

@@ -525,12 +525,18 @@ func TestInitialLayoutAgainstStockQUIC(t *testing.T) {
 	}
 }
 
+// lowKey and decoyKey are the key a low decoy's tag is made and checked
+// with, on both ends.
+const lowKey = `"key":{"kdf":"hkdf-sha256","info":"low"},`
+
+var decoyKey = []byte("0123456789abcdef0123456789abcdef")
+
 // TestLowDecoysAcrossHelloRetryRequest is the HelloRetryRequest test that
 // lowers the decoy floor (§17.5). After a HelloRetryRequest the client's
 // second ClientHello continues the same CRYPTO stream from the first one's
-// end, exactly where a low decoy sits, so the floorless normalizer must
-// strip decoys from the first Initial and never touch the second
-// ClientHello. A server that prefers only P-256, which quic-go's client
+// end, exactly where a low decoy sits, so the normalizer must strip the
+// decoys, which carry a keyed tag, from the first Initial and never touch
+// the second ClientHello, which doesn't. A server that prefers only P-256, which quic-go's client
 // doesn't key-share first, makes every handshake retry. Behind glamour's
 // inbound, every handshake completes, with a low decoy or with no rewrite
 // at all. Without the retry a stock server closes on each low decoy,
@@ -547,10 +553,13 @@ func TestLowDecoysAcrossHelloRetryRequest(t *testing.T) {
 		return p
 	}
 	clients := map[string]*glamour.Program{
-		"initial, just past the ClientHello": compile(`{"shaping":1,"initial":{"decoy":[{"offset":0,"size":{"uniform":[1,8]},"fill":"zero"}]}}`),
-		"initial, at 4096 (Pakistan)":        compile(`{"shaping":1,"initial":{"decoy":[{"offset":4096,"size":{"uniform":[1,8]}}],"padding":{"lead":{"uniform":[0,20]}}}}`),
-		"rule, below 8192": compile(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[
-			{"insert":{"frame":"crypto","offset":{"uniform":[0,4096]},"size":{"uniform":[1,8]}}},{"split":{"field":"crypto","pieces":2}}]}]}`),
+		// Just past the ClientHello, as the dual-ClientHello program places
+		// its decoy. (Its decoy ClientHello, some 100 bytes, needs more room
+		// than quic-go's first Initial has, so the unit tests cover it.)
+		"initial, just past the ClientHello": compile(`{"shaping":1,` + lowKey + `"initial":{"decoy":[{"offset":0,"size":{"uniform":[8,16]}}]}}`),
+		"initial, at 4096 (Pakistan)":        compile(`{"shaping":1,` + lowKey + `"initial":{"decoy":[{"offset":4096,"size":{"uniform":[8,16]}}],"padding":{"lead":{"uniform":[0,20]}}}}`),
+		"rule, below 8192": compile(`{"shaping":1,` + lowKey + `"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[
+			{"insert":{"frame":"crypto","offset":{"uniform":[0,4096]},"size":{"uniform":[8,16]}}},{"split":{"field":"crypto","pieces":2}}]}]}`),
 	}
 	for name, p := range clients {
 		if p.Level() != 5 || p.Class() != glamour.Engine {
@@ -562,9 +571,11 @@ func TestLowDecoysAcrossHelloRetryRequest(t *testing.T) {
 	t.Run("stock server rejects", func(t *testing.T) {
 		stock := echoServer(t, udp(t))
 		for name, p := range clients {
-			for seed := byte(0); seed < 4; seed++ {
-				if _, err := dialEchoHRR(t, p, stock.Addr(), quic.Version1, seed); err == nil {
-					t.Fatalf("%s seed %d: a stock server accepted a low decoy", name, seed)
+			for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+				for seed := byte(0); seed < 4; seed++ {
+					if _, err := dialEchoHRR(t, p, stock.Addr(), v, seed); err == nil {
+						t.Fatalf("%s %v seed %d: a stock server accepted a low decoy", name, v, seed)
+					}
 				}
 			}
 		}
@@ -573,12 +584,13 @@ func TestLowDecoysAcrossHelloRetryRequest(t *testing.T) {
 		// The server runs a low-decoy spec, so its normalizer is on for
 		// every client, including one whose Initials glamour doesn't touch.
 		clients["no rewrite"] = compile(`{"shaping":1}`)
-		gpc, err := clients["rule, below 8192"].WrapPacketConn(udp(t), glamour.Env{Role: glamour.RoleServer}, glamour.ServerLimits{})
+		gpc, err := clients["rule, below 8192"].WrapPacketConn(udp(t), glamour.Env{Role: glamour.RoleServer, Key: decoyKey}, glamour.ServerLimits{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		srv := echoServerTLS(t, gpc, hrr)
 		for name, p := range clients {
+			before := gpc.Stats().InitialsNormalized.Load()
 			for _, v := range []quic.Version{quic.Version1, quic.Version2} {
 				for seed := byte(0); seed < 12; seed++ {
 					did, err := dialEchoHRR(t, p, srv.Addr(), v, seed)
@@ -590,9 +602,10 @@ func TestLowDecoysAcrossHelloRetryRequest(t *testing.T) {
 					}
 				}
 			}
-		}
-		if gpc.Stats().InitialsNormalized.Load() == 0 {
-			t.Fatal("the normalizer never ran")
+			// Each low-decoy connection's first Initial had a decoy to strip.
+			if n := gpc.Stats().InitialsNormalized.Load() - before; name != "no rewrite" && n < 24 {
+				t.Fatalf("%s: %d Initials normalized for 24 connections", name, n)
+			}
 		}
 	})
 }
@@ -632,7 +645,7 @@ func dialEchoHRR(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Versi
 		t.Fatal(err)
 	}
 	s := [32]byte{seed}
-	gc, err := prog.WrapConn(raw, glamour.Env{Role: glamour.RoleClient, Seed: &s})
+	gc, err := prog.WrapConn(raw, glamour.Env{Role: glamour.RoleClient, Seed: &s, Key: decoyKey})
 	if err != nil {
 		t.Fatal(err)
 	}

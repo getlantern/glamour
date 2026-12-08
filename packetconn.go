@@ -388,6 +388,9 @@ func (c *PacketConn) readPassthrough(b []byte) (int, net.Addr, error) {
 		c.rmu.Lock()
 		if c.norm == nil {
 			c.norm = new(initialState)
+			if c.codec.p.needsKey {
+				c.norm.tagK = c.codec.k // to check decoys' tags
+			}
 		}
 		if c.norm.normalize(b[:n]) {
 			c.stats.InitialsNormalized.Add(1)

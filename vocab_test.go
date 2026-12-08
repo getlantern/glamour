@@ -241,7 +241,14 @@ var rangeProbes = []struct {
 	{"span", 1, maxEveryPackets, `{"on":{` + dgOut + `,"where":{"nth":%d}},"do":[{"drop":{}}]}`, false, nil},
 	{"largest", fakeACKMin, 1<<30 - 1, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ack","largest":%d}}]}`, false, nil},
 	{"ranges", 0, 4, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ack","largest":70000,"ranges":%d}}]}`, false, nil},
-	{"offset", 0, maxCryptoOffset - 1, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":%d,"size":1}}]}`, false, nil},
+	{"offset", 0, maxCryptoOffset - 1, "", false, func(v int64) string {
+		// A decoy below 8192 needs room for its tag; one above may be a byte.
+		size := 1
+		if v < decoyOffsetMin {
+			size = 8
+		}
+		return fmt.Sprintf(`{"on":{`+iniOut+`},"do":[{"insert":{"frame":"crypto","offset":%d,"size":%d}}]}`, v, size)
+	}},
 	{"size", 1, capDecoySize, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":9000,"size":%d}}]}`, false, nil},
 	{"value", 1, 3, `{"on":{` + iniOut + `},"do":[{"tamper":{"field":"header.reserved_bits","value":%d}}]}`, false, nil},
 }
@@ -256,7 +263,8 @@ func TestVocabRanges(t *testing.T) {
 			if p.build != nil {
 				r = p.build(v)
 			}
-			_, err := CompileJSON([]byte(`{"shaping":1,"rules":[`+r+`]}`), CompileOptions{})
+			// A key, which a low decoy's tag needs; others just ignore it.
+			_, err := CompileJSON([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"v"},"rules":[`+r+`]}`), CompileOptions{})
 			return err
 		}
 		probed[fmt.Sprintf("%s %d %d", p.key, p.lo, p.hi)] = true
@@ -334,7 +342,7 @@ var vocabExamples = map[string]func(unit string) string{
 	"ping":                 stepRule(`{"insert":{"frame":"ping","count":2}}`),
 	"ack":                  stepRule(`{"insert":{"frame":"ack","largest":70000}}`),
 	"crypto":               stepRule(`{"insert":{"frame":"crypto","offset":9000,"size":4}}`),
-	"low_decoy_offset":     stepRule(`{"insert":{"frame":"crypto","offset":100,"size":4}}`),
+	"low_decoy_offset":     stepRule(`{"insert":{"frame":"crypto","offset":100,"size":8}}`),
 	"tamper":               stepRule(`{"tamper":{"field":"header.reserved_bits","op":"or","value":2}}`),
 	"header.reserved_bits": stepRule(`{"tamper":{"field":"header.reserved_bits","value":1}}`),
 	"before_crypto":        stepRule(`{"insert":{"frame":"ping","at":"before_crypto"}}`),

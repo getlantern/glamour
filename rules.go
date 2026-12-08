@@ -20,8 +20,8 @@ const (
 	// levelEngineRules adds quic.initial's engine forms: insert ack and
 	// crypto, and tamper, which the server's normalizer undoes.
 	levelEngineRules = 4
-	// levelLowDecoys lets decoy CRYPTO offsets fall below 8192, which only
-	// a server with the floorless normalizer strips (§17.5).
+	// levelLowDecoys lets decoy CRYPTO offsets fall below 8192, with a
+	// keyed tag only a server from this level checks (§17.5).
 	levelLowDecoys = 5
 )
 
