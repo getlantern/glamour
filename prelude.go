@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -70,7 +71,7 @@ func (pr *prelude) maxSize(wire int) int {
 		}
 		return n
 	case cSTUN, cUTPSyn:
-		return 20
+		return builtinLayouts[pr.content].hdrLen
 	}
 	if pr.size.kind == distMatchNext {
 		return wire
@@ -93,15 +94,13 @@ func (pr *prelude) longHeaderAtLeast1200(wire int) bool {
 		can[1] = true
 	case cHex:
 		can[pr.hex[0]>>7] = true
-	case cTemplate:
-		if v, ok := constBit(pr.tmpl, 0); ok {
+	case cTemplate, cSTUN, cUTPSyn, cDNS:
+		if v, ok := constBit(pr.layout(), 0); ok {
 			can[map[bool]int{false: 0, true: 1}[v]] = true
 		} else {
-			can = [2]bool{true, true}
+			can = [2]bool{true, true} // a DNS transaction ID
 		}
-	case cSTUN, cUTPSyn:
-		can[0] = true
-	default: // random content, a DNS transaction ID
+	default: // random content
 		can = [2]bool{true, true}
 	}
 	// Then apply every edit to byte 0, in order, to each possible bit.
@@ -249,20 +248,24 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 		}
 	case c.Template != nil:
 		pr.content = cTemplate
+		// The kinds first, so a kind templates don't take is named as
+		// such rather than by what compiling it would trip on.
+		for _, f := range c.Template {
+			k, ok := fieldKinds[f.Kind]
+			if !ok {
+				continue // compileFields names an unknown kind
+			}
+			d := fieldKindByID[k]
+			if !d.template {
+				return fmt.Errorf("content template: field kind %s is not available in templates", d.name)
+			}
+			if d.templateOf != nil && f.Of != "" && !slices.Contains(d.templateOf, f.Of) {
+				return fmt.Errorf("content template: a %s field must be of %s", d.name, strings.Join(d.templateOf, " or "))
+			}
+		}
 		l, err := compileFields(c.Template, map[string]bool{}, nfields)
 		if err != nil {
 			return fmt.Errorf("content template: %w", err)
-		}
-		for _, f := range l.fields {
-			switch f.kind {
-			case fConst, fRandom, fTimestamp, fTag:
-			case fLength:
-				if f.lenOf != lenDatagram {
-					return errors.New("content template: a length field must be of datagram")
-				}
-			default:
-				return fmt.Errorf("content template: field kind %s is not available in templates", fieldKindNames[f.kind])
-			}
 		}
 		if l.tagField >= 0 {
 			p.needsKey = true
@@ -663,21 +666,21 @@ func (pr *prelude) fixedBits(n int) (ones, zeros []byte) {
 	switch pr.content {
 	case cHex:
 		set(0, pr.hex)
-	case cSTUN:
-		set(0, u16(0x0001))
-		set(2, u16(0))
-		set(4, u32(0x2112a442))
-	case cUTPSyn:
-		set(0, []byte{4<<4 | 1, 0}) // bytes 2–3 connection ID, 4–7 timestamp
-		set(8, u32(0))
-		set(12, u32(1<<20))
-		set(16, u16(1))
-		set(18, u16(0))
-	case cDNS:
-		set(2, u16(0x0100))
-		set(4, u16(1))
-		set(6, make([]byte, 6))
-		if len(pr.dnsNames) == 1 {
+	case cTemplate, cSTUN, cUTPSyn, cDNS:
+		l := pr.layout()
+		for b := 0; b < min(l.hdrLen, n)*8; b++ {
+			if v, ok := constBit(l, b); ok {
+				m := byte(0x80) >> (b % 8)
+				if v {
+					ones[b/8] |= m
+				} else {
+					zeros[b/8] |= m
+				}
+			}
+		}
+		// DNS's question, a variable tail its layout leaves out, is fixed
+		// when there is one name.
+		if pr.content == cDNS && len(pr.dnsNames) == 1 {
 			name := pr.dnsNames[0]
 			set(12, name)
 			set(12+len(name), u16(pr.qtype))
@@ -712,17 +715,6 @@ func (pr *prelude) fixedBits(n int) (ones, zeros []byte) {
 		// is the datagram's size.
 		if o+1 < n {
 			ones[o+1], zeros[o+1] = 0x40, 0x80
-		}
-	case cTemplate:
-		for b := 0; b < min(pr.tmpl.hdrLen, n)*8; b++ {
-			if v, ok := constBit(pr.tmpl, b); ok {
-				m := byte(0x80) >> (b % 8)
-				if v {
-					ones[b/8] |= m
-				} else {
-					zeros[b/8] |= m
-				}
-			}
 		}
 	}
 	// set edits: and clears where its bit is 0, or sets where its bit is

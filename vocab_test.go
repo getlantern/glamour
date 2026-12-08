@@ -171,10 +171,30 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	sameSet(t, "content", content, jsonFields(ContentSpec{}))
 	sameSet(t, "quic_invalid_initial", propNames(kinds["quic_invalid_initial"]), jsonFields(InvalidInitialSpec{}))
 	sameSet(t, "dns_query", propNames(kinds["dns_query"]), jsonFields(DNSQuerySpec{}))
-	// A template's fields are framing's, less the counter kinds' fields,
-	// which inject templates don't take.
-	field := slices.DeleteFunc(jsonFields(FieldSpec{}), func(f string) bool { return f == "start" || f == "step" || f == "advance" })
-	sameSet(t, "template field", propNames(node(t, kinds["template"], "items")), field)
+	// A template's field is one branch per kind templates take, each with
+	// the keys every field has and that kind's own; together they are
+	// framing's keys less those of kinds templates don't take (counter's).
+	var field []string
+	want := map[string][]string{
+		"const": {"value"}, "random": nil, "timestamp": {"unit", "epoch"},
+		"length": {"of", "adjust"}, "tag": nil,
+	}
+	for _, alt := range node(t, kinds["template"], "items")["oneOf"].([]any) {
+		br := alt.(map[string]any)
+		kind := node(t, br, "properties", "kind")["const"].(string)
+		extra, ok := want[kind]
+		if !ok {
+			t.Fatalf("template field kind %q isn't one templates take", kind)
+		}
+		delete(want, kind)
+		sameSet(t, "template field "+kind, propNames(br), append([]string{"name", "bytes", "bits", "le", "kind"}, extra...))
+		field = append(field, propNames(br)...)
+	}
+	if len(want) > 0 {
+		t.Fatalf("template field kinds missing: %v", want)
+	}
+	slices.Sort(field)
+	sameSet(t, "template field", slices.Compact(field), slices.DeleteFunc(jsonFields(FieldSpec{}), func(f string) bool { return f == "start" || f == "step" || f == "advance" }))
 
 	// A distribution's object forms, and a spec's top level, which the
 	// schema covers only for rules.

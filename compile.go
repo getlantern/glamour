@@ -215,20 +215,6 @@ const (
 	fTag
 )
 
-var fieldKinds = map[string]uint8{
-	"const": fConst, "message": fMessage, "random": fRandom, "counter": fCounter,
-	"timestamp": fTimestamp, "echo": fEcho, "echo_delta": fEchoDelta, "conn_id": fConnID,
-	"length": fLength, "fragment_index": fFragIndex, "fragment_count": fFragCount, "tag": fTag,
-}
-
-var fieldKindNames = func() map[uint8]string {
-	m := map[uint8]string{}
-	for k, v := range fieldKinds {
-		m[v] = k
-	}
-	return m
-}()
-
 const (
 	lenPayload = iota
 	lenPadding
@@ -569,23 +555,11 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 			names[fsp.Name] = true
 			local[fsp.Name] = i
 		}
-		bad := func(what string) error {
-			return fmt.Errorf("field %q: %s does not apply to kind %s", fsp.Name, what, fsp.Kind)
-		}
-		if fsp.Value != nil && k != fConst {
-			return nil, bad("value")
-		}
-		if (fsp.Start != nil || fsp.Step != nil || fsp.Advance != "") && k != fCounter {
-			return nil, bad("start/step/advance")
-		}
-		if (fsp.Unit != "" || fsp.Epoch != "") && k != fTimestamp {
-			return nil, bad("unit/epoch")
-		}
-		if fsp.Of != "" && k != fEcho && k != fEchoDelta && k != fLength {
-			return nil, bad("of")
-		}
-		if fsp.Adjust != 0 && k != fLength {
-			return nil, bad("adjust")
+		def := fieldKindByID[k]
+		for p := range fieldParamNames {
+			if fsp.set(fieldParam(p)) && !def.takes(fieldParam(p)) {
+				return nil, fmt.Errorf("field %q: %s does not apply to kind %s", fsp.Name, fieldParamGroups[p], fsp.Kind)
+			}
 		}
 		switch k {
 		case fConst:
@@ -789,15 +763,11 @@ func (p *Program) compileFraming(fr *FramingSpec, nfields *int, names map[string
 	for li, l := range p.layers {
 		for _, f := range l.fields {
 			isWire := li == len(p.layers)-1
-			switch f.kind {
-			case fMessage, fConnID, fEcho, fEchoDelta, fTag:
-				if !isWire {
-					return fmt.Errorf("field %q: %s fields belong to the outermost header", f.name, fieldKindNames[f.kind])
-				}
-			case fFragIndex, fFragCount:
-				if !l.frag {
-					return fmt.Errorf("field %q: %s belongs in a fragment header", f.name, fieldKindNames[f.kind])
-				}
+			switch d := fieldKindByID[f.kind]; {
+			case d.wireOnly && !isWire:
+				return fmt.Errorf("field %q: %s fields belong to the outermost header", f.name, d.name)
+			case d.fragOnly && !l.frag:
+				return fmt.Errorf("field %q: %s belongs in a fragment header", f.name, d.name)
 			}
 		}
 	}

@@ -487,19 +487,51 @@ func (b *vocabBuilder) build(def bool) {
 	}
 }
 
+// templateFieldSchema is an inject template's field: one branch per kind
+// the field-kind registry lets a template use, each with that kind's own
+// keys (fields.go).
+func templateFieldSchema() obj {
+	param := map[fieldParam]func(d *fieldKindDef) obj{
+		pValue: func(*fieldKindDef) obj { return obj{"type": "integer", "minimum": 0} },
+		pUnit:  func(*fieldKindDef) obj { return obj{"enum": []string{"us", "ms", "s"}} },
+		pEpoch: func(*fieldKindDef) obj { return obj{"enum": []string{"engine_start", "unix"}} },
+		pOf: func(d *fieldKindDef) obj {
+			if len(d.templateOf) == 1 {
+				return obj{"const": d.templateOf[0]}
+			}
+			return obj{"enum": d.templateOf}
+		},
+		pAdjust: func(*fieldKindDef) obj { return obj{"type": "integer"} },
+	}
+	var kinds []any
+	for i := range fieldKindDefs {
+		d := &fieldKindDefs[i]
+		if !d.template {
+			continue
+		}
+		p := obj{
+			"name":  obj{"type": "string"},
+			"bytes": ranged(1, 8),
+			"bits":  ranged(1, 64),
+			"le":    obj{"type": "boolean"},
+			"kind":  obj{"const": d.name},
+		}
+		req := []string{"kind"}
+		for _, k := range d.params {
+			p[fieldParamNames[k]] = param[k](d)
+		}
+		for _, k := range d.required {
+			req = append(req, fieldParamNames[k])
+		}
+		br := props(req, p)
+		br["description"] = d.doc
+		kinds = append(kinds, br)
+	}
+	return obj{"oneOf": kinds}
+}
+
 func (b *vocabBuilder) content() {
-	field := props([]string{"kind"}, obj{
-		"name":   obj{"type": "string"},
-		"bytes":  ranged(1, 8),
-		"bits":   ranged(1, 64),
-		"le":     obj{"type": "boolean"},
-		"kind":   obj{"enum": []string{"const", "random", "timestamp", "tag", "length"}},
-		"value":  obj{"type": "integer", "minimum": 0},
-		"unit":   obj{"enum": []string{"us", "ms", "s"}},
-		"epoch":  obj{"enum": []string{"engine_start", "unix"}},
-		"of":     obj{"const": "datagram"},
-		"adjust": obj{"type": "integer"},
-	})
+	field := templateFieldSchema()
 	empty := obj{"type": "object", "maxProperties": 0}
 	kinds := obj{
 		"random":   empty,

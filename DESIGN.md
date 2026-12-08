@@ -2076,6 +2076,20 @@ That makes growth safe:
   whose receiver is someone else's stack (QUIC, TLS, a DNS resolver, an
   HTTP server) stays code, with a registry entry, a class and interop
   tests, and so does binding any layer to a transport.
+  The language's field kinds are themselves a registry (`fields.go`): each
+  kind (§3.2's table) declares its keys, which it requires, and where it
+  may sit (any header, only the outermost, only a fragment header, an
+  inject template, and for a template's `length` only `of: datagram`).
+  The compiler and the vocab's template schema both read it. The built-in
+  contents (`stun_binding_request`, `utp_syn`, `dns_query`'s header) are
+  declared in it too (`layouts.go`). Their builders still write the bytes,
+  so each spec keeps sending the same bytes per seed, but the inject check
+  (§17.4) proves what a content's bits are from its layout, and a test
+  parses every builder's output under its layout so the two can't drift.
+  Today a layout is a fixed prefix of fields up to 8 bytes each. G3a2 adds a
+  variable tail after it, holding length-prefixed bytes, counted lists,
+  varints and fixed byte strings, where DNS's question section and
+  `quic_invalid_initial` go.
 - **Reuse.** A spec's `defs` name step lists, and `{ "use": "name", "with":
   { ... } }` expands one, with parameters, at compile time. A def declares
   its parameters with defaults, `"params": { "pieces": { "uniform": [2, 4]
@@ -2278,7 +2292,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: a variable tail after a layout's fixed fields. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
