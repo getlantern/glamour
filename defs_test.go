@@ -96,10 +96,14 @@ func TestDefsLeaveSpecAlone(t *testing.T) {
 	}
 }
 
-func TestDefsNotes(t *testing.T) {
-	p := compileSpec(t, `{"shaping":1,"defs":{"spare":{"do":[{"drop":{}}]}},"rules":[{"on":{`+dgOut+`},"do":[]}]}`)
-	if n := p.Notes(); len(n) != 1 || n[0] != "defs.spare is never used" {
-		t.Fatalf("notes %q", n)
+// A def is checked where a rule uses it, so one no rule uses is refused
+// rather than carried unchecked, however wrong its steps.
+func TestDefsUnused(t *testing.T) {
+	for _, do := range []string{`[{"drop":{}}]`, `[{"split":{"field":"bogus","pieces":0}}]`} {
+		_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"spare":{"do":`+do+`}},"rules":[{"on":{`+dgOut+`},"do":[]}]}`), CompileOptions{})
+		if err == nil || !strings.Contains(err.Error(), "defs.spare: no rule uses it") {
+			t.Fatalf("%s: got %v", do, err)
+		}
 	}
 }
 
