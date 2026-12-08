@@ -215,3 +215,48 @@ func TestFixedBitsHold(t *testing.T) {
 		}
 	}
 }
+
+// A framing's tag refuses every datagram but one: a template whose tag has
+// the same offset and width hashes the same bytes under the same key and
+// passes, so it must be refused another way.
+func TestInjectsRefusedTaggedTemplates(t *testing.T) {
+	spec := func(tag, extra string, rules bool) string {
+		content := `{"template":[` + tag + `]}`
+		injects := `"prelude":[{"when":"flow_start","size":40,"content":` + content + `}]`
+		if rules {
+			injects = `"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"flow_start":true}},"do":[{"inject":{"size":40,"content":` + content + `}}]}]`
+		}
+		return `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"x"},` + injects + `,
+			"framing":{"stages":[{"header":[{"name":"t","bytes":4,"kind":"tag"}` + extra + `]}]}}`
+	}
+	for _, rules := range []bool{false, true} {
+		for name, c := range map[string]struct {
+			tag, extra string
+			refused    bool
+		}{
+			"same offset and width": {`{"name":"pt","bytes":4,"kind":"tag"}`, ``, false},
+			"same, with a const it contradicts": {`{"name":"pt","bytes":4,"kind":"tag"},{"name":"pc","bytes":1,"kind":"const","value":1}`,
+				`,{"name":"c","bytes":1,"kind":"const","value":2}`, true},
+			"another offset": {`{"name":"r","bytes":2,"kind":"random"},{"name":"pt","bytes":4,"kind":"tag"}`, ``, true},
+			"another width":  {`{"name":"pt","bytes":8,"kind":"tag"}`, ``, true},
+			"no tag at all":  {`{"name":"r","bytes":4,"kind":"random"}`, ``, true},
+		} {
+			_, err := CompileJSON([]byte(spec(c.tag, c.extra, rules)), CompileOptions{})
+			switch {
+			case c.refused && err != nil:
+				t.Errorf("%s (rules %v): %v", name, rules, err)
+			case !c.refused && (err == nil || !strings.Contains(err.Error(), "its tag sits where the framing's does")):
+				t.Errorf("%s (rules %v): got %v", name, rules, err)
+			}
+		}
+	}
+	// What the check refuses really reaches QUIC without it, and what it
+	// accepts doesn't: the server delivers only the real packet.
+	for _, tag := range []string{`{"name":"r","bytes":2,"kind":"random"},{"name":"pt","bytes":4,"kind":"tag"}`, `{"name":"pt","bytes":8,"kind":"tag"}`} {
+		p := compileSpec(t, spec(tag, ``, false))
+		got, _ := newPair(t, p).send(t, quicInitial(1200))
+		if len(got) != 1 || len(got[0]) != 1200 {
+			t.Fatalf("%s: delivered %d payloads", tag, len(got))
+		}
+	}
+}

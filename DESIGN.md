@@ -1874,7 +1874,9 @@ rules with the same JSON-pointer edits as everything else.
    datagrams do today (§3.1), so a framed server never passes them to
    QUIC. The compiler proves that for every engine framing, since its
    server is glamour's: each prelude and inject must be refused by the
-   framing's parse, because the framing carries a tag, or the datagram is
+   framing's parse, because the framing carries a tag the datagram doesn't
+   share (a template tag at the same offset and width, under the same
+   key, would verify), or the datagram is
    shorter than its header, or a bit the content fixes contradicts a const
    bit of the wire header or leaves its message field at a value no
    message has. Otherwise the spec is refused, since QUIC would get the

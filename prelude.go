@@ -581,7 +581,8 @@ func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 // would reach QUIC as junk, which a QUIC stack may answer with Version
 // Negotiation. Only glamour's server parses an engine-class framing, so the
 // check covers those. The parse refuses a datagram when the framing carries
-// a tag, when the datagram is shorter than the framing's header, or when
+// a tag the datagram doesn't (sameTag), when it is shorter than the
+// framing's header, or when
 // a bit the content always fixes contradicts a const bit of the wire header
 // or leaves its message field at a value no message has. fixedBits says
 // which bits those are, from each content kind's layout: random, time,
@@ -597,17 +598,27 @@ func (p *Program) checkInjectsRefused() error {
 		p.notes = append(p.notes, "a stock-compatible framing can't tell preludes and injects from framed data, so its server passes them to QUIC as scrambled junk, which a QUIC stack drops or, under salamander, may answer with Version Negotiation when one reads as a long header of 1200 bytes or more")
 		return nil
 	}
-	if p.class != Engine || p.wireTagged() {
+	if p.class != Engine {
 		return nil
 	}
 	w := p.wire()
 	check := func(pr *prelude, what string) error {
+		// A tag is a hash of the datagram less its own bytes, under the
+		// spec's key, so the framing's tag refuses anything it didn't
+		// sign, except a template tag at the same offset and width,
+		// which hashes the same bytes and passes.
+		if p.wireTagged() && !sameTag(pr, w) {
+			return nil
+		}
 		if pr.maxSize(p.lim.wire) < w.hdrLen {
 			return nil // too short for the header, so never parsed
 		}
 		ones, zeros := pr.fixedBits(w.hdrLen)
 		if refuses(p, w, ones, zeros) {
 			return nil
+		}
+		if p.wireTagged() {
+			return fmt.Errorf("%s: its tag sits where the framing's does, so the framing's tag accepts it and the server would pass it to QUIC; move or resize one of the tags, or add a const header field this content contradicts", what)
 		}
 		return fmt.Errorf("%s: the server can't tell this %s content from framed data, so it would pass it to QUIC; give the framing a tag field, or a const header field this content contradicts", what, contentNames[pr.content])
 	}
@@ -622,6 +633,16 @@ func (p *Program) checkInjectsRefused() error {
 		}
 	}
 	return nil
+}
+
+// sameTag reports whether pr is a tagged template whose tag has the wire
+// tag's offset and width, so the framing's tag check accepts it.
+func sameTag(pr *prelude, w *layer) bool {
+	if !pr.tagged() {
+		return false
+	}
+	a, b := pr.tmpl.fields[pr.tmpl.tagField], w.fields[w.tagField]
+	return a.bitOff == b.bitOff && a.bits == b.bits
 }
 
 // fixedBits returns, for the first n bytes of every datagram pr sends, the
