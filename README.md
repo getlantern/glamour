@@ -108,8 +108,8 @@ go run ./cmd/glamour vocab --level 3
 go test ./...                       # unit, property, socket, masquerade tests
 go test -fuzz FuzzCompile -fuzztime 1m .
 go test -fuzz FuzzDecode -fuzztime 1m .
-cd interop && go test ./...         # against warren utpshape, sing-quic, hysteria2
-cd interop && go test -fuzz FuzzVocabSound -fuzztime 1m .
+(cd interop && go test ./...)       # against warren utpshape, sing-quic, hysteria2
+(cd interop && go test -fuzz FuzzVocabSound -fuzztime 1m .)
 ```
 
 `interop/` is a separate module so glamour depends only on the standard
