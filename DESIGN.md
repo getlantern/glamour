@@ -577,11 +577,15 @@ continues the same stream from the first one's end, and a retransmission
 can pack it beside the first one's header: quic-go refills one Initial
 from every lost CRYPTO frame. Below 8192 nothing in the bytes tells such
 data from a decoy by offset, so a decoy there (`glamour_v1.5`) carries an
-8-byte tag, a SipHash under the spec's key over the connection ID and the
-decoy's offset and length, in bytes that are random anyway: the start of
-random content, or of a decoy ClientHello's random. The normalizer strips a
-frame below 8192 only when its tag verifies, so real data is kept except
-by a 2^-63 chance, and it stays stateless. A spec with a low decoy needs a
+8-byte tag, a SipHash under a key derived from the spec's for this alone,
+over the connection ID and the decoy's offset and length, in bytes that
+are random anyway: the start of random content, or of a decoy
+ClientHello's random. The normalizer strips a frame below 8192 only when
+its tag verifies, so real data there is kept except by a 2^-63 chance, and
+it stays stateless. At 8192 or more it strips untagged, as before, which
+would cut a real second ClientHello only if the two ClientHellos together
+passed 8 KiB and a retransmission packed them into one Initial, a known
+limit. A spec with a low decoy needs a
 key, and the decoy random fill of 8 bytes or more or a `client_hello`. A
 client puts no decoy into an Initial that already carries data past the
 ClientHello. A server from before `glamour_v1.5` doesn't check tags, keeps

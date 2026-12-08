@@ -74,7 +74,10 @@ type keys struct {
 	gcm          cipher.AEAD // keystream fast path; see xorCTR
 	chachaKey    []byte
 	tagK0, tagK1 uint64
-	ivPad        [16]byte
+	// decoyK0, decoyK1 key a low decoy's tag apart from framing and
+	// template tags: a decoy's tag is public, as anyone can open an Initial.
+	decoyK0, decoyK1 uint64
+	ivPad            [16]byte
 }
 
 func (p *Program) deriveKeys(secret []byte) (*keys, error) {
@@ -103,6 +106,11 @@ func (p *Program) deriveKeys(secret []byte) (*keys, error) {
 		return nil, err
 	}
 	k.tagK0, k.tagK1 = binary.LittleEndian.Uint64(tk), binary.LittleEndian.Uint64(tk[8:])
+	dk, err := hkdf.Key(sha256.New, k.master, nil, "glamour/decoy-tag", 16)
+	if err != nil {
+		return nil, err
+	}
+	k.decoyK0, k.decoyK1 = binary.LittleEndian.Uint64(dk), binary.LittleEndian.Uint64(dk[8:])
 	ivp, err := hkdf.Key(sha256.New, k.master, nil, "glamour/iv-pad", 16)
 	if err != nil {
 		return nil, err

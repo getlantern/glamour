@@ -531,12 +531,16 @@ const lowKey = `"key":{"kdf":"hkdf-sha256","info":"low"},`
 
 var decoyKey = []byte("0123456789abcdef0123456789abcdef")
 
-// TestLowDecoysAcrossHelloRetryRequest is the HelloRetryRequest test that
-// lowers the decoy floor (§17.5). After a HelloRetryRequest the client's
-// second ClientHello continues the same CRYPTO stream from the first one's
-// end, exactly where a low decoy sits, so the normalizer must strip the
-// decoys, which carry a keyed tag, from the first Initial and never touch
-// the second ClientHello, which doesn't. A server that prefers only P-256, which quic-go's client
+// TestLowDecoysAcrossHelloRetryRequest runs low decoys through a
+// HelloRetryRequest (§17.5). The client's second ClientHello continues the
+// same CRYPTO stream from the first one's end, where a low decoy sits, so
+// the decoys must be stripped from the first Initial or the server reads
+// one as the second ClientHello's start. It shows they are, and that the
+// handshakes complete. It can't show the normalizer keeps a second
+// ClientHello packed beside the first one's header: here quic-go sends no
+// such packet, and those it sends after the retry carry a new connection
+// ID, whose keys don't open them, so both sides leave them alone.
+// TestNormalizeLeavesSecondClientHello covers that packet. A server that prefers only P-256, which quic-go's client
 // doesn't key-share first, makes every handshake retry. Behind glamour's
 // inbound, every handshake completes, with a low decoy or with no rewrite
 // at all. Without the retry a stock server closes on each low decoy,

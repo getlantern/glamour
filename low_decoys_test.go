@@ -157,3 +157,15 @@ func TestLowDecoysSkipBothClientHellos(t *testing.T) {
 		}
 	}
 }
+
+// A decoy's tag is public, as anyone can open an Initial, so it is made
+// under its own key, never the one framing and template tags use.
+func TestDecoyTagKeyIsSeparate(t *testing.T) {
+	k, err := compileSpec(t, `{"shaping":1,`+lowKey+`"initial":{"decoy":[{"offset":0,"size":8}]}}`).deriveKeys(testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.decoyK0 == 0 && k.decoyK1 == 0 || k.decoyK0 == k.tagK0 && k.decoyK1 == k.tagK1 {
+		t.Fatal("decoy tags share the framing tag key")
+	}
+}

@@ -1215,7 +1215,7 @@ func decoyTag(k *keys, dcid []byte, off, n int) uint64 {
 	var b [8]byte
 	binary.BigEndian.PutUint32(b[:4], uint32(off))
 	binary.BigEndian.PutUint32(b[4:], uint32(n))
-	return siphash24(k.tagK0, k.tagK1, x, b[:])
+	return siphash24(k.decoyK0, k.decoyK1, x, b[:])
 }
 
 // decoyTagAt is where a decoy's tag goes: the start of random content, or
@@ -1586,9 +1586,11 @@ func (s *initialState) normalize(d []byte) bool {
 		}
 	}
 	// A frame at or past the ClientHello's end is a decoy if it is at
-	// decoyOffsetMin or more, where no second ClientHello reaches, or if it
-	// carries a decoy's tag: a retransmission can pack a second
-	// ClientHello, which follows the first, beside its header (§17.5).
+	// decoyOffsetMin or more, or if it carries a decoy's tag: a
+	// retransmission can pack a second ClientHello, which follows the
+	// first, beside its header (§17.5). Only the first rule is untagged; it
+	// would strip a second ClientHello's bytes only if the two together
+	// passed 8 KiB.
 	if end, ok := helloEnd(heads); ok {
 		s.dcid = h.dcid
 		for _, c := range cand {
