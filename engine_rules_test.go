@@ -2,6 +2,7 @@ package glamour
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -202,8 +203,9 @@ func TestEngineRulesExplain(t *testing.T) {
 	}
 }
 
-// A decoy that doesn't fit is dropped before any width is: the rest of the
-// tree, encode included, applies as drawn.
+// Widths give way before a decoy does, but a decoy that doesn't fit even
+// at minimal widths is left out with the widths it took restored: the
+// rest of the tree, encode included, applies as drawn.
 func TestEngineRulesDroppedDecoyKeepsWidths(t *testing.T) {
 	ch := testClientHello(300)
 	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
@@ -288,5 +290,43 @@ func TestEngineRulesTamperDoesNotLeak(t *testing.T) {
 	}
 	if b := firstByte(t, quicVersion1, encodeOne(t, f, buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252))); b&0x0c != 0 {
 		t.Fatal("the tamper leaked into the next Initial")
+	}
+}
+
+// A decoy that fits once widths shrink is kept, and the widths shrink,
+// latest frame first, by no more than it needs.
+func TestEngineRulesDecoyBeforeWidths(t *testing.T) {
+	ch := testClientHello(300)
+	pkt := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252)
+	widths := func(size int) (decoy bool, ws []int) {
+		spec := iniSpec(iniRule("", fmt.Sprintf(`[{"split":{"field":"crypto","pieces":3}},{"encode":{"field":"crypto.offset","width":8}},
+			{"insert":{"frame":"crypto","offset":9000,"size":%d,"fill":"zero","at":"after_crypto"}}]`, size)))
+		got, _ := layout(t, openPlain(t, quicVersion1, encodeOne(t, clientFlow(t, spec, 1), pkt)))
+		for _, f := range got {
+			switch {
+			case f.kind == 0x06 && f.off >= decoyOffsetMin:
+				decoy = true
+			case f.kind == 0x06:
+				ws = append(ws, f.ow)
+			}
+		}
+		return decoy, ws
+	}
+	// Find the largest decoy that still fits with full widths, then one
+	// that fits only once some shrink.
+	full := 0
+	for size := 600; size <= 1024; size++ {
+		d, ws := widths(size)
+		if !d || slices.Min(ws) != 8 {
+			full = size - 1
+			break
+		}
+	}
+	if full == 0 {
+		t.Fatal("no decoy size made widths shrink")
+	}
+	d, ws := widths(full + 4)
+	if !d || slices.Max(ws) != 8 || slices.Min(ws) == 8 || ws[0] != 8 {
+		t.Fatalf("a %d-byte decoy: sent %v, widths %v", full+4, d, ws)
 	}
 }

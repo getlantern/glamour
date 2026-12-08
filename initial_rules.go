@@ -313,8 +313,9 @@ func (f *flow) ruleInitial(out *Batch, pkt []byte) []byte {
 	if items, ok = s.runList(r.do, items, f.rng, f.peer.seed); !ok {
 		return pkt
 	}
-	// fitWidths drops widths to fit, so keep the drawn ones: a decoy that
-	// doesn't fit goes before any width does.
+	// Widths give way before a decoy does, as in initial's plan; a decoy
+	// that doesn't fit even at minimal widths is left out, and fitWidths
+	// then starts again from the drawn widths, which are kept here.
 	var widths [capInitialFrames][2]uint8
 	for i := range items {
 		widths[i] = [2]uint8{items[i].ow, items[i].lw}

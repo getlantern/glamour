@@ -81,7 +81,7 @@ var vocabEntries = []VocabEntry{
 	{Name: "ping", Kind: "frame", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
 		Bound: "growth: 1 byte per PING, at most 4 PINGs per tree", Doc: "count PING frames, each at its own drawn position when random"},
 	{Name: "ack", Kind: "frame", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "exact",
-		Bound: "growth: 17 bytes; at most 1 per tree",
+		Bound: "growth: 16 bytes; at most 1 per tree",
 		Doc:   "a fake ACK whose Largest Acknowledged, 65536 or more, no Initial packet number reaches, so the normalizer strips it"},
 	{Name: "crypto", Kind: "frame", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "trimmable",
 		Bound: "reserves the 32-byte growth cap and spends the Initial's PADDING; at most 2 per tree, left out latest first when the room is short",

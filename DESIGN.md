@@ -1932,7 +1932,7 @@ Initial holding the ClientHello's complete 4-byte header at offset 0, as
 `insert`'s entry requires. G2 implements this form, and a test compares it
 with the builtin. The engine forms keep `initial`'s bounds: an ACK's
 Largest Acknowledged is 65536 to 2^30−1 with 0–4 extra ranges, at most one
-per tree and exact (17 bytes of growth); a decoy's offset is 8192 or more,
+per tree and exact (16 bytes of growth); a decoy's offset is 8192 or more,
 placed past the ClientHello's end and past other decoys, with 1–1024 bytes
 of random or zero content or a `client_hello` decoy, at most two per tree.
 A decoy is a filler, like `pad`: it spends the Initial's PADDING and is
