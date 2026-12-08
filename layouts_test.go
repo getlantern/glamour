@@ -24,7 +24,6 @@ func TestBuiltinLayouts(t *testing.T) {
 			if l == nil {
 				t.Fatalf("%s: no layout", name)
 			}
-			ones, zeros := pr.fixedBits(l.hdrLen)
 			for _, now := range []int64{0, 1e3, 7e9 + 123456, 1 << 50} {
 				buf := make([]byte, capWire)
 				n := pr.build(buf, f, 0, now)
@@ -46,7 +45,10 @@ func TestBuiltinLayouts(t *testing.T) {
 						}
 					}
 				}
-				for i := range l.hdrLen {
+				// The whole datagram: the layout's prefix and any tail
+				// fixedBits knows, such as a lone DNS name's question.
+				ones, zeros := pr.fixedBits(n)
+				for i := range n {
 					if d[i]&ones[i] != ones[i] || ^d[i]&zeros[i] != zeros[i] {
 						t.Fatalf("%s seed %d: byte %d = %#02x, but fixedBits says ones %#02x zeros %#02x", name, seed, i, d[i], ones[i], zeros[i])
 					}

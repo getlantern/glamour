@@ -65,11 +65,14 @@ type fieldKindDef struct {
 	template   bool
 	templateOf []string
 	doc        string
+	// templateDoc, when set, is what the kind means in an inject template,
+	// which nothing parses, for the vocab.
+	templateDoc string
 }
 
 var fieldKindDefs = []fieldKindDef{
 	{name: "const", kind: fConst, params: []fieldParam{pValue}, required: []fieldParam{pValue}, template: true,
-		doc: "value; a parse drops a datagram where it differs"},
+		doc: "value; a parse drops a datagram where it differs", templateDoc: "value"},
 	{name: "message", kind: fMessage, wireOnly: true,
 		doc: "the message type being sent; a parse dispatches on it"},
 	{name: "random", kind: fRandom, template: true,
@@ -85,13 +88,13 @@ var fieldKindDefs = []fieldKindDef{
 	{name: "conn_id", kind: fConnID, wireOnly: true,
 		doc: "the per-peer connection ID, by the stage's conn_id rules"},
 	{name: "length", kind: fLength, params: []fieldParam{pOf, pAdjust}, required: []fieldParam{pOf}, template: true, templateOf: []string{"datagram"},
-		doc: "the length of of (payload, padding or datagram) plus adjust; a parse checks it"},
+		doc: "the length of of (payload, padding or datagram) plus adjust; a parse checks it", templateDoc: "the datagram's length plus adjust"},
 	{name: "fragment_index", kind: fFragIndex, fragOnly: true,
 		doc: "this fragment's index, set by the fragment stage"},
 	{name: "fragment_count", kind: fFragCount, fragOnly: true,
 		doc: "the message's fragment count, set by the fragment stage"},
 	{name: "tag", kind: fTag, wireOnly: true, template: true,
-		doc: "a keyed SipHash over the rest of the datagram, 4–8 whole bytes; a parse checks it before any state"},
+		doc: "a keyed SipHash over the rest of the datagram, 4–8 whole bytes; a parse checks it before any state", templateDoc: "a keyed SipHash over the rest of the datagram, 4–8 whole bytes, which lets the server tell the datagram from framed data"},
 }
 
 // The lookups are variables, not filled by init, so that package-level

@@ -525,6 +525,9 @@ func templateFieldSchema() obj {
 		}
 		br := props(req, p)
 		br["description"] = d.doc
+		if d.templateDoc != "" {
+			br["description"] = d.templateDoc
+		}
 		kinds = append(kinds, br)
 	}
 	return obj{"oneOf": kinds}

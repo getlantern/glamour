@@ -100,3 +100,44 @@ func TestTemplateFieldKinds(t *testing.T) {
 		}
 	}
 }
+
+// A wire-only kind is refused in an inner header, and a fragment-only one
+// outside a fragment stage's header, from the registry's flags.
+func TestFieldKindPlacement(t *testing.T) {
+	const wireErr, fragErr = "fields belong to the outermost header", "belongs in a fragment header"
+	const outer = `{"header":[{"name":"m","bytes":1,"kind":"const","value":7}]}`
+	for _, d := range fieldKindDefs {
+		var keys []string
+		for _, r := range d.required {
+			if r == pOf {
+				keys = append(keys, `"of":"x"`)
+				continue
+			}
+			keys = append(keys, fieldParamValues[r])
+		}
+		extra := ""
+		if len(keys) > 0 {
+			extra = "," + strings.Join(keys, ",")
+		}
+		field := fmt.Sprintf(`{"name":"f","bytes":8,"kind":%q%s}`, d.name, extra)
+		// Pinned here, not read from the flags, so a flag dropped from the
+		// registry fails.
+		want, ok := map[string]string{
+			"message": wireErr, "conn_id": wireErr, "echo": wireErr, "echo_delta": wireErr, "tag": wireErr,
+			"fragment_index": fragErr, "fragment_count": fragErr,
+		}[d.name]
+		if ok != (d.wireOnly || d.fragOnly) {
+			t.Errorf("%s: placement flags wireOnly=%v fragOnly=%v, but the test expects it restricted=%v", d.name, d.wireOnly, d.fragOnly, ok)
+		}
+		if !ok {
+			continue
+		}
+		// An inner header, under a const outer one; for echo, x is its target.
+		inner := `{"header":[{"name":"x","bytes":8,"kind":"timestamp","unit":"ms"},` + field + `]}`
+		spec := `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"t"},"framing":{"stages":[` + inner + `,` + outer + `]}}`
+		_, err := CompileJSON([]byte(spec), CompileOptions{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s in an inner header: got %v, want %q", d.name, err, want)
+		}
+	}
+}
