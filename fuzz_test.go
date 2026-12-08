@@ -36,7 +36,7 @@ func FuzzCompile(f *testing.F) {
 				}
 			}
 		}
-		// The canonical JSON is the spec a client is sent: expanded, and
+		// The canonical JSON is what clients must be sent: expanded, and
 		// the same program again.
 		c, err := CompileJSON(p.CanonicalJSON(), CompileOptions{})
 		if err != nil || c.Hash() != p.Hash() || c.Level() != p.Level() {

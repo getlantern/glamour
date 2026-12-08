@@ -2,9 +2,11 @@ package glamour
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -112,8 +114,29 @@ func TestBuiltinsAsRules(t *testing.T) {
 		}
 		r, err := asRules(t, name)
 		if name == "initial-decoy" {
-			if err == nil {
-				t.Errorf("%s: compiles as rules: add it to the comparisons below (G2)", name)
+			// It fails on the first field G2 adds, and on nothing else: a
+			// typo in the rule form would fail differently.
+			if err == nil || !strings.Contains(err.Error(), `unknown field "largest"`) {
+				t.Errorf("%s: got %v: once G2 adds its fields, compare it below", name, err)
+			}
+			// Decoding stops at the first unknown field, so check the rest
+			// by name: each is insert's today or one G2 adds.
+			var forms []struct {
+				Do []map[string]map[string]any `json:"do"`
+			}
+			if err := json.Unmarshal([]byte(builtinRules[name]), &forms); err != nil {
+				t.Fatal(err)
+			}
+			known := map[string]bool{"frame": true, "count": true, "at": true,
+				"largest": true, "ranges": true, "offset": true, "size": true, "fill": true}
+			for _, f := range forms {
+				for _, st := range f.Do {
+					for k := range st["insert"] {
+						if !known[k] {
+							t.Errorf("%s: insert has no field %q, today or in G2", name, k)
+						}
+					}
+				}
 			}
 			continue
 		}
