@@ -110,6 +110,9 @@ func (c *treeCompiler) fieldStep(s *StepSpec, at string) (step, error) {
 				return st, err
 			}
 			st.decoy = &d
+			if d.low {
+				c.p.needsKey = true // its tag
+			}
 		default:
 			return st, fmt.Errorf("%s.insert.frame: ping, ack or crypto, not %q", at, in.Frame)
 		}
@@ -210,6 +213,7 @@ type initialGrowthBound struct {
 	// crypto says an insert is placed before_crypto or after_crypto,
 	// positions added with the engine forms, at their level.
 	crypto bool
+	low    bool // a decoy's offset may fall below 8192, levelLowDecoys
 }
 
 // initialBound bounds a quic.initial tree: each CRYPTO frame beyond those
@@ -244,6 +248,7 @@ func walkBound(l []step, b initialGrowthBound, extra int) initialGrowthBound {
 			case frameCrypto:
 				b.decoys++
 				b.engine, b.filler = true, true
+				b.low = b.low || st.decoy.low
 			}
 		case sTamper:
 			b.engine = true
@@ -260,6 +265,7 @@ func walkBound(l []step, b initialGrowthBound, extra int) initialGrowthBound {
 				worst.filler = worst.filler || o.filler
 				worst.engine = worst.engine || o.engine
 				worst.crypto = worst.crypto || o.crypto
+				worst.low = worst.low || o.low
 			}
 			return worst
 		}
@@ -287,6 +293,7 @@ func (f *flow) ruleInitial(out *Batch, pkt []byte) []byte {
 	if !ok {
 		return pkt
 	}
+	s.tagK, s.dcid = f.k, o.h.dcid
 	_, carries := helloEnd(s.frames[:o.nf])
 	var r *rule
 	for _, c := range f.p.initRules {
@@ -548,7 +555,7 @@ func insertAt(where uint8, items []iframe, rnd uint64) int {
 // crypto stream's cap.
 func (s *initialState) decoyItem(d *decoyCfg, items []iframe, r *prng, seed uint64) (iframe, bool) {
 	end, ok := helloEnd(items)
-	if !ok {
+	if !ok || carriesPastHello(items, end) {
 		return iframe{}, false
 	}
 	var spans [capInitialDecoys][2]int
@@ -562,6 +569,9 @@ func (s *initialState) decoyItem(d *decoyCfg, items []iframe, r *prng, seed uint
 		return iframe{}, false
 	}
 	fr, ok := placeDecoy(s.decoyFrame(len(placed), d, r, seed), end, placed)
+	if ok {
+		s.tagDecoy(&fr, d)
+	}
 	fr.decoy = int8(len(placed) + 1)
 	return fr, ok
 }

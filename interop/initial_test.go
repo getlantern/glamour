@@ -524,3 +524,163 @@ func TestInitialLayoutAgainstStockQUIC(t *testing.T) {
 		}
 	}
 }
+
+// lowKey and decoyKey are the key a low decoy's tag is made and checked
+// with, on both ends.
+const lowKey = `"key":{"kdf":"hkdf-sha256","info":"low"},`
+
+var decoyKey = []byte("0123456789abcdef0123456789abcdef")
+
+// TestLowDecoysAcrossHelloRetryRequest runs low decoys through a
+// HelloRetryRequest (§17.5). The client's second ClientHello continues the
+// same CRYPTO stream from the first one's end, where a low decoy sits, so
+// the decoys must be stripped from the first Initial or the server reads
+// one as the second ClientHello's start. It shows they are, and that the
+// handshakes complete. It can't show the normalizer keeps a second
+// ClientHello packed beside the first one's header: here quic-go sends no
+// such packet, and those it sends after the retry carry a new connection
+// ID, whose keys don't open them, so both sides leave them alone.
+// TestNormalizeLeavesSecondClientHello covers that packet. A server that prefers only P-256, which quic-go's client
+// doesn't key-share first, makes every handshake retry. Behind glamour's
+// inbound, every handshake completes, with a low decoy or with no rewrite
+// at all. Without the retry a stock server closes on each low decoy,
+// which is why they are engine class. (With it, a stock server can survive
+// a decoy that the second ClientHello happens to overwrite, so the retry
+// proves nothing about a stock server.)
+func TestLowDecoysAcrossHelloRetryRequest(t *testing.T) {
+	compile := func(js string) *glamour.Program {
+		t.Helper()
+		p, err := glamour.CompileJSON([]byte(js), glamour.CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	clients := map[string]*glamour.Program{
+		// Just past the ClientHello, as the dual-ClientHello program places
+		// its decoy. (Its decoy ClientHello, some 100 bytes, needs more room
+		// than quic-go's first Initial has, so the unit tests cover it.)
+		"initial, just past the ClientHello": compile(`{"shaping":1,` + lowKey + `"initial":{"decoy":[{"offset":0,"size":{"uniform":[8,16]}}]}}`),
+		"initial, at 4096 (Pakistan)":        compile(`{"shaping":1,` + lowKey + `"initial":{"decoy":[{"offset":4096,"size":{"uniform":[8,16]}}],"padding":{"lead":{"uniform":[0,20]}}}}`),
+		"rule, below 8192": compile(`{"shaping":1,` + lowKey + `"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[
+			{"insert":{"frame":"crypto","offset":{"uniform":[0,4096]},"size":{"uniform":[8,16]}}},{"split":{"field":"crypto","pieces":2}}]}]}`),
+	}
+	for name, p := range clients {
+		if p.Level() != 5 || p.Class() != glamour.Engine {
+			t.Fatalf("%s: level %d, %v", name, p.Level(), p.Class())
+		}
+	}
+	hrr := &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"glamour"},
+		CurvePreferences: []tls.CurveID{tls.CurveP256}}
+	t.Run("stock server rejects", func(t *testing.T) {
+		stock := echoServer(t, udp(t))
+		for name, p := range clients {
+			for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+				for seed := byte(0); seed < 4; seed++ {
+					if _, err := dialEchoHRR(t, p, stock.Addr(), v, seed); err == nil {
+						t.Fatalf("%s %v seed %d: a stock server accepted a low decoy", name, v, seed)
+					}
+				}
+			}
+		}
+	})
+	t.Run("glamour inbound accepts", func(t *testing.T) {
+		// The server runs a low-decoy spec, so its normalizer is on for
+		// every client, including one whose Initials glamour doesn't touch.
+		clients["no rewrite"] = compile(`{"shaping":1}`)
+		gpc, err := clients["rule, below 8192"].WrapPacketConn(udp(t), glamour.Env{Role: glamour.RoleServer, Key: decoyKey}, glamour.ServerLimits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := echoServerTLS(t, gpc, hrr)
+		for name, p := range clients {
+			before := gpc.Stats().InitialsNormalized.Load()
+			for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+				for seed := byte(0); seed < 12; seed++ {
+					did, err := dialEchoHRR(t, p, srv.Addr(), v, seed)
+					if err != nil {
+						t.Fatalf("%s %v seed %d: %v", name, v, seed, err)
+					}
+					if !did {
+						t.Fatalf("%s %v seed %d: no HelloRetryRequest, so the test proves nothing", name, v, seed)
+					}
+				}
+			}
+			// Each low-decoy connection's first Initial had a decoy to strip.
+			if n := gpc.Stats().InitialsNormalized.Load() - before; name != "no rewrite" && n < 24 {
+				t.Fatalf("%s: %d Initials normalized for 24 connections", name, n)
+			}
+		}
+	})
+}
+
+// echoServerTLS is echoServer with its own TLS configuration.
+func echoServerTLS(t *testing.T, pc net.PacketConn, conf *tls.Config) *quic.Listener {
+	t.Helper()
+	ln, err := quic.Listen(pc, conf, &quic.Config{Versions: []quic.Version{quic.Version1, quic.Version2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			go func() {
+				s, err := conn.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				io.Copy(s, s)
+				s.Close()
+			}()
+		}
+	}()
+	return ln
+}
+
+// dialEchoHRR is dialEcho that also reports whether the handshake took a
+// HelloRetryRequest.
+func dialEchoHRR(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version, seed byte) (bool, error) {
+	raw, err := net.DialUDP("udp4", nil, srv.(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := [32]byte{seed}
+	gc, err := prog.WrapConn(raw, glamour.Env{Role: glamour.RoleClient, Seed: &s, Key: decoyKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gc.Close()
+	pc := &connPacketConn{Conn: gc, peer: srv}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := quic.Dial(ctx, pc, srv,
+		&tls.Config{InsecureSkipVerify: true, ServerName: "blocked.example.com", NextProtos: []string{"glamour"}},
+		&quic.Config{Versions: []quic.Version{v}, InitialPacketSize: prog.QUICHints(false).InitialPacketSize, DisablePathMTUDiscovery: true})
+	if err != nil {
+		return false, err
+	}
+	defer conn.CloseWithError(0, "")
+	did := conn.ConnectionState().TLS.HelloRetryRequest
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return did, err
+	}
+	deadline, _ := ctx.Deadline()
+	if err := st.SetDeadline(deadline); err != nil {
+		return did, err
+	}
+	msg := bytes.Repeat([]byte("glamour "), 4500)
+	go st.Write(msg)
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(st, got); err != nil {
+		return did, err
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatal("echo corrupted")
+	}
+	return did, nil
+}

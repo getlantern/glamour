@@ -421,7 +421,7 @@ func (p *Program) compile(s *Spec) error {
 		return fmt.Errorf("%d fields, over the cap of %d", nfields, capFields)
 	}
 	if p.needsKey && s.Key == nil {
-		return errors.New("spec uses keyed ops (a cipher, tag or tagged template) but declares no key")
+		return errors.New("spec uses keyed ops (a cipher, tag, tagged template or decoy below offset 8192) but declares no key")
 	}
 	if !p.needsKey && s.Key != nil {
 		p.warnings = append(p.warnings, "key is declared but no op uses it")

@@ -11,8 +11,16 @@ import (
 // header, and 8 pieces' seven headers pass the growth cap on their own.
 const maxRulePieces = capInitialGrowth/maxCryptoFrameHdr + 1
 
+// decoyFloor is the lowest decoy offset a level allows.
+func decoyFloor(level int) int64 {
+	if level >= levelLowDecoys {
+		return 0
+	}
+	return decoyOffsetMin
+}
+
 // LevelMax is the highest client level this build compiles to.
-const LevelMax = levelEngineRules
+const LevelMax = levelLowDecoys
 
 // VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
 // a timer event, a trigger predicate, an action, a frame insert adds, a
@@ -85,7 +93,9 @@ var vocabEntries = []VocabEntry{
 		Doc:   "a fake ACK whose Largest Acknowledged, 65536 or more, no Initial packet number reaches, so the normalizer strips it"},
 	{Name: "crypto", Kind: "frame", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "trimmable",
 		Bound: "reserves the 32-byte growth cap and spends the Initial's PADDING; at most 2 per tree, left out latest first when the room is short",
-		Doc:   "a decoy CRYPTO frame at offset 8192 or more, past the ClientHello's end and other decoys, only in the Initial carrying the ClientHello's header; the normalizer strips it"},
+		Doc:   "a decoy CRYPTO frame at offset 8192 or more (0 or more from low_decoy_offset's level), moved past the ClientHello's end and other decoys, only in the Initial carrying the ClientHello's header; the normalizer strips it"},
+	{Name: "low_decoy_offset", Kind: "range", Level: levelLowDecoys, Units: []string{uInitial}, Class: "engine",
+		Doc: "insert crypto's offset may fall below 8192, so a decoy sits just past the ClientHello. Such a decoy carries an 8-byte keyed tag, so the spec needs a key and the decoy random fill of 8 bytes or more, or client_hello; only a server that checks the tag strips it (§17.5)"},
 	{Name: "pad", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "trimmable",
 		Bound: "reserves the 32-byte growth cap; draws shrink to the room",
 		Doc:   "places PADDING before the first frame and between later ones; each draw belongs to the frame it precedes"},
@@ -416,7 +426,7 @@ func (b *vocabBuilder) build(def bool) {
 				// A decoy's content is size and fill, or client_hello.
 				func() obj {
 					o := frame("crypto", []string{"offset"}, obj{
-						"offset":       b.dist(decoyOffsetMin, maxCryptoOffset-1, false),
+						"offset":       b.dist(decoyFloor(b.level), maxCryptoOffset-1, false),
 						"size":         b.dist(1, capDecoySize, false),
 						"fill":         obj{"enum": []string{"random", "zero"}},
 						"client_hello": props([]string{"sni"}, obj{"sni": obj{"type": "string"}}),

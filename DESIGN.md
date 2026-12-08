@@ -445,7 +445,7 @@ fingerprint are TLS settings (`transport.tls`, below) or need photon.
     "ranges":  { "uniform": [0, 2] }              // extra ACK ranges, 0–4
   },
   "decoy": [{                                // up to 2 CRYPTO frames, in the Initial carrying the ClientHello's start
-    "offset": { "uniform": [8192, 12288] },  // ≥ 8192; offset + content ≤ 16383; moved past a longer ClientHello
+    "offset": { "uniform": [8192, 12288] },  // ≥ 8192 (≥ 0 at glamour_v1.5); offset + content ≤ 16383; moved past the ClientHello
     "size": { "uniform": [1, 8] },           // content length, 1–1024
     "fill": "zero",                          // random (default) or zero
     "at": "first"                            // first (default, before the real CRYPTO) or last
@@ -559,7 +559,8 @@ client may send:
 - a fake ACK's largest acknowledged is at least 65536, and no Initial packet
   number space gets that far;
 - decoys go only into the Initial that carries the CRYPTO frame at offset 0,
-  at offsets of 8192 or more and at or past the end of the ClientHello. A
+  at or past the end of the ClientHello, at offsets of 8192 or more unless
+  the spec is at `glamour_v1.5`, which lowers that floor (§17.5). A
   drawn offset that falls inside a longer ClientHello moves to just past its
   end, and one that lands on an earlier decoy moves past that one, since no
   QUIC stack sends overlapping CRYPTO data. If the decoy then no longer fits
@@ -567,10 +568,28 @@ client may send:
 
 So the server strips client-Initial ACKs at or above 65536. It strips a CRYPTO
 frame only from a packet that also carries offset 0, and only when the frame
-starts at 8192 or more and at or past the end of the ClientHello, whose length
-the 4-byte handshake header at offset 0 gives. A ClientHello longer than 8 KiB
-(large post-quantum key shares or PSK identities) therefore keeps every frame,
-in its first packet and in the later ones, which never carry offset 0. A
+starts at or past the end of the ClientHello, whose length the 4-byte
+handshake header at offset 0 gives, and either starts at 8192 or more or
+carries a decoy's tag. A ClientHello's own frames all lie before that end,
+so it keeps every frame, in its first packet and in the later ones, which
+never carry offset 0. After a HelloRetryRequest the second ClientHello
+continues the same stream from the first one's end, and a retransmission
+can pack it beside the first one's header: quic-go refills one Initial
+from every lost CRYPTO frame. Below 8192 nothing in the bytes tells such
+data from a decoy by offset, so a decoy there (`glamour_v1.5`) carries an
+8-byte tag, a SipHash under a key derived from the spec's for this alone,
+over the connection ID and the decoy's offset and length, in bytes that
+are random anyway: the start of random content, or of a decoy
+ClientHello's random. The normalizer strips a frame below 8192 only when
+its tag verifies, so real data there is kept except by a 2^-63 chance, and
+it stays stateless. At 8192 or more it strips untagged, as before, which
+would cut a real second ClientHello only if the two ClientHellos together
+passed 8 KiB and a retransmission packed them into one Initial, a known
+limit. A spec with a low decoy needs a
+key, and the decoy random fill of 8 bytes or more or a `client_hello`. A
+client puts no decoy into an Initial that already carries data past the
+ClientHello. A server from before `glamour_v1.5` doesn't check tags, keeps
+a low decoy and closes. A
 packet it can't parse, or one whose keys don't match its connection ID (a
 later Initial), passes through untouched for quic-go to judge. The client
 skips the same packets, so the two sides agree.
@@ -1952,8 +1971,9 @@ Initial holding the ClientHello's complete 4-byte header at offset 0, as
 `insert`'s entry requires. G2 implements this form, and a test compares it
 with the builtin. The engine forms keep `initial`'s bounds: an ACK's
 Largest Acknowledged is 65536 to 2^30−1 with 0–4 extra ranges, at most one
-per tree and exact (16 bytes of growth); a decoy's offset is 8192 or more,
-placed past the ClientHello's end and past other decoys, with 1–1024 bytes
+per tree and exact (16 bytes of growth); a decoy's offset is 8192 or more
+(0 or more at `glamour_v1.5`, §17.5), placed past the ClientHello's end
+and past other decoys, with 1–1024 bytes
 of random or zero content or a `client_hello` decoy, at most two per tree.
 A decoy is a filler, like `pad`: it spends the Initial's PADDING and is
 left out, latest first, when the room is short or the Initial lacks the
@@ -1965,7 +1985,7 @@ Any of these makes a spec `engine` class at `glamour_v1.4`; the two
 positions alone need that level too but stay `client_only`. `split` never
 cuts a decoy. The Pakistan program adds leading PADDING and
 puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
-range, once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from
+range, which `glamour_v1.5` allows (§17.5). A TLS-over-TCP strategy from
 §17.1 needs no new grammar, only the TLS and TCP layers:
 
 ```jsonc
@@ -2118,8 +2138,10 @@ A primitive below is any vocabulary entry of §17.3.
    that build the real stream from offset 0 and every frame a QUIC stack
    sends itself (a real ACK of the server's Initial has Largest
    Acknowledged below 65536), turn only engine-built frames into PADDING,
-   and clear the reserved bits. Decoys keep today's floor: offset at least
-   8192 and at or past the ClientHello's end. A real Initial stays
+   and clear the reserved bits. A decoy is a CRYPTO frame at or past the
+   ClientHello's end in the packet carrying its header, at 8192 or more
+   or, since `glamour_v1.5`, carrying a decoy's keyed tag (§3.4, §17.5).
+   A real Initial stays
    unchanged. Whether a new primitive needs normalizer code depends on
    its class:
    - a `client_only` primitive needs none. The quic-go our servers run
@@ -2178,7 +2200,7 @@ and `encode` (§17.2). It implements the punycode row as the transport knob
 | Gap | Programs | Class | Change |
 |---|---|---|---|
 | PADDING placement: leading, between frames, trailing | 5 of 6 | client_only | `pad` on the Initial's frames |
-| Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | a wider range for `insert`'s decoy offset: lower the floor to "at or past the ClientHello's end", once a HelloRetryRequest test proves it safe. Servers with the old rule keep a low decoy and close, so the relaxed floor gets its own level and goes only to tracks whose servers run the new normalizer |
+| Decoy offset below 8192 (4096; ClientHello end + 10) | Pakistan, dual ClientHello | engine | done (G2b): a decoy may sit anywhere at or past the ClientHello's end, for `insert`'s and `initial`'s decoys. Below 8192 it carries a keyed tag (§3.4), because a retransmission after a HelloRetryRequest can put the second ClientHello beside the first one's header, so an offset alone can't tell a decoy from real data. `interop/TestLowDecoysAcrossHelloRetryRequest` forces a HelloRetryRequest on every handshake and shows each completes behind the inbound; unit tests check that a packet holding both ClientHellos is kept. An offset below 8192 makes a spec `glamour_v1.5`, for tracks whose servers check tags. "ClientHello end + 10" places the decoy at the end itself, since offsets are absolute |
 | Non-minimal varints in frame and header fields | reserved bits | client_only | `encode` on the varint fields that allow it: CRYPTO offset and length, token length, ACK fields. Frame types stay minimal, because RFC 9000 §12.4 requires the shortest encoding and a stock peer may reject a wider one. `encode` is a filler (§17.2 item 3), as `initial`'s widths are: a spec using it reserves the full 32 bytes, and widths that don't fit the room are dropped, latest frame first |
 | Keyword-keeping fake punycode SNI (`xn--cloudflare-9z0a.com`) | punycode | client_only | `transport.tls.sni: punycode_keyword` |
 | ClientHello edits: an unknown extension holding a decoy name, extension order, non-minimal transport parameters | punycode, reserved bits | content | the TLS layer (§17.6) |

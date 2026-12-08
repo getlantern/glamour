@@ -52,8 +52,9 @@ type InitialACKSpec struct {
 // InitialDecoySpec is a CRYPTO frame at an offset beyond any real
 // ClientHello.
 type InitialDecoySpec struct {
-	// Offset is at least 8192, so the server can tell decoys from real
-	// CRYPTO data.
+	// Offset is 8192 or more, or, at glamour_v1.5, any offset; the decoy
+	// moves past the ClientHello's end, where the server's normalizer
+	// tells it from real CRYPTO data.
 	Offset *Dist `json:"offset"`
 	// Size is the content length for random or zero content, 1–1024.
 	Size *Dist `json:"size,omitempty"`
@@ -165,6 +166,7 @@ type decoyCfg struct {
 	zero   bool
 	hello  []byte // a decoy ClientHello; its random field is filled per packet
 	last   bool
+	low    bool // offsets may fall below decoyOffsetMin (levelLowDecoys)
 }
 
 func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
@@ -283,6 +285,12 @@ func (p *Program) compileInitial(s *InitialSpec, nextID func() int) error {
 			grow, capInitialGrowth))
 	}
 	p.init = c
+	for _, d := range c.decoys {
+		if d.low {
+			p.level = max(p.level, levelLowDecoys)
+			p.needsKey = true
+		}
+	}
 	return nil
 }
 
@@ -380,8 +388,17 @@ func compileDecoy(offset, size *Dist, fill string, hello *DecoyHelloSpec, what s
 		}
 		dc.size, maxLen = sz, int(sz.hi)
 	}
-	if off.lo < decoyOffsetMin || off.hi > int64(maxCryptoOffset-maxLen) {
-		return dc, 0, fmt.Errorf("%s.offset: values must be %d or more, and offset plus content at most %d", what, decoyOffsetMin, maxCryptoOffset)
+	// A decoy moves past the ClientHello's end, where the normalizer
+	// strips it (§3.4); offsets below decoyOffsetMin need a server that
+	// checks a decoy's tag, levelLowDecoys.
+	if off.lo < 0 || off.hi > int64(maxCryptoOffset-maxLen) {
+		return dc, 0, fmt.Errorf("%s.offset: values must be 0 or more, and offset plus content at most %d", what, maxCryptoOffset)
+	}
+	dc.low = off.lo < decoyOffsetMin
+	// A decoy below decoyOffsetMin carries a keyed tag the normalizer
+	// checks, in bytes that are random anyway (decoyTagAt).
+	if dc.low && dc.hello == nil && (dc.zero || dc.size.lo < 8) {
+		return dc, 0, fmt.Errorf("%s: a decoy below offset 8192 carries an 8-byte keyed tag, so it needs random fill of 8 bytes or more, or client_hello", what)
 	}
 	return dc, maxLen, nil
 }
@@ -472,6 +489,10 @@ func (p *Program) initialGrowth() int {
 // Only flows whose spec rewrites Initials, by initial or by a quic.initial
 // rule, allocate one.
 type initialState struct {
+	// tagK and dcid tag and check decoys below decoyOffsetMin: the flow's
+	// keys and the Initial's destination connection ID.
+	tagK     *keys
+	dcid     []byte
 	reserved byte // quic.initial rules: the reserved bits the tree's tamper steps set
 	// quic.initial rules: what the tree's engine steps did, for the
 	// fallback that keeps only them (§17.2 item 3).
@@ -529,6 +550,7 @@ func (f *flow) rewriteInitial(out *Batch, pkt []byte) []byte {
 	if f.ini == nil {
 		f.ini = new(initialState)
 	}
+	f.ini.tagK = f.k
 	n, ok := f.ini.rewrite(f.p.init, version, pkt, f.rng, f.peer.seed)
 	if !ok {
 		return pkt
@@ -878,6 +900,7 @@ func (s *initialState) rewrite(c *initialCfg, version uint32, pkt []byte, r *prn
 	if !ok {
 		return 0, false
 	}
+	s.dcid = o.h.dcid
 	var items []iframe
 	need := 0
 	// The full plan first. If it is valid but doesn't fit and the spec has
@@ -1064,21 +1087,21 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 		}
 	}
 	// Decoys go only into the Initial carrying the ClientHello's header,
-	// past both decoyOffsetMin and the ClientHello's end, which is where the
-	// normalizer looks for them. One that no longer fits the crypto stream
-	// is left out.
+	// at or past the ClientHello's end, which is where the normalizer looks
+	// for them. One that no longer fits the crypto stream is left out.
 	var last []iframe
 	end, first := helloEnd(crypto)
 	var spans [capInitialDecoys][2]int
 	placed := spans[:0]
 	for i := range c.decoys {
-		if !first {
+		if !first || carriesPastHello(crypto, end) {
 			break
 		}
 		d, ok := placeDecoy(s.decoyFrame(i, &c.decoys[i], r, seed), end, placed)
 		if !ok {
 			continue
 		}
+		s.tagDecoy(&d, &c.decoys[i])
 		placed = append(placed, [2]int{d.off, d.off + len(d.data)})
 		if c.decoys[i].last {
 			last = append(last, d)
@@ -1168,6 +1191,65 @@ func placeDecoy(d iframe, end int, placed [][2]int) (iframe, bool) {
 		}
 	}
 	return d, d.off+len(d.data) <= maxCryptoOffset
+}
+
+// carriesPastHello reports whether frames already carry CRYPTO data at or
+// past the ClientHello's end: a second ClientHello, which a retransmission
+// can pack beside the first. Such a packet gets no decoys.
+func carriesPastHello(frames []iframe, end int) bool {
+	for _, fr := range frames {
+		if fr.kind == 0x06 && fr.decoy == 0 && fr.off+len(fr.data) > end {
+			return true
+		}
+	}
+	return false
+}
+
+// decoyTag is a decoy's keyed tag, over its connection ID, offset and
+// length. A decoy below decoyOffsetMin carries it, so the normalizer can
+// tell it from a second ClientHello, which a stateless rule can't do by
+// offset alone.
+func decoyTag(k *keys, dcid []byte, off, n int) uint64 {
+	var a [64]byte
+	x := append(append(a[:0], "glamour decoy "...), dcid...)
+	var b [8]byte
+	binary.BigEndian.PutUint32(b[:4], uint32(off))
+	binary.BigEndian.PutUint32(b[4:], uint32(n))
+	return siphash24(k.decoyK0, k.decoyK1, x, b[:])
+}
+
+// decoyTagAt is where a decoy's tag goes: the start of random content, or
+// the start of a decoy ClientHello's 32-byte random.
+func decoyTagAt(hello bool) int {
+	if hello {
+		return 6
+	}
+	return 0
+}
+
+// tagDecoy writes the tag into a placed decoy below decoyOffsetMin; one at
+// or above it needs none.
+func (s *initialState) tagDecoy(d *iframe, cfg *decoyCfg) {
+	if d.off >= decoyOffsetMin {
+		return
+	}
+	at := decoyTagAt(cfg.hello != nil)
+	binary.BigEndian.PutUint64(d.data[at:], decoyTag(s.tagK, s.dcid, d.off, len(d.data)))
+}
+
+// taggedDecoy reports whether content at off carries a decoy's tag, at
+// either place decoyTagAt puts it.
+func (s *initialState) taggedDecoy(off int, content []byte) bool {
+	if s.tagK == nil {
+		return false
+	}
+	t := decoyTag(s.tagK, s.dcid, off, len(content))
+	for _, at := range []int{decoyTagAt(false), decoyTagAt(true)} {
+		if len(content) >= at+8 && binary.BigEndian.Uint64(content[at:]) == t {
+			return true
+		}
+	}
+	return false
 }
 
 // fakeACK builds an ACK frame for packets the server never sent: Largest
@@ -1402,12 +1484,16 @@ func sniRange(m []byte) (lo, hi int, ok bool) {
 // decoy CRYPTO frames become PADDING of the same length, and the reserved
 // bits are cleared. The packet keeps its length, so neither the Length
 // field nor the datagram size changes. It needs no state, because the
-// compiler bounds what a client sends (fakeACKMin, decoyOffsetMin) and the
-// client puts decoys only into the packet carrying the ClientHello's
-// header, past its end; so CRYPTO frames are stripped only from such a
-// packet, at or past both bounds, and a ClientHello over 8 KiB keeps all
-// its frames. It reports whether it changed anything. A packet it can't parse is left for
-// QUIC to judge.
+// compiler bounds what a client sends (fakeACKMin) and the client puts
+// decoys only into the packet carrying the ClientHello's header, past its
+// end; so CRYPTO frames are stripped only from such a packet, at or past
+// the end that header gives, and only at decoyOffsetMin or more or with a
+// decoy's tag (decoyTag). A real packet can hold CRYPTO data past that end:
+// after a HelloRetryRequest the second ClientHello continues the stream
+// from there, and a retransmission can pack it beside the first one's
+// header, but below decoyOffsetMin it carries no tag, so it is kept. It
+// reports whether it changed anything. A packet it can't parse is left
+// for QUIC to judge.
 func (s *initialState) normalize(d []byte) bool {
 	version, ok := longHeaderVersion(d)
 	if !ok {
@@ -1475,11 +1561,15 @@ func (s *initialState) normalize(d []byte) bool {
 					return false
 				}
 				heads = append(heads, iframe{kind: 0x06, off: int(off), data: data})
-			case off >= decoyOffsetMin:
+			default:
+				// Any frame past the header may be a decoy; which ones are
+				// depends on where the header says the ClientHello ends.
+				// data is the whole frame, which stripping clears, and pad
+				// where its content starts, which a tag check reads.
 				if len(cand) == cap(cand) {
 					return false
 				}
-				cand = append(cand, iframe{off: int(off), data: pt[start:i]})
+				cand = append(cand, iframe{off: int(off), data: pt[start:i], pad: i - int(l) - start})
 			}
 		case 0x1c:
 			var ok bool
@@ -1495,9 +1585,16 @@ func (s *initialState) normalize(d []byte) bool {
 			return false
 		}
 	}
+	// A frame at or past the ClientHello's end is a decoy if it is at
+	// decoyOffsetMin or more, or if it carries a decoy's tag: a
+	// retransmission can pack a second ClientHello, which follows the
+	// first, beside its header (§17.5). Only the first rule is untagged; it
+	// would strip a second ClientHello's bytes only if the two together
+	// passed 8 KiB.
 	if end, ok := helloEnd(heads); ok {
+		s.dcid = h.dcid
 		for _, c := range cand {
-			if c.off >= end {
+			if c.off >= end && (c.off >= decoyOffsetMin || s.taggedDecoy(c.off, c.data[c.pad:])) {
 				clear(c.data)
 				changed = true
 			}

@@ -430,7 +430,7 @@ func TestInitialCompileErrors(t *testing.T) {
 		{`{"header": {"reserved_bits": 4}}`, "1–3"},
 		{`{"ack": {"largest": 1000}}`, "65536"},
 		{`{"ack": {"largest": 100000, "ranges": 5}}`, "0–4"},
-		{`{"decoy": [{"offset": 100, "size": 8}]}`, "8192 or more"},
+		{`{"decoy": [{"offset": -1, "size": 8}]}`, "0 or more"},
 		{`{"decoy": [{"offset": 16380, "size": 8}]}`, "at most 16383"},
 		{`{"decoy": [{"offset": {"uniform": [9000, 9223372036854775807]}, "size": 8}]}`, "at most 16383"},
 		{`{"decoy": [{"offset": 9000}]}`, "needs size or client_hello"},

@@ -75,7 +75,7 @@ func TestInitialRulesCompileRejects(t *testing.T) {
 		{iniSpec(iniRule("", `[{"split":{"field":"crypto","pieces":5}},{"insert":{"frame":"ack","largest":70000}}]`)), "over the cap of 32"},
 		{iniSpec(iniRule("", `[{"insert":{"frame":"crypto","size":4}}]`)), "insert.offset: missing"},
 		{iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":9000,"count":1,"size":4}}]`)), "crypto takes offset"},
-		{iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":8191,"size":4}}]`)), "8192 or more"},
+		{iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":-1,"size":4}}]`)), "0 or more"},
 		{iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":9000}}]`)), "needs size or client_hello"},
 		{iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":9000,"size":1025}}]`)), "size: values must be 1–1024"},
 		{iniSpec(iniRule("", `[{"insert":{"frame":"crypto","offset":9000,"size":4,"fill":"ones"}}]`)), "fill: unknown value"},

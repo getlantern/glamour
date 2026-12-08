@@ -68,6 +68,10 @@ var vocabSeeds = []string{
 	`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":4,"content":{"hex":"0xdeadbeef"}}},
 	  {"inject":{"content":{"template":[{"name":"a","bytes":4,"kind":"random"}]}}}]}]}`,
 	`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"}},"do":[{"insert":{"frame":"ack","largest":{"uniform":[65536,16777215]},"ranges":{"uniform":[0,2]},"at":"start"}},{"insert":{"frame":"crypto","offset":{"uniform":[8192,12288]},"size":{"uniform":[1,8]},"fill":"zero","at":"before_crypto"}},{"insert":{"frame":"crypto","offset":9000,"client_hello":{"sni":"allowed.example"},"at":"after_crypto"}},{"tamper":{"field":"header.reserved_bits","op":"xor","value":{"uniform":[1,3]}}},{"split":{"field":"crypto","pieces":2}}]}]}`,
+	// A low initial decoy makes this level 5, past the level-2 rules the
+	// vocab checks.
+	`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"low"},"initial":{"decoy":[{"offset":0,"size":8}]},
+	  "rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":2}},"do":[{"drop":{}}]}]}`,
 	`{"shaping":1,"name":"with-framing","framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,
 }
@@ -87,6 +91,15 @@ func checkSound(t *testing.T, b []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rulesLevel := 0
+	if bare := *s; s.Initial != nil {
+		bare.Initial = nil
+		if q, err := glamour.Compile(&bare, glamour.CompileOptions{}); err == nil {
+			rulesLevel = q.Level()
+		}
+	} else {
+		rulesLevel = p.Level()
+	}
 	written, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
@@ -101,10 +114,12 @@ func checkSound(t *testing.T, b []byte) {
 				t.Fatalf("compiles at level %d but fails the level-%d vocab:\n%s\n%v", p.Level(), level, form, err)
 			}
 		}
-		// And a level below can't take it: the vocab gates as the compiler does.
-		if l := p.Level() - 1; l >= 2 {
+		// And a level below the one its rules and defs need can't take it:
+		// the vocab gates as the compiler does. It leaves initial unchecked,
+		// so a level that comes only from initial (a low decoy) doesn't count.
+		if l := rulesLevel - 1; l >= 2 {
 			if schemas[l].Validate(inst) == nil {
-				t.Fatalf("level %d spec passes the level-%d vocab:\n%s", p.Level(), l, form)
+				t.Fatalf("level %d rules pass the level-%d vocab:\n%s", rulesLevel, l, form)
 			}
 		}
 	}
