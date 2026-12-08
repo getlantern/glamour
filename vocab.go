@@ -133,12 +133,13 @@ func unitLevel(u string) int {
 // 2020-12) for a spec's rules and defs, with each entry's level, units,
 // class, fit and bound under "x-glamour", and the caps at the root (§17.3).
 // It describes specs as glamour writes them, a Spec marshalled or a
-// Program's CanonicalJSON, which leave out fields that are null or empty
-// strings: validate json.Marshal of Parse's result, or CanonicalJSON, never
+// Program's CanonicalJSON, which leave out fields that are null, zero, false
+// or empty: validate json.Marshal of Parse's result, or CanonicalJSON, never
 // the bytes as submitted. Annotations use the keywords x-glamour and
-// x-glamour-range, which a strict validator such as Ajv must be told of. Compile is the final judge: the schema can't express every check,
-// such as a tree's growth or where delay may go, but every spec Compile
-// accepts at the level is valid under it, written either way.
+// x-glamour-range, which a strict validator such as Ajv must be told of.
+// Compile is the final judge: the schema can't express every check, such as
+// a tree's growth or where delay may go, but every spec Compile accepts at
+// the level is valid under it, written either way.
 func Vocab(level int) ([]byte, error) {
 	if level < levelRules || level > LevelMax {
 		return nil, fmt.Errorf("glamour: vocab: rules are levels %d–%d in this build, not %d", levelRules, LevelMax, level)
@@ -153,7 +154,7 @@ func Vocab(level int) ([]byte, error) {
 	s := obj{
 		"$schema":     "https://json-schema.org/draft/2020-12/schema",
 		"title":       fmt.Sprintf("glamour rules, glamour_v1.%d", level),
-		"description": "A shaping spec's rules and defs, as glamour writes them: absent fields are left out, not null or empty, so validate a spec as glamour marshals it (or its canonical JSON), not as submitted. Other sections are checked by Compile. x-glamour and x-glamour-range are annotations.",
+		"description": "A shaping spec's rules and defs, as glamour writes them: absent fields are left out, not null, zero, false or empty, so validate a spec as glamour marshals it (or its canonical JSON), not as submitted. Other sections are checked by Compile. x-glamour and x-glamour-range are annotations.",
 		"type":        "object",
 		"required":    []string{"shaping", "rules"},
 		"properties": obj{

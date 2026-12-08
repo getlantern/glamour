@@ -28,16 +28,16 @@ func main() {
 		}
 	case "vocab":
 		level := glamour.LevelMax
-		var lv string
+		lv, given := "", false
 		switch {
 		case len(args) == 2 && args[0] == "--level":
-			lv = args[1]
+			lv, given = args[1], true
 		case len(args) == 1 && strings.HasPrefix(args[0], "--level="):
-			lv = strings.TrimPrefix(args[0], "--level=")
+			lv, given = strings.TrimPrefix(args[0], "--level="), true
 		case len(args) != 0:
 			usage()
 		}
-		if lv != "" {
+		if given {
 			n, err := strconv.Atoi(lv)
 			if err != nil {
 				usage()

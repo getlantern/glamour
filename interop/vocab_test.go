@@ -65,6 +65,8 @@ var vocabSeeds = []string{
 	           {"on":{"unit":"quic.datagram","dir":"out","where":{"nth":5}},"do":[]}]}`,
 	`{"shaping":1,"defs":{"j":{"params":{"s":"match_next"},"do":[{"inject":{"size":{"param":"s"},"size_fallback":1200,"content":{"random":{}}}}]}},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"use":"j"}]}]}`,
+	`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":4,"content":{"hex":"0xdeadbeef"}}},
+	  {"inject":{"content":{"template":[{"name":"a","bytes":4,"kind":"random"}]}}}]}]}`,
 	`{"shaping":1,"name":"with-framing","framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,
 }
