@@ -67,7 +67,12 @@ each, and the 16 KiB spec size). `Compile` expands defs before hashing, so
 `prog.CanonicalJSON()` holds neither `defs` nor `use`, a spec and its
 expansion share one hash and level, and defs need no newer client. Send
 clients `prog.CanonicalJSON()`, never the spec as written: a client that
-predates defs can't parse them.
+predates defs can't parse them. A def no rule uses is refused, since its
+steps would go unchecked.
+`glamour vocab [--level N]` (and `glamour.Vocab`) prints the rule grammar
+at a client level as a JSON Schema, with each entry's level, units, class
+and bound, for CircumVolve to mutate over and lantern-cloud to validate
+with (§17.3).
 `prog.Transport(df)` returns the values to apply over
 hysteria2's `ClientOptions`/`ServiceOptions`.
 
@@ -94,6 +99,7 @@ The CLI prints what a spec compiles to:
 ```
 go run ./cmd/glamour explain builtin:utp-bt
 go run ./cmd/glamour check my-spec.json
+go run ./cmd/glamour vocab --level 3
 ```
 
 ## Tests
@@ -103,6 +109,7 @@ go test ./...                       # unit, property, socket, masquerade tests
 go test -fuzz FuzzCompile -fuzztime 1m .
 go test -fuzz FuzzDecode -fuzztime 1m .
 cd interop && go test ./...         # against warren utpshape, sing-quic, hysteria2
+cd interop && go test -fuzz FuzzVocabSound -fuzztime 1m .
 ```
 
 `interop/` is a separate module so glamour depends only on the standard
@@ -138,6 +145,10 @@ library, `x/crypto` and `x/sys`. It checks:
   Initial, with a datagram rule injecting before it, against a stock quic-go
   server for QUIC v1 and v2: every handshake and echo completes, and an
   independent decryptor finds the first Initial cut into CRYPTO pieces.
+- The `glamour vocab` schemas against the JSON Schema 2020-12 metaschema,
+  with an independent validator: every spec with rules that compiles is
+  valid at its level and above and invalid below, marshalled and as its
+  canonical JSON (`FuzzVocabSound`).
 
 `TestThroughput` there prints the §13 table. On an M-series laptop over
 loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its

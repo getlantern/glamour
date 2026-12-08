@@ -1,0 +1,467 @@
+package glamour
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+)
+
+// maxRulePieces is the most pieces a split can draw and still compile:
+// split checks 1–8, but each piece beyond the first may cost a CRYPTO frame
+// header, and 8 pieces' seven headers pass the growth cap on their own.
+const maxRulePieces = capInitialGrowth/maxCryptoFrameHdr + 1
+
+// LevelMax is the highest client level this build compiles to.
+const LevelMax = levelInitialRules
+
+// VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
+// a timer event, a trigger predicate, an action, a symbolic position or an
+// inject content kind.
+type VocabEntry struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	// Level is the client level the entry was added in.
+	Level int `json:"level"`
+	// Units are those the entry applies to; periodic_ms stands for a timer
+	// rule, which carries no unit.
+	Units []string `json:"units,omitempty"`
+	// Class is client_only for every entry so far; engine entries come in
+	// G2 (§17.8).
+	Class string `json:"class,omitempty"`
+	// Fit is exact (the tree fails when it doesn't fit) or trimmable (its
+	// draws shrink to the room), for actions that grow a unit.
+	Fit string `json:"fit,omitempty"`
+	// Bound is the worst case the compiler counts for the entry.
+	Bound string `json:"bound,omitempty"`
+	Doc   string `json:"doc"`
+}
+
+const (
+	uDatagram = "quic.datagram"
+	uInitial  = "quic.initial"
+	uTimer    = "periodic_ms"
+)
+
+var vocabEntries = []VocabEntry{
+	{Name: uDatagram, Kind: "unit", Level: levelRules, Doc: "each datagram the client sends, after preludes and any initial rewrite; dir out"},
+	{Name: uInitial, Kind: "unit", Level: levelInitialRules, Doc: "each client QUIC Initial, decrypted to its frames and sealed again; dir out"},
+	{Name: uTimer, Kind: "event", Level: levelRules, Doc: "a timer rule: fires every periodic_ms while the flow carried traffic within while_active_ms, and carries no unit"},
+
+	{Name: "flow_start", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "the flow's first unit"},
+	{Name: "client_hello", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "a datagram that may carry a ClientHello (§3.1)"},
+	{Name: "every_packets", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "every n-th unit, n drawn after each match"},
+	{Name: "after_idle_ms", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "the unit that resumes a flow idle this long"},
+	{Name: "nth", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial}, Doc: "units whose 1-based position among those QUIC wrote is in [lo, hi]"},
+	{Name: "carries", Kind: "predicate", Level: levelInitialRules, Units: []string{uInitial}, Doc: "client_hello: the Initial holds the ClientHello's complete 4-byte header at stream offset 0"},
+	{Name: "p", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer}, Doc: "the percent chance the rule fires; a failed draw passes the unit to the next rule"},
+
+	{Name: "inject", Kind: "action", Level: levelRules, Units: []string{uDatagram, uTimer}, Class: "client_only", Fit: "exact",
+		Bound: "units: count, at most 16 injected per tree; blocking: count × gap_ms, with the rest of the write's, at most 200 ms",
+		Doc:   "sends extra datagrams before or after the unit, built as a prelude's (§3.1); they skip framing"},
+	{Name: "duplicate", Kind: "action", Level: levelRules, Units: []string{uDatagram}, Class: "client_only", Fit: "exact",
+		Bound: "outputs: its two lists' outputs summed, at most 8 per unit",
+		Doc:   "sends the unit twice; branches holds a step list per output, the original first"},
+	{Name: "drop", Kind: "action", Level: levelRules, Units: []string{uDatagram}, Class: "client_only", Fit: "exact",
+		Bound: "outputs: 0", Doc: "sends nothing for this output; ends its list"},
+	{Name: "delay", Kind: "action", Level: levelRules, Units: []string{uDatagram}, Class: "client_only", Fit: "exact",
+		Bound: "blocking: ms, with the rest of the write's, at most 200 ms",
+		Doc:   "holds a unit a rule created, never one QUIC wrote"},
+	{Name: "choose", Kind: "action", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer}, Class: "client_only", Fit: "exact",
+		Bound: "its costliest choice", Doc: "runs one of 2–8 step lists, picked by weight; ends its list"},
+	{Name: "split", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
+		Bound: "growth: 5 bytes per CRYPTO frame beyond QUIC's, pieces − 1, and one more for an SNI cut; at most 32 bytes per tree",
+		Doc:   "cuts the CRYPTO data into pieces; frames already there count, and an at position adds a cut there"},
+	{Name: "reorder", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
+		Bound: "none", Doc: "keeps, reverses or shuffles the CRYPTO frames among their positions, or every frame"},
+	{Name: "insert", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
+		Bound: "growth: 1 byte per PING, at most 4 PINGs per tree", Doc: "inserts PING frames at random positions, the start or the end"},
+	{Name: "pad", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "trimmable",
+		Bound: "reserves the 32-byte growth cap; draws shrink to the room",
+		Doc:   "places PADDING before the first frame and between later ones; each draw belongs to the frame it precedes"},
+	{Name: "encode", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "trimmable",
+		Bound: "reserves the 32-byte growth cap; widths drop, latest frame first, to the room",
+		Doc:   "writes each CRYPTO frame's offset or length varint at a drawn width of 1, 2, 4 or 8 bytes"},
+
+	{Name: "tls.sni.middle", Kind: "position", Level: levelInitialRules, Units: []string{uInitial},
+		Doc: "inside the ClientHello's server_name, when this unit carries it; split.at takes it once"},
+
+	{Name: "random", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "random bytes; needs a size"},
+	{Name: "hex", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "fixed bytes; the size is theirs"},
+	{Name: "template", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer},
+		Doc: "random bytes with const, random, timestamp, tag and datagram-length fields; a tag needs the spec's key, and the server recognises the datagram"},
+	{Name: "quic_invalid_initial", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a long-header Initial with an unused version; needs a size or match_next"},
+	{Name: "dns_query", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a DNS query for 1–16 names; the size is its own"},
+	{Name: "stun_binding_request", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a 20-byte STUN Binding Request"},
+	{Name: "utp_syn", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "a 20-byte uTP SYN"},
+
+	{Name: "defs", Kind: "reuse", Level: levelRules,
+		Bound: "16 defs, 8 params each; an expansion counts toward its rule's caps and the 16 KiB spec size",
+		Doc:   "named step lists; a step {use, with} expands one at compile time, so clients receive the expansion; every def must be used"},
+}
+
+// VocabEntries lists the vocabulary entries at a client level, each with
+// the units it applies to at that level.
+func VocabEntries(level int) []VocabEntry {
+	var out []VocabEntry
+	for _, e := range vocabEntries {
+		if e.Level > level {
+			continue
+		}
+		var units []string
+		for _, u := range e.Units {
+			if unitLevel(u) <= level {
+				units = append(units, u)
+			}
+		}
+		e.Units = units
+		out = append(out, e)
+	}
+	return out
+}
+
+func unitLevel(u string) int {
+	for _, e := range vocabEntries {
+		if e.Name == u && (e.Kind == "unit" || e.Kind == "event") {
+			return e.Level
+		}
+	}
+	panic("vocab: no unit " + u)
+}
+
+// Vocab returns the rule grammar at a client level as a JSON Schema (draft
+// 2020-12) for a spec's rules and defs, with each entry's level, units,
+// class, fit and bound under "x-glamour", and the caps at the root (§17.3).
+// It describes specs as glamour writes them, a Spec marshalled or a
+// Program's CanonicalJSON, which leave out fields that are null or empty
+// strings. Compile is the final judge: the schema can't express every check,
+// such as a tree's growth or where delay may go, but every spec Compile
+// accepts at the level is valid under it, written either way.
+func Vocab(level int) ([]byte, error) {
+	if level < levelRules || level > LevelMax {
+		return nil, fmt.Errorf("glamour: vocab: rules are levels %d–%d in this build, not %d", levelRules, LevelMax, level)
+	}
+	b := &vocabBuilder{level: level, defs: obj{}}
+	b.build(false)
+	b.build(true)
+	rules := []any{ref("rule_" + uDatagram), ref("rule_" + uTimer)}
+	if level >= levelInitialRules {
+		rules = slices.Insert(rules, 1, any(ref("rule_"+uInitial)))
+	}
+	s := obj{
+		"$schema":     "https://json-schema.org/draft/2020-12/schema",
+		"title":       fmt.Sprintf("glamour rules, glamour_v1.%d", level),
+		"description": "A shaping spec's rules and defs, as glamour writes them: absent fields are left out, not null or empty. Other sections are checked by Compile.",
+		"type":        "object",
+		"required":    []string{"shaping", "rules"},
+		"properties": obj{
+			"shaping": obj{"const": 1},
+			"name":    obj{"type": "string"},
+			"key": obj{"type": "object", "required": []string{"kdf"}, "additionalProperties": false,
+				"description": "the key a template's tag field needs",
+				"properties":  obj{"kdf": obj{"enum": []string{"raw", "sha256-prefix", "hkdf-sha256"}}, "info": obj{"type": "string"}}},
+			"rules": obj{"type": "array", "minItems": 1, "maxItems": capRules, "items": obj{"oneOf": rules}},
+			"defs": obj{"type": "object", "maxProperties": capDefs, "propertyNames": nameSchema,
+				"additionalProperties": ref("def")},
+		},
+		"$defs": b.defs,
+		"x-glamour": obj{
+			"level":   level,
+			"entries": VocabEntries(level),
+			"caps": obj{
+				"rules": capRules, "steps_per_tree": capRuleSteps, "tree_depth": capRuleDepth,
+				"outputs_per_unit": capRuleOutputs, "injected_per_tree": capPreludePerTrigger,
+				"blocking_ms_per_write": capGapMS, "initial_growth_bytes": capInitialGrowth,
+				"pings_per_tree": capInitialPings, "defs": capDefs, "params_per_def": capDefParams,
+				"spec_bytes": capSpecBytes,
+			},
+		},
+	}
+	return json.MarshalIndent(s, "", "  ")
+}
+
+type obj = map[string]any
+
+func ref(name string) obj { return obj{"$ref": "#/$defs/" + name} }
+
+// nameSchema is validName: up to 32 of a-z, 0-9 and _, and not "messages".
+var nameSchema = obj{"type": "string", "pattern": "^[a-z0-9_]{1,32}$", "not": obj{"const": "messages"}}
+
+type vocabBuilder struct {
+	level int
+	defs  obj
+	def   bool // building a def's body, where params may stand for distributions
+}
+
+func (b *vocabBuilder) has(level int) bool { return b.level >= level }
+
+func (b *vocabBuilder) entry(name string) obj {
+	for _, e := range VocabEntries(b.level) {
+		if e.Name == name {
+			return obj{"name": e.Name, "kind": e.Kind, "level": e.Level, "units": e.Units, "class": e.Class, "fit": e.Fit, "bound": e.Bound}
+		}
+	}
+	panic("vocab: no entry " + name)
+}
+
+// suffix names the def-body variant of a $def.
+func (b *vocabBuilder) suffix() string {
+	if b.def {
+		return "_in_def"
+	}
+	return ""
+}
+
+func integer(lo, hi int64) obj { return obj{"type": "integer", "minimum": lo, "maximum": hi} }
+
+// dist is a distribution whose every value lies in [lo, hi] (dist.go). In
+// a def's body it may also be a param.
+func (b *vocabBuilder) dist(lo, hi int64, matchNext bool) obj {
+	name := fmt.Sprintf("dist_%d_%d", lo, hi)
+	if matchNext {
+		name += "_or_match_next"
+	}
+	name += b.suffix()
+	if _, ok := b.defs[name]; !ok {
+		b.defs[name] = distForms(integer(lo, hi), matchNext, b.def)
+	}
+	r := ref(name)
+	r["x-glamour-range"] = []int64{lo, hi}
+	return r
+}
+
+// anyDist is a def's param value: any distribution, whose range is checked
+// where the param stands.
+func anyDist() obj { return distForms(obj{"type": "integer"}, true, false) }
+
+func distForms(v obj, matchNext, param bool) obj {
+	resample := obj{"enum": []string{"per_packet", "per_flow"}}
+	forms := []any{
+		v,
+		obj{"type": "object", "required": []string{"uniform"}, "additionalProperties": false, "properties": obj{
+			"uniform":  obj{"type": "array", "prefixItems": []any{v, v}, "items": false, "minItems": 2},
+			"resample": resample}},
+		obj{"type": "object", "required": []string{"choice"}, "additionalProperties": false, "properties": obj{
+			"choice": obj{"type": "array", "minItems": 1, "maxItems": 32, "items": obj{
+				"type": "array", "prefixItems": []any{v, integer(1, 1<<20)}, "items": false, "minItems": 2}},
+			"resample": resample}},
+		obj{"type": "object", "required": []string{"normal"}, "additionalProperties": false, "properties": obj{
+			"normal": obj{"type": "object", "required": []string{"mean", "sd", "min", "max"}, "additionalProperties": false,
+				"properties": obj{"mean": obj{"type": "number"}, "sd": obj{"type": "number", "minimum": 0}, "min": v, "max": v}},
+			"resample": resample}},
+	}
+	if matchNext {
+		forms = append(forms, obj{"const": "match_next"})
+	}
+	if param {
+		forms = append(forms, ref("param"))
+	}
+	return obj{"oneOf": forms}
+}
+
+func props(required []string, p obj) obj {
+	o := obj{"type": "object", "additionalProperties": false, "properties": p}
+	if len(required) > 0 {
+		o["required"] = required
+	}
+	return o
+}
+
+// action is a step holding one action: an object with that action's key.
+func (b *vocabBuilder) action(name string, inner obj, extra obj) obj {
+	p := obj{name: inner}
+	for k, v := range extra {
+		p[k] = v
+	}
+	o := props([]string{name}, p)
+	o["x-glamour"] = b.entry(name)
+	return o
+}
+
+func (b *vocabBuilder) steps(list string) obj {
+	return obj{"type": "array", "maxItems": capRuleSteps, "items": ref("step_" + list + b.suffix())}
+}
+
+func (b *vocabBuilder) build(def bool) {
+	b.def = def
+	sfx := b.suffix()
+	d := b.defs
+	if !def {
+		d["param"] = props([]string{"param"}, obj{"param": nameSchema})
+		d["def"] = props([]string{"do"}, obj{
+			"params": obj{"type": "object", "maxProperties": capDefParams, "propertyNames": nameSchema, "additionalProperties": ref("dist")},
+			"do":     obj{"type": "array", "minItems": 1, "maxItems": capRuleSteps, "items": ref("step_any_in_def")},
+		})
+		d["use"] = props([]string{"use"}, obj{
+			"use":  nameSchema,
+			"with": obj{"type": "object", "maxProperties": capDefParams, "propertyNames": nameSchema, "additionalProperties": ref("dist")},
+		})
+		d["dist"] = anyDist()
+		d["span"] = obj{"oneOf": []any{integer(1, maxEveryPackets),
+			obj{"type": "array", "prefixItems": []any{integer(1, maxEveryPackets), integer(1, maxEveryPackets)}, "items": false, "minItems": 2}}}
+		b.content()
+		b.triggers()
+	}
+
+	d["inject"+sfx] = b.action("inject", props([]string{"content"}, obj{
+		"at":            obj{"enum": []string{"before", "after"}},
+		"count":         b.dist(0, capPreludePerTrigger, false),
+		"gap_ms":        b.dist(0, capGapMS, false),
+		"size":          b.dist(1, capWire, true),
+		"size_fallback": integer(1, capWire),
+		"content":       ref("content"),
+		"set": obj{"type": "array", "items": obj{"type": "object", "required": []string{"byte"}, "additionalProperties": false,
+			"anyOf":      []any{obj{"required": []string{"or"}}, obj{"required": []string{"and"}}, obj{"required": []string{"xor"}}},
+			"properties": obj{"byte": integer(0, capWire-1), "or": integer(0, 255), "and": integer(0, 255), "xor": integer(0, 255)}}},
+	}), nil)
+	empty := obj{"type": "object", "maxProperties": 0}
+	d["duplicate"+sfx] = b.action("duplicate", empty, obj{
+		"branches": obj{"type": "array", "maxItems": 2, "items": obj{"oneOf": []any{b.steps(uDatagram), obj{"type": "null"}}}}})
+	d["drop"+sfx] = b.action("drop", empty, nil)
+	d["delay"+sfx] = b.action("delay", props([]string{"ms"}, obj{"ms": b.dist(0, capGapMS, false)}), nil)
+	lists := []string{uDatagram, uTimer}
+	if b.has(levelInitialRules) {
+		lists = append(lists, uInitial)
+	}
+	if def {
+		lists = append(lists, "any")
+	}
+	for _, l := range lists {
+		d["choose_"+l+sfx] = b.action("choose", obj{"type": "array", "minItems": 2, "maxItems": capRuleOutputs,
+			"items": props([]string{"weight", "do"}, obj{"weight": integer(1, 1000), "do": b.steps(l)})}, nil)
+	}
+	if b.has(levelInitialRules) {
+		d["split"+sfx] = b.action("split", props([]string{"field", "pieces"}, obj{
+			"field":  obj{"const": "crypto"},
+			"pieces": b.dist(1, maxRulePieces, false),
+			"at":     obj{"type": "array", "maxItems": 1, "items": obj{"const": "tls.sni.middle", "x-glamour": b.entry("tls.sni.middle")}},
+		}), nil)
+		d["reorder"+sfx] = b.action("reorder", props([]string{"field", "order"}, obj{
+			"field": obj{"enum": []string{"crypto", "frames"}},
+			"order": obj{"enum": []string{"keep", "reverse", "shuffle"}},
+		}), nil)
+		d["insert"+sfx] = b.action("insert", props([]string{"frame"}, obj{
+			"frame": obj{"const": "ping"},
+			"count": b.dist(0, capInitialPings, false),
+			"at":    obj{"enum": []string{"random", "start", "end"}},
+		}), nil)
+		pad := props(nil, obj{"lead": b.dist(0, capInitialPad, false), "between": b.dist(0, capInitialPad, false)})
+		pad["minProperties"] = 1
+		d["pad"+sfx] = b.action("pad", pad, nil)
+		d["encode"+sfx] = b.action("encode", props([]string{"field", "width"}, obj{
+			"field": obj{"enum": []string{"crypto.offset", "crypto.length"}},
+			"width": b.dist(1, 8, false),
+		}), nil)
+	}
+
+	stepsOf := map[string][]string{
+		uDatagram: {"inject", "duplicate", "drop", "delay", "choose_" + uDatagram},
+		uTimer:    {"inject", "choose_" + uTimer},
+		uInitial:  {"split", "reorder", "insert", "pad", "encode", "choose_" + uInitial},
+	}
+	if def {
+		// A def's body has no unit of its own: it takes every action, and
+		// Compile checks each against the unit of the rule that uses it.
+		all := []string{"inject", "duplicate", "drop", "delay", "choose_any"}
+		if b.has(levelInitialRules) {
+			all = append(all, "split", "reorder", "insert", "pad", "encode")
+		}
+		stepsOf["any"] = all
+	}
+	for _, l := range lists {
+		var one []any
+		for _, a := range stepsOf[l] {
+			one = append(one, ref(a+sfx))
+		}
+		if !def {
+			one = append(one, ref("use"))
+		}
+		d["step_"+l+sfx] = obj{"oneOf": one}
+	}
+}
+
+func (b *vocabBuilder) content() {
+	field := props([]string{"kind"}, obj{
+		"name":   obj{"type": "string"},
+		"bytes":  integer(1, 8),
+		"bits":   integer(1, 64),
+		"le":     obj{"type": "boolean"},
+		"kind":   obj{"enum": []string{"const", "random", "timestamp", "tag", "length"}},
+		"value":  obj{"type": "integer", "minimum": 0},
+		"unit":   obj{"enum": []string{"us", "ms", "s"}},
+		"epoch":  obj{"enum": []string{"engine_start", "unix"}},
+		"of":     obj{"const": "datagram"},
+		"adjust": obj{"type": "integer"},
+	})
+	empty := obj{"type": "object", "maxProperties": 0}
+	kinds := obj{
+		"random":   empty,
+		"hex":      obj{"type": "string", "pattern": "^(0x)?([0-9a-fA-F]{2})+$"},
+		"template": obj{"type": "array", "minItems": 1, "items": field},
+		"quic_invalid_initial": props([]string{"version"}, obj{
+			"version":  obj{"oneOf": []any{obj{"enum": []string{"reserved_random", "draft_random"}}, obj{"type": "string", "pattern": "^0x[0-9a-fA-F]+$"}}},
+			"dcid_len": integer(0, 20),
+			"scid_len": integer(0, 20),
+		}),
+		"dns_query": props([]string{"names"}, obj{
+			"names": obj{"type": "array", "minItems": 1, "maxItems": 16, "items": obj{"type": "string"}},
+			"qtype": obj{"oneOf": []any{obj{"type": "string"}, integer(1, 65535)}},
+		}),
+		"stun_binding_request": empty,
+		"utp_syn":              empty,
+	}
+	var one []any
+	for _, e := range vocabEntries {
+		if e.Kind != "content" {
+			continue
+		}
+		o := props([]string{e.Name}, obj{e.Name: kinds[e.Name]})
+		o["x-glamour"] = b.entry(e.Name)
+		one = append(one, o)
+	}
+	b.defs["content"] = obj{"oneOf": one}
+}
+
+func (b *vocabBuilder) triggers() {
+	pred := func(name string, s obj) obj {
+		s["x-glamour"] = b.entry(name)
+		return s
+	}
+	p := pred("p", b.dist(0, 100, false))
+	out := obj{"const": "out"}
+	b.defs["on_"+uDatagram] = props([]string{"unit", "dir"}, obj{
+		"unit": obj{"const": uDatagram, "x-glamour": b.entry(uDatagram)},
+		"dir":  out,
+		"where": props(nil, obj{
+			"flow_start":    pred("flow_start", obj{"type": "boolean"}),
+			"client_hello":  pred("client_hello", obj{"type": "boolean"}),
+			"every_packets": pred("every_packets", b.dist(1, maxEveryPackets, false)),
+			"after_idle_ms": pred("after_idle_ms", b.dist(1, maxTriggerMS, false)),
+			"nth":           pred("nth", ref("span")),
+		}),
+		"p": p,
+	})
+	b.defs["on_"+uTimer] = props([]string{"periodic_ms", "while_active_ms"}, obj{
+		"periodic_ms":     pred(uTimer, b.dist(capMinPeriodicMS, maxTriggerMS, false)),
+		"while_active_ms": integer(1, capWhileActiveMS),
+		"p":               p,
+	})
+	if b.has(levelInitialRules) {
+		b.defs["on_"+uInitial] = props([]string{"unit", "dir"}, obj{
+			"unit": obj{"const": uInitial, "x-glamour": b.entry(uInitial)},
+			"dir":  out,
+			"where": props(nil, obj{
+				"carries": pred("carries", obj{"const": "client_hello"}),
+				"nth":     pred("nth", ref("span")),
+			}),
+			"p": p,
+		})
+	}
+	units := []string{uDatagram, uTimer}
+	if b.has(levelInitialRules) {
+		units = append(units, uInitial)
+	}
+	for _, u := range units {
+		b.defs["rule_"+u] = props([]string{"on", "do"}, obj{"on": ref("on_" + u), "do": obj{
+			"type": "array", "maxItems": capRuleSteps, "items": ref("step_" + u)}})
+	}
+}

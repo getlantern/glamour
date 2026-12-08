@@ -4,11 +4,13 @@
 //	glamour check   <spec.json | builtin:NAME>...  compile; non-zero exit on error
 //	glamour hash    <spec.json | builtin:NAME>   the bandit arm ID
 //	glamour list                                 built-in specs
+//	glamour vocab   [--level N]                  the rule grammar as a JSON Schema
 package main
 
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/getlantern/glamour"
@@ -24,6 +26,23 @@ func main() {
 		for _, n := range glamour.BuiltinNames() {
 			fmt.Println(n)
 		}
+	case "vocab":
+		level := glamour.LevelMax
+		switch {
+		case len(args) == 2 && args[0] == "--level":
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				usage()
+			}
+			level = n
+		case len(args) != 0:
+			usage()
+		}
+		b, err := glamour.Vocab(level)
+		if err != nil {
+			fail(err)
+		}
+		fmt.Println(string(b))
 	case "explain", "hash":
 		if len(args) != 1 {
 			usage()
@@ -86,7 +105,7 @@ func load(arg string, strict bool) (*glamour.Program, error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: glamour explain|check|hash <spec.json | builtin:NAME> | glamour list")
+	fmt.Fprintln(os.Stderr, "usage: glamour explain|check|hash <spec.json | builtin:NAME> | glamour list | glamour vocab [--level N]")
 	os.Exit(2)
 }
 

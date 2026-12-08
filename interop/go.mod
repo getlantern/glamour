@@ -9,6 +9,7 @@ require (
 	github.com/getlantern/warren v0.0.0-20261121195819-a3483b3f5284
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.7
 	github.com/sagernet/sing-quic v0.7.1-0.20260924092235-6a3a24d65b99
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 )
 
 require (
