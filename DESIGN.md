@@ -1883,8 +1883,8 @@ rules with the same JSON-pointer edits as everything else.
    template's const fields, all of hex) and its `set` edits; a bit drawn
    at random or set from the clock, the datagram's size or the key never
    counts. A stock-compatible framing (salamander, gecko) accepts any
-   datagram, so its server passes preludes to QUIC whatever the spec does,
-   and the compiler notes it.
+   datagram long enough for its header, so its server passes preludes to
+   QUIC whatever the spec does, and the compiler notes it.
    In v1, `quic.initial` rules can't be combined with framing, for
    the reasons `initial` can't (§3.4): framing already hides the Initial
    from the censor, and the server's normalizer runs only on the unframed
