@@ -301,45 +301,20 @@ func (f *flow) ruleInitial(out *Batch, pkt []byte) []byte {
 	if r == nil {
 		return pkt
 	}
-	items := s.items[:copy(s.items[:], s.frames[:o.nf])]
-	for i := range items {
-		l := &s.layout[i]
-		items[i].pad = l.pad
-		if items[i].kind == 0x06 {
-			items[i].ow, items[i].lw = l.ow, l.lw
-		}
-	}
-	s.reserved = 0
-	if items, ok = s.runList(r.do, items, f.rng, f.peer.seed); !ok {
+	s.reserved, s.neng = 0, 0
+	items, ok := s.runList(r.do, s.quicItems(o.nf), f.rng, f.peer.seed)
+	if !ok {
 		return pkt
 	}
-	// Widths give way before a decoy does, as in initial's plan; a decoy
-	// that doesn't fit even at minimal widths is left out, and fitWidths
-	// then starts again from the drawn widths, which are kept here.
-	var widths [capInitialFrames][2]uint8
-	for i := range items {
-		widths[i] = [2]uint8{items[i].ow, items[i].lw}
+	need := 0
+	if items, need, ok = s.fitItems(items, o.room); !ok && r.engine {
+		// §17.2 item 3: a tree with engine steps that doesn't fit drops
+		// its client_only steps and keeps the engine ones, with the values
+		// the full tree drew.
+		items, need, ok = s.fitItems(s.replayEngine(s.quicItems(o.nf)), o.room)
 	}
-	need, ok := fitWidths(items, o.room)
-	for !ok {
-		// Decoys are fillers: the latest goes first when the rest doesn't
-		// fit the room. Without one to drop, the Initial goes out as QUIC
-		// wrote it.
-		j := -1
-		for i := range items {
-			if items[i].decoy > 0 && (j < 0 || items[i].decoy > items[j].decoy) {
-				j = i
-			}
-		}
-		if j < 0 {
-			return pkt
-		}
-		items = append(items[:j], items[j+1:]...)
-		copy(widths[j:], widths[j+1:len(items)+1])
-		for i := range items {
-			items[i].ow, items[i].lw = widths[i][0], widths[i][1]
-		}
-		need, ok = fitWidths(items, o.room)
+	if !ok {
+		return pkt
 	}
 	for i := range items {
 		s.pads[i] = items[i].pad
@@ -350,6 +325,89 @@ func (f *flow) ruleInitial(out *Batch, pkt []byte) []byte {
 	}
 	b := out.claim()
 	return b[:copy(b, s.out[:n])]
+}
+
+// quicItems is the Initial's frames as QUIC wrote them, with their
+// PADDING and varint widths, in s.items.
+func (s *initialState) quicItems(nf int) []iframe {
+	items := s.items[:copy(s.items[:], s.frames[:nf])]
+	for i := range items {
+		l := &s.layout[i]
+		items[i].pad = l.pad
+		if items[i].kind == 0x06 {
+			items[i].ow, items[i].lw = l.ow, l.lw
+		}
+	}
+	return items
+}
+
+// fitItems fits items to the room. Widths give way before a decoy does, as
+// in initial's plan; a decoy that doesn't fit even at minimal widths is
+// left out, latest first, and fitWidths starts again from the drawn
+// widths, which are kept here. It fails when nothing is left to give.
+func (s *initialState) fitItems(items []iframe, room int) ([]iframe, int, bool) {
+	var widths [capInitialFrames][2]uint8
+	for i := range items {
+		widths[i] = [2]uint8{items[i].ow, items[i].lw}
+	}
+	need, ok := fitWidths(items, room)
+	for !ok {
+		j := -1
+		for i := range items {
+			if items[i].decoy > 0 && (j < 0 || items[i].decoy > items[j].decoy) {
+				j = i
+			}
+		}
+		if j < 0 {
+			return items, 0, false
+		}
+		items = append(items[:j], items[j+1:]...)
+		copy(widths[j:], widths[j+1:len(items)+1])
+		for i := range items {
+			items[i].ow, items[i].lw = widths[i][0], widths[i][1]
+		}
+		need, ok = fitWidths(items, room)
+	}
+	return items, need, true
+}
+
+// engineRec is what an engine step did in the full tree: a frame it
+// inserted and where, or a tamper's op and value.
+type engineRec struct {
+	fr  iframe // insert: the frame, its bytes in s.ack or s.decoy
+	at  uint8  // insert: the position
+	rnd uint64 // insert at random: the draw
+	op  uint8  // tamper
+	v   byte   // tamper
+	tam bool
+}
+
+// replayEngine applies the full tree's engine steps, as recorded, to the
+// Initial as QUIC wrote it: no client_only step and no new draw.
+func (s *initialState) replayEngine(items []iframe) []iframe {
+	s.reserved = 0
+	for _, e := range s.eng[:s.neng] {
+		if e.tam {
+			s.tamper(e.op, e.v)
+			continue
+		}
+		at := insertAt(e.at, items, e.rnd)
+		items = append(items, iframe{})
+		copy(items[at+1:], items[at:])
+		items[at] = e.fr
+	}
+	return items
+}
+
+func (s *initialState) tamper(op uint8, v byte) {
+	switch op {
+	case opSet:
+		s.reserved = v
+	case opOr:
+		s.reserved |= v
+	case opXor:
+		s.reserved ^= v
+	}
 }
 
 // runList applies a quic.initial step list to items, which live in
@@ -408,21 +466,24 @@ func (s *initialState) runList(l []step, items []iframe, r *prng, seed uint64) (
 				if len(items) == capInitialFrames {
 					return nil, false
 				}
-				at := insertAt(st.at, items, r)
+				var rnd uint64
+				if st.at == atRandom {
+					rnd = r.Uint64()
+				}
+				at := insertAt(st.at, items, rnd)
 				items = append(items, iframe{})
 				copy(items[at+1:], items[at:])
 				items[at] = fr
+				if st.frame != framePing {
+					s.eng[s.neng] = engineRec{fr: fr, at: st.at, rnd: rnd}
+					s.neng++
+				}
 			}
 		case sTamper:
 			v := byte(st.count.sample(r, seed))
-			switch st.order {
-			case opSet:
-				s.reserved = v
-			case opOr:
-				s.reserved |= v
-			case opXor:
-				s.reserved ^= v
-			}
+			s.tamper(st.order, v)
+			s.eng[s.neng] = engineRec{op: st.order, v: v, tam: true}
+			s.neng++
 		case sPad:
 			for j := range items {
 				switch {
@@ -456,13 +517,14 @@ func (s *initialState) runList(l []step, items []iframe, r *prng, seed uint64) (
 	return items, true
 }
 
-// insertAt is where an insert step puts a frame among items.
-func insertAt(where uint8, items []iframe, r *prng) int {
+// insertAt is where an insert step puts a frame among items; rnd is the
+// draw for a random position.
+func insertAt(where uint8, items []iframe, rnd uint64) int {
 	switch where {
 	case atStart:
 		return 0
 	case atRandom:
-		return int(r.Uint64() % uint64(len(items)+1))
+		return int(rnd % uint64(len(items)+1))
 	case atBeforeCrypto:
 		for j := range items {
 			if items[j].kind == 0x06 {

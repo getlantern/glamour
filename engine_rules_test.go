@@ -330,3 +330,48 @@ func TestEngineRulesDecoyBeforeWidths(t *testing.T) {
 		t.Fatalf("a %d-byte decoy: sent %v, widths %v", full+4, d, ws)
 	}
 }
+
+// §17.2 item 3: a tree with engine steps that doesn't fit drops its
+// client_only steps and keeps the engine ones, with the values the full
+// tree drew, rather than leave the Initial as QUIC wrote it.
+func TestEngineRulesFallback(t *testing.T) {
+	ch := testClientHello(1200)
+	spec := iniSpec(iniRule("", `[{"split":{"field":"crypto","pieces":3}},`+tamperStep+`,{"insert":{"frame":"ping","count":2}}]`))
+	// With room the full tree applies; without, only the tamper does.
+	roomy := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1400)
+	tight := buildInitial(t, quicVersion1, cryptoFrame(0, ch), 0)
+	if len(tight) <= capPaddedNoDF {
+		t.Fatalf("the tight Initial is %d bytes, so QUIC could grow it", len(tight))
+	}
+	shape := func(got []byte) (pieces, pings int, bits byte) {
+		for _, f := range openInitial(t, quicVersion1, got) {
+			switch f.kind {
+			case 0x06:
+				pieces++
+			case 0x01:
+				pings++
+			}
+		}
+		return pieces, pings, firstByte(t, quicVersion1, got) >> 2 & 3
+	}
+	for seed := byte(0); seed < 32; seed++ {
+		fp, fpings, full := shape(encodeOne(t, clientFlow(t, spec, seed), roomy))
+		tp, tpings, fell := shape(encodeOne(t, clientFlow(t, spec, seed), tight))
+		if fp != 3 || fpings != 2 || full == 0 {
+			t.Fatalf("seed %d: with room, %d pieces, %d PINGs, bits %d", seed, fp, fpings, full)
+		}
+		if tp != 1 || tpings != 0 {
+			t.Fatalf("seed %d: the fallback kept %d pieces and %d PINGs", seed, tp, tpings)
+		}
+		// The tamper is drawn after the split: the fallback reuses its value.
+		if fell != full {
+			t.Fatalf("seed %d: the fallback set bits %d, the full tree drew %d", seed, fell, full)
+		}
+	}
+	// Without engine steps there is no fallback: the Initial goes out as
+	// QUIC wrote it.
+	plain := iniSpec(iniRule("", `[{"split":{"field":"crypto","pieces":3}}]`))
+	if got := encodeOne(t, clientFlow(t, plain, 1), tight); !bytes.Equal(got, tight) {
+		t.Fatal("a client_only tree that doesn't fit changed the Initial")
+	}
+}

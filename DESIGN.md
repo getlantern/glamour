@@ -1853,9 +1853,11 @@ rules with the same JSON-pointer edits as everything else.
    from the flow's PRNG, then the tree applies as drawn or not at all,
    which keeps §3.4's rule against unplanned shapes. Fillers (`pad`,
    `encode`) trim to the room instead. For a tree with `engine` steps that
-   doesn't fit, the fallback drops its `client_only` cuts and inserts and
-   reuses every draw, so the `engine` steps keep the values the full tree
-   chose. A `choose` draws its branch first; each branch's draws follow.
+   doesn't fit, the fallback drops its `client_only` steps (cuts and
+   inserts, and `pad` and `encode`, which had already trimmed away) and
+   reuses every draw: it replays what the full tree's `engine` steps did,
+   frames and positions and tamper values, onto the Initial as QUIC wrote
+   it, so they keep the values the full tree chose. A `choose` draws its branch first; each branch's draws follow.
    Today's `initial` keeps its own draw order (§3.4).
 4. **Budgets.** Every unit a rule creates (`inject`, `duplicate`,
    `segment`) counts against §5's per-flow budget of 64 datagrams and

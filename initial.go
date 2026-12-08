@@ -473,6 +473,10 @@ func (p *Program) initialGrowth() int {
 // rule, allocate one.
 type initialState struct {
 	reserved byte // quic.initial rules: the reserved bits the tree's tamper steps set
+	// quic.initial rules: what the tree's engine steps did, for the
+	// fallback that keeps only them (§17.2 item 3).
+	eng  [capRuleSteps]engineRec
+	neng int
 
 	out     [capWire]byte
 	pt      [capWire]byte // the decrypted payload, which frames point into
