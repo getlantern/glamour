@@ -12,11 +12,12 @@ import (
 const maxRulePieces = capInitialGrowth/maxCryptoFrameHdr + 1
 
 // LevelMax is the highest client level this build compiles to.
-const LevelMax = levelInitialRules
+const LevelMax = levelEngineRules
 
 // VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
-// a timer event, a trigger predicate, an action, a symbolic position or an
-// inject content kind.
+// a timer event, a trigger predicate, an action, a frame insert adds, a
+// field tamper changes, a symbolic position, an inject content kind, or
+// defs.
 type VocabEntry struct {
 	Name string `json:"name"`
 	Kind string `json:"kind"`
@@ -25,9 +26,10 @@ type VocabEntry struct {
 	// Units are those the entry applies to; periodic_ms stands for a timer
 	// rule, which carries no unit.
 	Units []string `json:"units,omitempty"`
-	// Class is an action's: client_only for every action so far, as engine
-	// actions come in G2 (§17.8). Other kinds take the class of the action
-	// that uses them.
+	// Class is client_only (a stock QUIC stack accepts it) or engine (the
+	// server's normalizer undoes it, §17.4 item 7), for actions, insert's
+	// frames and tamper's fields. insert's class is its frame's, and other
+	// kinds take the class of the action that uses them.
 	Class string `json:"class,omitempty"`
 	// Fit is exact (the tree fails when it doesn't fit) or trimmable (its
 	// draws shrink to the room), for actions that grow a unit.
@@ -74,8 +76,16 @@ var vocabEntries = []VocabEntry{
 		Doc:   "cuts the CRYPTO data into pieces; frames already there count, and an at position adds a cut there"},
 	{Name: "reorder", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
 		Bound: "none", Doc: "keeps, reverses or shuffles the CRYPTO frames among their positions, or every frame"},
-	{Name: "insert", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
-		Bound: "growth: 1 byte per PING, at most 4 PINGs per tree", Doc: "inserts PING frames at random positions, the start or the end"},
+	{Name: "insert", Kind: "action", Level: levelInitialRules, Units: []string{uInitial},
+		Bound: "its frame's", Doc: "inserts a frame at a position; its class and fit are its frame's"},
+	{Name: "ping", Kind: "frame", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
+		Bound: "growth: 1 byte per PING, at most 4 PINGs per tree", Doc: "count PING frames, each at its own drawn position when random"},
+	{Name: "ack", Kind: "frame", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "exact",
+		Bound: "growth: 16 bytes; at most 1 per tree",
+		Doc:   "a fake ACK whose Largest Acknowledged, 65536 or more, no Initial packet number reaches, so the normalizer strips it"},
+	{Name: "crypto", Kind: "frame", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "trimmable",
+		Bound: "reserves the 32-byte growth cap and spends the Initial's PADDING; at most 2 per tree, left out latest first when the room is short",
+		Doc:   "a decoy CRYPTO frame at offset 8192 or more, past the ClientHello's end and other decoys, only in the Initial carrying the ClientHello's header; the normalizer strips it"},
 	{Name: "pad", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "trimmable",
 		Bound: "reserves the 32-byte growth cap; draws shrink to the room",
 		Doc:   "places PADDING before the first frame and between later ones; each draw belongs to the frame it precedes"},
@@ -83,8 +93,17 @@ var vocabEntries = []VocabEntry{
 		Bound: "reserves the 32-byte growth cap; widths drop, latest frame first, to the room",
 		Doc:   "writes each CRYPTO frame's offset or length varint at a drawn width of 1, 2, 4 or 8 bytes"},
 
+	{Name: "tamper", Kind: "action", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "exact",
+		Bound: "none", Doc: "sets, ORs or XORs a header field; its class is the field's"},
+	{Name: "header.reserved_bits", Kind: "field", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine",
+		Doc: "the long header's two reserved bits, which a real Initial sends as zero, so the normalizer clears them; tamper takes values 1–3"},
+
 	{Name: "tls.sni.middle", Kind: "position", Level: levelInitialRules, Units: []string{uInitial},
 		Doc: "inside the ClientHello's server_name, when this unit carries it; split.at takes it once"},
+	{Name: "before_crypto", Kind: "position", Level: levelEngineRules, Units: []string{uInitial},
+		Doc: "insert.at: before the first CRYPTO frame, or at the end without one; a decoy's default"},
+	{Name: "after_crypto", Kind: "position", Level: levelEngineRules, Units: []string{uInitial},
+		Doc: "insert.at: after the last CRYPTO frame, or at the end without one"},
 
 	{Name: "random", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "random bytes; needs a size"},
 	{Name: "hex", Kind: "content", Level: levelRules, Units: []string{uDatagram, uTimer}, Doc: "fixed bytes; the size is theirs"},
@@ -176,6 +195,7 @@ func Vocab(level int) ([]byte, error) {
 				"outputs_per_unit": capRuleOutputs, "injected_per_tree": capPreludePerTrigger,
 				"blocking_ms_per_write": capGapMS, "initial_growth_bytes": capInitialGrowth,
 				"pings_per_tree": capInitialPings, "defs": capDefs, "params_per_def": capDefParams,
+				"fake_acks_per_tree": 1, "decoys_per_tree": capInitialDecoys,
 				"spec_bytes": capSpecBytes,
 			},
 		},
@@ -375,11 +395,47 @@ func (b *vocabBuilder) build(def bool) {
 			"field": obj{"enum": []string{"crypto", "frames"}},
 			"order": obj{"enum": []string{"keep", "reverse", "shuffle"}},
 		}), nil)
-		d["insert"+sfx] = b.action("insert", props([]string{"frame"}, obj{
-			"frame": obj{"const": "ping"},
-			"count": b.dist(0, capInitialPings, false),
-			"at":    obj{"enum": []string{"random", "start", "end"}},
-		}), nil)
+		at := obj{"enum": []string{"random", "start", "end"}}
+		if b.has(levelEngineRules) {
+			at = obj{"enum": []string{"random", "start", "end", "before_crypto", "after_crypto"}}
+		}
+		frame := func(name string, required []string, p obj) obj {
+			p["frame"] = obj{"const": name}
+			p["at"] = at
+			o := props(append([]string{"frame"}, required...), p)
+			o["x-glamour"] = b.entry(name)
+			return o
+		}
+		forms := []any{frame("ping", nil, obj{"count": b.dist(0, capInitialPings, false)})}
+		if b.has(levelEngineRules) {
+			forms = append(forms,
+				frame("ack", []string{"largest"}, obj{
+					"largest": b.dist(fakeACKMin, 1<<30-1, false),
+					"ranges":  b.dist(0, 4, false),
+				}),
+				// A decoy's content is size and fill, or client_hello.
+				func() obj {
+					o := frame("crypto", []string{"offset"}, obj{
+						"offset":       b.dist(decoyOffsetMin, maxCryptoOffset-1, false),
+						"size":         b.dist(1, capDecoySize, false),
+						"fill":         obj{"enum": []string{"random", "zero"}},
+						"client_hello": props([]string{"sni"}, obj{"sni": obj{"type": "string"}}),
+					})
+					o["oneOf"] = []any{
+						obj{"required": []string{"size"}, "not": obj{"required": []string{"client_hello"}}},
+						obj{"required": []string{"client_hello"}, "not": obj{"anyOf": []any{obj{"required": []string{"size"}}, obj{"required": []string{"fill"}}}}},
+					}
+					return o
+				}())
+		}
+		d["insert"+sfx] = b.action("insert", obj{"oneOf": forms}, nil)
+		if b.has(levelEngineRules) {
+			d["tamper"+sfx] = b.action("tamper", props([]string{"field", "value"}, obj{
+				"field": obj{"const": "header.reserved_bits", "x-glamour": b.entry("header.reserved_bits")},
+				"op":    obj{"enum": []string{"set", "or", "xor"}},
+				"value": b.dist(1, 3, false),
+			}), nil)
+		}
 		pad := props(nil, obj{"lead": b.dist(0, capInitialPad, false), "between": b.dist(0, capInitialPad, false)})
 		pad["minProperties"] = 1
 		d["pad"+sfx] = b.action("pad", pad, nil)
@@ -394,12 +450,18 @@ func (b *vocabBuilder) build(def bool) {
 		uTimer:    {"inject", "choose_" + uTimer},
 		uInitial:  {"split", "reorder", "insert", "pad", "encode", "choose_" + uInitial},
 	}
+	if b.has(levelEngineRules) {
+		stepsOf[uInitial] = append(stepsOf[uInitial], "tamper")
+	}
 	if def {
 		// A def's body has no unit of its own: it takes every action, and
 		// Compile checks each against the unit of the rule that uses it.
 		all := []string{"inject", "duplicate", "drop", "delay", "choose_any"}
 		if b.has(levelInitialRules) {
 			all = append(all, "split", "reorder", "insert", "pad", "encode")
+		}
+		if b.has(levelEngineRules) {
+			all = append(all, "tamper")
 		}
 		stepsOf["any"] = all
 	}

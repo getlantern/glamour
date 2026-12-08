@@ -296,3 +296,62 @@ func dialRules(t *testing.T, prog *glamour.Program, srv net.Addr, v quic.Version
 	pc.rec.mu.Unlock()
 	return ws
 }
+
+// TestEngineRulesNeedNormalizer is TestInitialDecoyNeedsNormalizer for
+// quic.initial rules: a stock quic-go server closes the connection on each
+// engine form, and the same server behind glamour's inbound, which
+// normalizes Initials, completes every handshake.
+func TestEngineRulesNeedNormalizer(t *testing.T) {
+	rule := func(do string) *glamour.Program {
+		t.Helper()
+		p, err := glamour.CompileJSON([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":`+do+`}]}`), glamour.CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Class() != glamour.Engine || p.Level() != 4 {
+			t.Fatalf("%s: %v at level %d", do, p.Class(), p.Level())
+		}
+		return p
+	}
+	specs := map[string]*glamour.Program{
+		"fake ACK":      rule(`[{"insert":{"frame":"ack","largest":{"uniform":[65536,16777215]},"ranges":{"uniform":[0,2]}}}]`),
+		"decoy":         rule(`[{"insert":{"frame":"crypto","offset":{"uniform":[8192,12288]},"size":{"uniform":[1,8]}}}]`),
+		"reserved bits": rule(`[{"tamper":{"field":"header.reserved_bits","value":{"uniform":[1,3]}}}]`),
+		"all, with client_only steps": rule(`[{"insert":{"frame":"ack","largest":70000}},{"split":{"field":"crypto","pieces":2}},
+			{"insert":{"frame":"crypto","offset":9000,"size":4,"fill":"zero","at":"after_crypto"}},{"tamper":{"field":"header.reserved_bits","op":"xor","value":2}},
+			{"reorder":{"field":"frames","order":"shuffle"}}]`),
+	}
+	t.Run("stock server rejects", func(t *testing.T) {
+		stock := echoServer(t, udp(t))
+		for name, p := range specs {
+			for seed := byte(0); seed < 4; seed++ {
+				err := dialEcho(t, p, stock.Addr(), quic.Version1, seed, 2*time.Second)
+				if seed == 0 {
+					t.Logf("%s: %v", name, err)
+				}
+				if err == nil {
+					t.Fatalf("%s seed %d: a stock server accepted it; the rule wouldn't need to be engine class", name, seed)
+				}
+			}
+		}
+	})
+	t.Run("glamour inbound accepts", func(t *testing.T) {
+		for name, p := range specs {
+			gpc, err := p.WrapPacketConn(udp(t), glamour.Env{Role: glamour.RoleServer}, glamour.ServerLimits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := echoServer(t, gpc)
+			for _, v := range []quic.Version{quic.Version1, quic.Version2} {
+				for seed := byte(0); seed < 12; seed++ {
+					if err := dialEcho(t, p, srv.Addr(), v, seed, 10*time.Second); err != nil {
+						t.Fatalf("%s %v seed %d: %v", name, v, seed, err)
+					}
+				}
+			}
+			if n := gpc.Stats().InitialsNormalized.Load(); n < 24 {
+				t.Fatalf("%s: %d Initials normalized for 24 connections", name, n)
+			}
+		}
+	})
+}

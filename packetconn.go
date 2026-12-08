@@ -77,7 +77,7 @@ type PacketConn struct {
 	rbuf []byte
 	obuf []byte // original bytes of a datagram that may be forwarded
 	rsc  scratch
-	norm *initialState // for engine-class initial specs, allocated on the first Initial
+	norm *initialState // for specs with engine Initial operations, from initial or rules; allocated on the first Initial
 
 	replies replyLimiter
 	batches sync.Pool
@@ -384,7 +384,7 @@ func (c *PacketConn) readPassthrough(b []byte) (int, net.Addr, error) {
 		}
 		break
 	}
-	if in := c.codec.p.init; in != nil && in.engine && n > 0 && b[0]&0x80 != 0 {
+	if c.codec.p.normalizes() && n > 0 && b[0]&0x80 != 0 {
 		c.rmu.Lock()
 		if c.norm == nil {
 			c.norm = new(initialState)

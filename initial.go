@@ -323,43 +323,9 @@ func (c *initialCfg) compileEngine(s *InitialSpec, nextID func() int) (int, erro
 	for i := range s.Decoy {
 		ds := &s.Decoy[i]
 		what := fmt.Sprintf("initial.decoy[%d]", i)
-		off, err := compileDist(ds.Offset, what+".offset", nextID(), false)
+		dc, maxLen, err := compileDecoy(ds.Offset, ds.Size, ds.Fill, ds.ClientHello, what, nextID)
 		if err != nil {
 			return 0, err
-		}
-		dc := decoyCfg{offset: off}
-		maxLen := 0
-		if ds.ClientHello != nil {
-			if ds.Size != nil || ds.Fill != "" {
-				return 0, fmt.Errorf("%s: client_hello replaces size and fill", what)
-			}
-			if err := checkHostname(ds.ClientHello.SNI); err != nil {
-				return 0, fmt.Errorf("%s.client_hello.sni: %w", what, err)
-			}
-			dc.hello = decoyHello(ds.ClientHello.SNI)
-			maxLen = len(dc.hello)
-		} else {
-			if ds.Size == nil {
-				return 0, fmt.Errorf("%s: needs size or client_hello", what)
-			}
-			sz, err := compileDist(ds.Size, what+".size", nextID(), false)
-			if err != nil {
-				return 0, err
-			}
-			if sz.lo < 1 || sz.hi > capDecoySize {
-				return 0, fmt.Errorf("%s.size: values must be 1–%d", what, capDecoySize)
-			}
-			switch ds.Fill {
-			case "", "random":
-			case "zero":
-				dc.zero = true
-			default:
-				return 0, fmt.Errorf("%s.fill: unknown value %q", what, ds.Fill)
-			}
-			dc.size, maxLen = sz, int(sz.hi)
-		}
-		if off.lo < decoyOffsetMin || off.hi > int64(maxCryptoOffset-maxLen) {
-			return 0, fmt.Errorf("%s.offset: values must be %d or more, and offset plus content at most %d", what, decoyOffsetMin, maxCryptoOffset)
 		}
 		switch ds.At {
 		case "", "first":
@@ -373,6 +339,51 @@ func (c *initialCfg) compileEngine(s *InitialSpec, nextID func() int) (int, erro
 		grow += c.frameHdr + maxLen
 	}
 	return grow, nil
+}
+
+// compileDecoy compiles a decoy CRYPTO frame's offset and content, for
+// initial's decoy list and a rule's insert crypto. maxLen is its longest
+// content.
+func compileDecoy(offset, size *Dist, fill string, hello *DecoyHelloSpec, what string, nextID func() int) (decoyCfg, int, error) {
+	off, err := compileDist(offset, what+".offset", nextID(), false)
+	if err != nil {
+		return decoyCfg{}, 0, err
+	}
+	dc := decoyCfg{offset: off}
+	maxLen := 0
+	if hello != nil {
+		if size != nil || fill != "" {
+			return dc, 0, fmt.Errorf("%s: client_hello replaces size and fill", what)
+		}
+		if err := checkHostname(hello.SNI); err != nil {
+			return dc, 0, fmt.Errorf("%s.client_hello.sni: %w", what, err)
+		}
+		dc.hello = decoyHello(hello.SNI)
+		maxLen = len(dc.hello)
+	} else {
+		if size == nil {
+			return dc, 0, fmt.Errorf("%s: needs size or client_hello", what)
+		}
+		sz, err := compileDist(size, what+".size", nextID(), false)
+		if err != nil {
+			return dc, 0, err
+		}
+		if sz.lo < 1 || sz.hi > capDecoySize {
+			return dc, 0, fmt.Errorf("%s.size: values must be 1–%d", what, capDecoySize)
+		}
+		switch fill {
+		case "", "random":
+		case "zero":
+			dc.zero = true
+		default:
+			return dc, 0, fmt.Errorf("%s.fill: unknown value %q", what, fill)
+		}
+		dc.size, maxLen = sz, int(sz.hi)
+	}
+	if off.lo < decoyOffsetMin || off.hi > int64(maxCryptoOffset-maxLen) {
+		return dc, 0, fmt.Errorf("%s.offset: values must be %d or more, and offset plus content at most %d", what, decoyOffsetMin, maxCryptoOffset)
+	}
+	return dc, maxLen, nil
 }
 
 // compileWidth compiles a varint width distribution: values 1–8 bytes,
@@ -461,6 +472,12 @@ func (p *Program) initialGrowth() int {
 // Only flows whose spec rewrites Initials, by initial or by a quic.initial
 // rule, allocate one.
 type initialState struct {
+	reserved byte // quic.initial rules: the reserved bits the tree's tamper steps set
+	// quic.initial rules: what the tree's engine steps did, for the
+	// fallback that keeps only them (§17.2 item 3).
+	eng  [capRuleSteps]engineRec
+	neng int
+
 	out     [capWire]byte
 	pt      [capWire]byte // the decrypted payload, which frames point into
 	np      [capWire]byte // the rebuilt payload
@@ -496,6 +513,7 @@ type iframe struct {
 	data   []byte
 	ow, lw uint8 // CRYPTO: Offset and Length varint widths; 0 is minimal
 	pad    int   // quic.initial rules: the PADDING before it
+	decoy  int8  // quic.initial rules: 1 + the decoy buffer it uses, or 0 for no decoy
 }
 
 // rewriteInitial returns pkt with its leading client Initial packet
@@ -1035,7 +1053,7 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 	clear(s.pads[:])
 	items := s.items[:0]
 	if c.ackLargest != nil {
-		items = append(items, s.fakeACK(c, r, seed))
+		items = append(items, s.fakeACK(c.ackLargest, c.ackRanges, r, seed))
 	}
 	crypto := s.crypto[:0]
 	for _, fr := range frames {
@@ -1057,19 +1075,8 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 		if !first {
 			break
 		}
-		d := s.decoyFrame(i, &c.decoys[i], r, seed)
-		d.off = max(d.off, end)
-		// No QUIC stack sends overlapping CRYPTO data, so a decoy that
-		// lands on an earlier one moves past it.
-		for moved := true; moved; {
-			moved = false
-			for _, p := range placed {
-				if d.off < p[1] && p[0] < d.off+len(d.data) {
-					d.off, moved = p[1], true
-				}
-			}
-		}
-		if d.off+len(d.data) > maxCryptoOffset {
+		d, ok := placeDecoy(s.decoyFrame(i, &c.decoys[i], r, seed), end, placed)
+		if !ok {
 			continue
 		}
 		placed = append(placed, [2]int{d.off, d.off + len(d.data)})
@@ -1146,15 +1153,32 @@ func (s *initialState) plan(c *initialCfg, frames []iframe, r *prng, seed uint64
 	return items, true
 }
 
+// placeDecoy moves a decoy past the ClientHello's end and past the decoys
+// already placed, since no QUIC stack sends overlapping CRYPTO data. It
+// reports false when the decoy then runs past the crypto stream's cap, so
+// it is left out.
+func placeDecoy(d iframe, end int, placed [][2]int) (iframe, bool) {
+	d.off = max(d.off, end)
+	for moved := true; moved; {
+		moved = false
+		for _, p := range placed {
+			if d.off < p[1] && p[0] < d.off+len(d.data) {
+				d.off, moved = p[1], true
+			}
+		}
+	}
+	return d, d.off+len(d.data) <= maxCryptoOffset
+}
+
 // fakeACK builds an ACK frame for packets the server never sent: Largest
 // Acknowledged at least fakeACKMin, then small ranges below it.
-func (s *initialState) fakeACK(c *initialCfg, r *prng, seed uint64) iframe {
+func (s *initialState) fakeACK(largest, ranges *dist, r *prng, seed uint64) iframe {
 	b := append(s.ack[:0], 0x02)
-	b = appendVarint(b, int(c.ackLargest.sample(r, seed)))
+	b = appendVarint(b, int(largest.sample(r, seed)))
 	b = append(b, 0) // ACK Delay
 	n := 0
-	if c.ackRanges != nil {
-		n = int(c.ackRanges.sample(r, seed))
+	if ranges != nil {
+		n = int(ranges.sample(r, seed))
 	}
 	b = append(b, byte(n))             // ACK Range Count
 	b = append(b, byte(r.Uint64()%32)) // First ACK Range

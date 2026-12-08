@@ -67,6 +67,7 @@ var vocabSeeds = []string{
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"use":"j"}]}]}`,
 	`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"inject":{"size":4,"content":{"hex":"0xdeadbeef"}}},
 	  {"inject":{"content":{"template":[{"name":"a","bytes":4,"kind":"random"}]}}}]}]}`,
+	`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"}},"do":[{"insert":{"frame":"ack","largest":{"uniform":[65536,16777215]},"ranges":{"uniform":[0,2]},"at":"start"}},{"insert":{"frame":"crypto","offset":{"uniform":[8192,12288]},"size":{"uniform":[1,8]},"fill":"zero","at":"before_crypto"}},{"insert":{"frame":"crypto","offset":9000,"client_hello":{"sni":"allowed.example"},"at":"after_crypto"}},{"tamper":{"field":"header.reserved_bits","op":"xor","value":{"uniform":[1,3]}}},{"split":{"field":"crypto","pieces":2}}]}]}`,
 	`{"shaping":1,"name":"with-framing","framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,
 }
