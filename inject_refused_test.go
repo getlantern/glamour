@@ -45,23 +45,23 @@ func TestInjectsRefusedByFraming(t *testing.T) {
 		name, base, prelude, rules, want string
 	}{
 		// The fuzzer's case: a length-only framing parses a STUN request.
-		{"length-only framing", "", "", "", "can't tell this stun_binding_request content"},
+		{"length-only framing", "", "", "", "can't prove the server refuses this stun_binding_request content"},
 		// webrtc-dtls's header starts with the const content type 23.
-		{"random against a const header", "webrtc-dtls", random(`{"uniform":[20,60]}`, ""), "", "can't tell this random content"},
+		{"random against a const header", "webrtc-dtls", random(`{"uniform":[20,60]}`, ""), "", "can't prove the server refuses this random content"},
 		{"STUN against a const header", "webrtc-dtls", `[{"when":"flow_start","content":{"stun_binding_request":{}}}]`, "", ""},
 		{"a set edit contradicting it", "webrtc-dtls", random(`{"uniform":[20,60]}`, `,"set":[{"byte":0,"and":0}]`), "", ""},
 		{"shorter than the header", "webrtc-dtls", random(`{"uniform":[1,12]}`, ""), "", ""},
 		// A per-flow size is fixed within a flow but not across them: a
 		// length byte that equals 23 in some flow can't be proven otherwise.
 		{"a per-flow length", "webrtc-dtls", `[{"when":"flow_start","size":{"uniform":[20,60],"resample":"per_flow"},
-			"content":{"template":[{"name":"l","bytes":1,"kind":"length","of":"datagram"}]}}]`, "", "can't tell this template content"},
+			"content":{"template":[{"name":"l","bytes":1,"kind":"length","of":"datagram"}]}}]`, "", "can't prove the server refuses this template content"},
 		{"a rule's random inject", "webrtc-dtls", "", inject(""), "a rule's inject"},
 		{"a rule's inject it contradicts", "webrtc-dtls", "", inject(`,"set":[{"byte":0,"or":255}]`), ""},
 		// utp-bt's first byte holds the message type (data 0, state 2,
 		// syn 4) over a const version of 1; these headers match its other
 		// const fields (ext 0, wnd 1 MiB), so only the type can refuse them.
 		{"no message has the type", "utp-bt", `[{"when":"flow_start","content":{"hex":"f1000000000000000000000000100000000000000000"}}]`, "", ""},
-		{"a data message's type", "utp-bt", `[{"when":"flow_start","content":{"hex":"01000000000000000000000000100000000000000000"}}]`, "", "can't tell this hex content"},
+		{"a data message's type", "utp-bt", `[{"when":"flow_start","content":{"hex":"01000000000000000000000000100000000000000000"}}]`, "", "can't prove the server refuses this hex content"},
 		// A tag refuses every datagram it didn't sign.
 		{"a tagged framing", "h3-tagged", random(`{"uniform":[20,60]}`, ""), "", ""},
 		// Only glamour's server parses an engine framing; a stock one runs
@@ -142,7 +142,7 @@ func TestInjectsRefusedOnlyByFixedBits(t *testing.T) {
 			"content":{"template":[{"name":"t","bytes":4,"kind":"tag"},{"name":"c","bytes":4,"kind":"const","value":7}]}}],` + constHdr + `}`,
 	} {
 		_, err := CompileJSON([]byte(js), CompileOptions{})
-		if err == nil || !strings.Contains(err.Error(), "can't tell this") {
+		if err == nil || !strings.Contains(err.Error(), "can't prove the server refuses this") {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}

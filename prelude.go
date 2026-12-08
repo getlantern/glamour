@@ -595,7 +595,7 @@ func (p *Program) checkInjectsRefused() error {
 	if p.class == StockCompatible {
 		// The stock framing (salamander, gecko) takes any long enough
 		// datagram, so its server, stock or glamour, passes these to QUIC.
-		p.notes = append(p.notes, "a stock-compatible framing can't tell preludes and injects from framed data, so its server passes them to QUIC as scrambled junk, which a QUIC stack drops or, under salamander, may answer with Version Negotiation when one reads as a long header of 1200 bytes or more")
+		p.notes = append(p.notes, "a stock-compatible framing can't tell preludes and injects from framed data, so its server passes any long enough for its header to QUIC as scrambled junk, which a QUIC stack drops or, under salamander, may answer with Version Negotiation when one reads as a long header of 1200 bytes or more")
 		return nil
 	}
 	if p.class != Engine {
@@ -618,9 +618,9 @@ func (p *Program) checkInjectsRefused() error {
 			return nil
 		}
 		if p.wireTagged() {
-			return fmt.Errorf("%s: its tag sits where the framing's does, so the framing's tag accepts it and the server would pass it to QUIC; move or resize one of the tags, or add a const header field this content contradicts", what)
+			return fmt.Errorf("%s: its tag sits where the framing's does, so the framing's tag accepts it, and the compiler can't prove the server refuses it rather than pass it to QUIC; move or resize one of the tags, or add a const header field this content contradicts", what)
 		}
-		return fmt.Errorf("%s: the server can't tell this %s content from framed data, so it would pass it to QUIC; give the framing a tag field, or a const header field this content contradicts", what, contentNames[pr.content])
+		return fmt.Errorf("%s: the compiler can't prove the server refuses this %s content as framed data rather than pass it to QUIC; give the framing a tag field, or a const header field this content contradicts", what, contentNames[pr.content])
 	}
 	for i, pr := range p.preludes {
 		if err := check(pr, fmt.Sprintf("prelude[%d]", i)); err != nil {

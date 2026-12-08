@@ -1879,14 +1879,15 @@ rules with the same JSON-pointer edits as everything else.
    key, would verify), or the datagram is
    shorter than its header, or a bit the content fixes contradicts a const
    bit of the wire header or leaves its message field at a value no
-   message has. Otherwise the spec is refused, since QUIC would get the
-   junk and might answer it with Version Negotiation. A content kind's
+   message has. Otherwise the spec is refused: the compiler can't rule out
+   QUIC getting the junk and answering it with Version Negotiation. The
+   proof is conservative, so a spec it refuses may in fact be safe. A content kind's
    fixed bits come from its layout (STUN's type and magic cookie, a
    template's const fields, all of hex) and its `set` edits; a bit drawn
    at random or set from the clock, the datagram's size or the key never
    counts. A stock-compatible framing (salamander, gecko) accepts any
-   datagram long enough for its header, so its server passes preludes to
-   QUIC whatever the spec does, and the compiler notes it.
+   datagram long enough for its header, so its server passes such preludes
+   to QUIC whatever the spec does, and the compiler notes it.
    In v1, `quic.initial` rules can't be combined with framing, for
    the reasons `initial` can't (§3.4): framing already hides the Initial
    from the censor, and the server's normalizer runs only on the unframed
