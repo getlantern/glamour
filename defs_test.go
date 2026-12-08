@@ -308,15 +308,23 @@ func TestDefsBudgetIsExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, w := range []map[string]Dist{nil, {"n": {Choice: [][2]int64{{1, 1}, {300, 2}}}}} {
-		got, _ := json.Marshal((&expander{}).substitute(d, w))
+		got, _ := jsonSize((&expander{}).substitute(d, w))
 		want := sz.body
 		for k, v := range w {
-			b, _ := json.Marshal(v)
-			want += sz.refs[k] * (len(b) - sz.dflt[k])
+			n, _ := jsonSize(v)
+			want += sz.refs[k] * (n - sz.dflt[k])
 		}
-		if len(got) != want {
-			t.Fatalf("with %v: sized %d, expands to %d bytes", w, want, len(got))
+		if got != want {
+			t.Fatalf("with %v: sized %d, expands to %d bytes", w, want, got)
 		}
+	}
+	// Sizes are canonical JSON's, which doesn't escape HTML: a template
+	// field named with 3,000 <s takes 3,000 bytes, not 18,000.
+	lt := strings.Repeat("<", 3000)
+	compileSpec(t, `{"shaping":1,"defs":{"d":{"do":[{"inject":{"size":40,"content":{"template":[{"name":"`+lt+`","bytes":4,"kind":"random"}]}}}]}},
+	  "rules":[{"on":{`+dgOut+`},"do":[{"use":"d"}]}]}`)
+	if n, _ := jsonSize(lt); n != len(lt)+2 {
+		t.Fatalf("jsonSize escapes: %d", n)
 	}
 }
 

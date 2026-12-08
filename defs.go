@@ -1,7 +1,6 @@
 package glamour
 
 import (
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
@@ -267,11 +266,11 @@ func (e *expander) list(ss []StepSpec, path, xpath string, n *int) ([]StepSpec, 
 		sz := e.sizes[st.Use]
 		add := sz.body
 		for _, k := range sortedKeys(st.With) {
-			b, err := json.Marshal(st.With[k])
+			n, err := jsonSize(st.With[k])
 			if err != nil {
 				return nil, fmt.Errorf("%s.with.%s: %w", at, k, err)
 			}
-			add += sz.refs[k] * (len(b) - sz.dflt[k])
+			add += sz.refs[k] * (n - sz.dflt[k])
 		}
 		if e.bytes += add; e.bytes > capSpecBytes {
 			return nil, fmt.Errorf("%s: use %q: %w", at, st.Use, errExpandCap)
@@ -309,7 +308,7 @@ func (e *expander) substitute(d DefSpec, with map[string]Dist) []StepSpec {
 	return out
 }
 
-// defSize is a def's size in canonical JSON: its body with every param at
+// defSize is a def's size in canonical JSON (jsonSize): its body with every param at
 // its default, and how often each param appears, so a use's size is known
 // before it is expanded.
 type defSize struct {
@@ -320,29 +319,26 @@ type defSize struct {
 
 func sizeDef(d DefSpec) (defSize, error) {
 	sz := defSize{refs: map[string]int{}, dflt: map[string]int{}}
-	b, err := json.Marshal(d.Do)
-	if err != nil {
+	var err error
+	if sz.body, err = jsonSize(d.Do); err != nil {
 		return sz, err
 	}
-	sz.body = len(b)
 	for k, v := range d.Params {
-		dv, err := json.Marshal(v)
-		if err != nil {
+		if sz.dflt[k], err = jsonSize(v); err != nil {
 			return sz, err
 		}
-		sz.dflt[k] = len(dv)
 	}
 	// The marshalled body holds placeholders: count each default instead.
 	err = walkDists(reflect.ValueOf(d.Do), "", func(_ string, x *Dist) error {
 		if x.Param == "" {
 			return nil
 		}
-		ph, err := json.Marshal(Dist{Param: x.Param})
+		ph, err := jsonSize(Dist{Param: x.Param})
 		if err != nil {
 			return err
 		}
 		sz.refs[x.Param]++
-		sz.body += sz.dflt[x.Param] - len(ph)
+		sz.body += sz.dflt[x.Param] - ph
 		return nil
 	})
 	return sz, err

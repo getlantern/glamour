@@ -35,3 +35,16 @@ func canonicalJSON(s *Spec) ([]byte, error) {
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
+
+// jsonSize is how many bytes v takes in canonical JSON: it is encoded as
+// canonicalJSON encodes, without HTML escaping. Key order doesn't change
+// the size.
+func jsonSize(v any) (int, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return 0, err
+	}
+	return buf.Len() - 1, nil // Encode ends with a newline
+}
