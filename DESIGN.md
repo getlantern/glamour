@@ -1989,7 +1989,27 @@ That makes growth safe:
   CircumVolve's mutation and crossover work over that schema, so a new
   action becomes searchable as soon as clients at its level exist, with no
   change to CircumVolve. lantern-cloud validates specs against the same
-  output.
+  output. It is JSON Schema draft 2020-12 for a spec's `rules` and `defs`
+  (`glamour.Vocab`). Each entry carries an `x-glamour` annotation with its
+  kind, level, units, class, fit and bound, and the root lists every entry
+  and cap. A range is the one a value can take and still compile: `split`
+  takes 1–8 pieces, but the schema says 1–7, since seven extra frame
+  headers alone pass the 32-byte growth cap. The schema describes specs as
+  glamour writes them (a marshalled `Spec`, or `CanonicalJSON`), which
+  leave out fields that are null, zero, false or empty, so a validator checks
+  a spec after `Parse` and `json.Marshal`, never the bytes as submitted.
+  Its annotations are the keywords `x-glamour` and `x-glamour-range`,
+  which a strict validator such as Ajv must be told of. Compile stays the
+  judge: a schema can't express a tree's growth or where `delay` may go,
+  but every spec Compile accepts at a level is valid under that level's
+  schema and invalid under the level below, which a fuzz target checks
+  against an independent validator. The schema is written beside the
+  compiler rather than generated from it, so tests hold them together:
+  every field of every rule type is in the schema and no other, each
+  range compiles at its ends and fails past them, and each entry's
+  example compiles on exactly the units the entry lists, at its level.
+  A def is checked where a rule uses it, so a def no rule uses is
+  refused.
 - **Declared layers.** A protocol glamour runs on both ends, a framing
   in the §3.2 sense, can be declared in a spec in the format language
   (lengths, counts, typed fields, lists, as Proteus's formats do) and

@@ -484,11 +484,10 @@ func (p *Program) compile(s *Spec) error {
 // compileExpanded expands the spec's defs, then compiles and hashes the
 // result, so a spec and its expansion are one program with one hash.
 func (p *Program) compileExpanded(s *Spec) error {
-	e, notes, spans, err := expandDefs(s)
+	e, spans, err := expandDefs(s)
 	if err != nil {
 		return err
 	}
-	p.notes = append(p.notes, notes...)
 	p.spans = spans
 	return p.compile(e)
 }

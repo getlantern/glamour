@@ -96,10 +96,14 @@ func TestDefsLeaveSpecAlone(t *testing.T) {
 	}
 }
 
-func TestDefsNotes(t *testing.T) {
-	p := compileSpec(t, `{"shaping":1,"defs":{"spare":{"do":[{"drop":{}}]}},"rules":[{"on":{`+dgOut+`},"do":[]}]}`)
-	if n := p.Notes(); len(n) != 1 || n[0] != "defs.spare is never used" {
-		t.Fatalf("notes %q", n)
+// A def is checked where a rule uses it, so one no rule uses is refused
+// rather than carried unchecked, however wrong its steps.
+func TestDefsUnused(t *testing.T) {
+	for _, do := range []string{`[{"drop":{}}]`, `[{"split":{"field":"bogus","pieces":0}}]`} {
+		_, err := CompileJSON([]byte(`{"shaping":1,"defs":{"spare":{"do":`+do+`}},"rules":[{"on":{`+dgOut+`},"do":[]}]}`), CompileOptions{})
+		if err == nil || !strings.Contains(err.Error(), "defs.spare: no rule uses it") {
+			t.Fatalf("%s: got %v", do, err)
+		}
 	}
 }
 
@@ -121,28 +125,29 @@ func TestDefsReject(t *testing.T) {
 	half := strings.Repeat(`{"reorder":{"field":"frames","order":"keep"}},`, capRuleSteps/2-1)
 	half = `{"do":[` + half + `{"reorder":{"field":"frames","order":"keep"}}]}`
 	cases := map[string]struct{ spec, want string }{
-		"too many defs":       {spec(strings.Join(many, ","), `[]`), "over the cap of 16"},
-		"bad name":            {spec(`"`+strings.Repeat("a", 33)+`":`+ping, `[]`), "a name is up to 32"},
-		"bad param name":      {spec(`"d":{"params":{"`+strings.Repeat("n", 33)+`":1},"do":[{"insert":{"frame":"ping","count":{"param":"`+strings.Repeat("n", 33)+`"}}}]}`, `[{"use":"d"}]`), "a name is up to 32"},
-		"too many params":     {spec(`"d":{"params":{`+strings.Join(params, ",")+`},"do":[`+strings.Join(uses, ",")+`]}`, `[{"use":"d"}]`), "over the cap of 8"},
-		"default is a param":  {spec(`"d":{"params":{"n":{"param":"m"}},"do":[{"insert":{"frame":"ping","count":{"param":"n"}}}]}`, `[{"use":"d"}]`), "not a param"},
-		"empty def":           {spec(`"d":{"do":[]}`, `[{"use":"d"}]`), "at least one step"},
-		"def uses a def":      {spec(`"a":`+ping+`,"b":{"do":[{"use":"a"}]}`, `[{"use":"b"}]`), "defs.b.do[0]: a def can't use"},
-		"def uses in choose":  {spec(`"a":`+ping+`,"b":{"do":[{"choose":[{"weight":1,"do":[{"use":"a"}]}]}]}`, `[{"use":"b"}]`), "can't use another def"},
-		"long def":            {spec(`"d":{"do":`+long+`}`, `[{"use":"d"}]`), "33 steps, over the cap of 32"},
-		"undeclared param":    {spec(`"d":{"do":[{"insert":{"frame":"ping","count":{"param":"n"}}}]}`, `[{"use":"d"}]`), `param "n" isn't declared`},
-		"unused param":        {spec(`"d":{"params":{"n":1},"do":[{"insert":{"frame":"ping"}}]}`, `[{"use":"d"}]`), "params.n: declared but never used"},
-		"no such def":         {spec(`"d":`+ping, `[{"use":"e"}]`), `use "e": no such def`},
-		"no such param":       {spec(`"d":`+ping, `[{"use":"d","with":{"n":1}}]`), `with.n: def "d" has no such param`},
-		"with a param":        {spec(`"d":{"params":{"n":1},"do":[{"insert":{"frame":"ping","count":{"param":"n"}}}]}`, `[{"use":"d","with":{"n":{"param":"n"}}}]`), "with.n: a value is a distribution"},
-		"use plus an action":  {spec(`"d":`+ping, `[{"use":"d","drop":{}}]`), "a use step takes only with"},
-		"with without use":    {spec(`"d":`+ping, `[{"insert":{"frame":"ping"},"with":{"n":1}}]`), "with needs use"},
-		"expands past cap":    {spec(`"d":`+half, `[{"use":"d"},{"use":"d"},{"use":"d"}]`), `rules[0].do[2]: use "d" expands past the cap of 32`},
-		"param in a rule":     {`{"shaping":1,` + rule(`[{"insert":{"frame":"ping","count":{"param":"n"}}}]`) + `}`, `rules[0].do[0].insert.count: param "n" is outside a def`},
-		"param in a prelude":  {`{"shaping":1,"prelude":[{"when":"flow_start","size":{"param":"n"},"content":{"random":{}}}]}`, `prelude[0].size: param "n" is outside a def`},
-		"param with resample": {spec(`"d":{"params":{"n":1},"do":[{"insert":{"frame":"ping","count":{"param":"n","resample":"per_flow"}}}]}`, `[{"use":"d"}]`), "a param stands alone"},
-		"param without name":  {spec(`"d":{"do":[{"insert":{"frame":"ping","count":{"param":""}}}]}`, `[{"use":"d"}]`), "param needs a name"},
-		"bad expansion":       {spec(`"d":`+ping, `[{"use":"d"},{"use":"d"},{"use":"d"},{"use":"d"},{"use":"d"}]`), "PINGs"},
+		"too many defs":          {spec(strings.Join(many, ","), `[]`), "over the cap of 16"},
+		"bad name":               {spec(`"`+strings.Repeat("a", 33)+`":`+ping, `[]`), "a name is up to 32"},
+		"bad param name":         {spec(`"d":{"params":{"`+strings.Repeat("n", 33)+`":1},"do":[{"insert":{"frame":"ping","count":{"param":"`+strings.Repeat("n", 33)+`"}}}]}`, `[{"use":"d"}]`), "a name is up to 32"},
+		"too many params":        {spec(`"d":{"params":{`+strings.Join(params, ",")+`},"do":[`+strings.Join(uses, ",")+`]}`, `[{"use":"d"}]`), "over the cap of 8"},
+		"default is a param":     {spec(`"d":{"params":{"n":{"param":"m"}},"do":[{"insert":{"frame":"ping","count":{"param":"n"}}}]}`, `[{"use":"d"}]`), "not a param"},
+		"empty def":              {spec(`"d":{"do":[]}`, `[{"use":"d"}]`), "at least one step"},
+		"def uses a def":         {spec(`"a":`+ping+`,"b":{"do":[{"use":"a"}]}`, `[{"use":"b"}]`), "defs.b.do[0]: a def can't use"},
+		"def uses in choose":     {spec(`"a":`+ping+`,"b":{"do":[{"choose":[{"weight":1,"do":[{"use":"a"}]}]}]}`, `[{"use":"b"}]`), "can't use another def"},
+		"long def":               {spec(`"d":{"do":`+long+`}`, `[{"use":"d"}]`), "33 steps, over the cap of 32"},
+		"undeclared param":       {spec(`"d":{"do":[{"insert":{"frame":"ping","count":{"param":"n"}}}]}`, `[{"use":"d"}]`), `param "n" isn't declared`},
+		"unused param":           {spec(`"d":{"params":{"n":1},"do":[{"insert":{"frame":"ping"}}]}`, `[{"use":"d"}]`), "params.n: declared but never used"},
+		"no such def":            {spec(`"d":`+ping, `[{"use":"e"}]`), `use "e": no such def`},
+		"no such param":          {spec(`"d":`+ping, `[{"use":"d","with":{"n":1}}]`), `with.n: def "d" has no such param`},
+		"with a param":           {spec(`"d":{"params":{"n":1},"do":[{"insert":{"frame":"ping","count":{"param":"n"}}}]}`, `[{"use":"d","with":{"n":{"param":"n"}}}]`), "with.n: a value is a distribution"},
+		"use plus an action":     {spec(`"d":`+ping, `[{"use":"d","drop":{}}]`), "a use step takes only with"},
+		"with without use":       {spec(`"d":`+ping, `[{"insert":{"frame":"ping"},"with":{"n":1}}]`), "with needs use"},
+		"expands past cap":       {spec(`"d":`+half, `[{"use":"d"},{"use":"d"},{"use":"d"}]`), `rules[0].do[2]: use "d" expands past the cap of 32`},
+		"param in a rule":        {`{"shaping":1,` + rule(`[{"insert":{"frame":"ping","count":{"param":"n"}}}]`) + `}`, `rules[0].do[0].insert.count: param "n" is outside a def`},
+		"param in a prelude":     {`{"shaping":1,"prelude":[{"when":"flow_start","size":{"param":"n"},"content":{"random":{}}}]}`, `prelude[0].size: param "n" is outside a def`},
+		"param with resample":    {spec(`"d":{"params":{"n":1},"do":[{"insert":{"frame":"ping","count":{"param":"n","resample":"per_flow"}}}]}`, `[{"use":"d"}]`), "a param stands alone"},
+		"bad overridden default": {spec(`"d":{"params":{"n":{"choice":[[1,0]]}},"do":[{"insert":{"frame":"ping","count":{"param":"n"}}}]}`, `[{"use":"d","with":{"n":1}}]`), "defs.d.params.n: choice weight 0 out of range"},
+		"param without name":     {spec(`"d":{"do":[{"insert":{"frame":"ping","count":{"param":""}}}]}`, `[{"use":"d"}]`), "param needs a name"},
+		"bad expansion":          {spec(`"d":`+ping, `[{"use":"d"},{"use":"d"},{"use":"d"},{"use":"d"},{"use":"d"}]`), "PINGs"},
 	}
 	for name, c := range cases {
 		_, err := CompileJSON([]byte(c.spec), CompileOptions{})
@@ -255,8 +260,10 @@ func TestDefsBudgetWithinAUse(t *testing.T) {
 	v := `{"param":"v"}`
 	step := `{"inject":{"count":` + v + `,"gap_ms":` + v + `,"size":` + v + `,"content":{"random":{}}}}`
 	body := strings.TrimSuffix(strings.Repeat(step+",", 30), ",")
-	js := `{"shaping":1,"defs":{"d":{"params":{"v":{"choice":[` + strings.Join(ch, ",") + `]}},"do":[` + body + `]}},
-	  "rules":[{"on":{` + dgOut + `},"do":[{"use":"d"}]}]}`
+	// The value is with's: a default is checked as a distribution up front,
+	// while a use's value is sized, and capped, before it is ever compiled.
+	js := `{"shaping":1,"defs":{"d":{"params":{"v":1},"do":[` + body + `]}},
+	  "rules":[{"on":{` + dgOut + `},"do":[{"use":"d","with":{"v":{"choice":[` + strings.Join(ch, ",") + `]}}}]}]}`
 	if len(js) > capSpecBytes {
 		t.Fatalf("the spec as written is %d bytes", len(js))
 	}

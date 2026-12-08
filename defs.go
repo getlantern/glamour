@@ -21,20 +21,20 @@ func validName(s string) bool { return len(s) <= 32 && snakeCase(s) && s != "mes
 
 // expandDefs returns s with each use step replaced by its def's steps, params
 // substituted, and no defs: the spec Compile hashes and compiles (§17.3). s is
-// left as it was. The notes name defs no rule uses, and spans says, for each
-// rule with a use, where its expanded steps came from.
-func expandDefs(s *Spec) (out *Spec, notes []string, spans map[int]string, err error) {
+// left as it was. spans says, for each rule with a use, where its expanded
+// steps came from.
+func expandDefs(s *Spec) (out *Spec, spans map[int]string, err error) {
 	if err := checkDefs(s.Defs); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	// Caps that bound expansion's work are checked before it runs.
 	if len(s.Rules) > capRules {
-		return nil, nil, nil, fmt.Errorf("rules: %d rules, over the cap of %d", len(s.Rules), capRules)
+		return nil, nil, fmt.Errorf("rules: %d rules, over the cap of %d", len(s.Rules), capRules)
 	}
 	e := expander{defs: s.Defs, used: map[string]bool{}, sizes: map[string]defSize{}}
 	for name, d := range s.Defs {
 		if e.sizes[name], err = sizeDef(d); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 	x := *s
@@ -46,7 +46,7 @@ func expandDefs(s *Spec) (out *Spec, notes []string, spans map[int]string, err e
 			n := 0
 			r := s.Rules[i]
 			if r.Do, err = e.list(s.Rules[i].Do, fmt.Sprintf("rules[%d].do", i), "do", &n); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			x.Rules[i] = r
 			if len(e.spans) > 0 {
@@ -68,14 +68,16 @@ func expandDefs(s *Spec) (out *Spec, notes []string, spans map[int]string, err e
 		}
 		return nil
 	}); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
+	// A def's steps are checked where a rule uses them, so one no rule uses
+	// would go unchecked.
 	for _, name := range sortedKeys(s.Defs) {
 		if !e.used[name] {
-			notes = append(notes, fmt.Sprintf("defs.%s is never used", name))
+			return nil, nil, fmt.Errorf("defs.%s: no rule uses it, so its steps are never checked", name)
 		}
 	}
-	return &x, notes, spans, nil
+	return &x, spans, nil
 }
 
 func checkDefs(defs map[string]DefSpec) error {
@@ -95,8 +97,15 @@ func checkDefs(defs map[string]DefSpec) error {
 			if !validName(k) {
 				return fmt.Errorf("%s.params.%s: a name is up to 32 of a-z, 0-9 and _", at, k)
 			}
-			if d.Params[k].Param != "" {
+			v := d.Params[k]
+			if v.Param != "" {
 				return fmt.Errorf("%s.params.%s: a default is a distribution, not a param", at, k)
+			}
+			// A default every use overrides is never substituted, so it is
+			// checked here, as a distribution: its range is the place's
+			// where it is used.
+			if _, err := compileDist(&v, fmt.Sprintf("%s.params.%s", at, k), 0, true); err != nil {
+				return err
 			}
 		}
 		if len(d.Do) == 0 {
