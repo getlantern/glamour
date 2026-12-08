@@ -168,14 +168,18 @@ func TestFixedBitsHold(t *testing.T) {
 	for _, c := range []string{
 		`"size":{"uniform":[8,64]},"content":{"random":{}}`,
 		`"content":{"hex":"0x0102030405060708"}`,
-		`"size":{"uniform":[16,80]},"content":{"template":[{"name":"a","bits":3,"kind":"const","value":5},{"name":"b","bits":5,"kind":"random"},
+		`"size":{"uniform":[16,2048]},"content":{"template":[{"name":"a","bits":3,"kind":"const","value":5},{"name":"b","bits":5,"kind":"random"},
 			{"name":"ts","bytes":2,"kind":"timestamp","unit":"us"},{"name":"c","bytes":2,"kind":"const","value":4660},{"name":"l","bytes":2,"kind":"length","of":"datagram"}]}`,
-		`"size":{"uniform":[60,200]},"content":{"quic_invalid_initial":{"version":"reserved_random","dcid_len":8,"scid_len":3}}`,
-		`"size":{"uniform":[60,200]},"content":{"quic_invalid_initial":{"version":"draft_random","dcid_len":0,"scid_len":20}}`,
-		`"size":{"uniform":[60,200]},"content":{"quic_invalid_initial":{"version":"0x6b3343cf","dcid_len":4,"scid_len":4}}`,
+		`"size":{"uniform":[60,2048]},"content":{"quic_invalid_initial":{"version":"reserved_random","dcid_len":8,"scid_len":3}}`,
+		`"size":{"uniform":[60,2048]},"content":{"quic_invalid_initial":{"version":"draft_random","dcid_len":0,"scid_len":20}}`,
+		`"size":{"uniform":[60,2048]},"content":{"quic_invalid_initial":{"version":"0x6b3343cf","dcid_len":4,"scid_len":4}}`,
 		`"content":{"dns_query":{"names":["a.example"],"qtype":"TXT"}}`,
 		`"content":{"dns_query":{"names":["a.example","bb.example"]}}`,
 		`"content":{"stun_binding_request":{}}`,
+		// match_next sizes to the datagram after it, anywhere up to the
+		// wire cap.
+		`"size":"match_next","size_fallback":40,"content":{"template":[{"name":"l","bytes":2,"kind":"length","of":"datagram"},{"name":"c","bytes":1,"kind":"const","value":9}]}`,
+		`"size":"match_next","content":{"quic_invalid_initial":{"version":"reserved_random","dcid_len":8,"scid_len":8}}`,
 		`"content":{"utp_syn":{}}`,
 	} {
 		for _, set := range []string{"", edits} {
@@ -193,13 +197,15 @@ func TestFixedBitsHold(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			buf := make([]byte, capWire)
+			buf := make([]byte, capWire*2)
 			for i := range 2000 {
 				var seed [32]byte
 				seed[0], seed[1] = byte(i), byte(i>>8)
 				f.rng.c.Seed(seed)
 				p.initPeer(&f.peer, f.rng)
-				d := pr.generate(buf, f, nil, int64(i)*7919*1e6+int64(i*i)*13)
+				// Only next's length matters; it sits past what generate writes.
+				next := buf[capWire : capWire+1+int(f.rng.Uint64()%(capWire-1))]
+				d := pr.generate(buf, f, next, int64(i)*7919*1e6+int64(i*i)*13)
 				for j := range min(d, n) {
 					if buf[j]&zeros[j] != 0 || ^buf[j]&ones[j] != 0 {
 						t.Fatalf("%s: draw %d byte %d is %#02x, but fixedBits says ones %#02x zeros %#02x", js, i, j, buf[j], ones[j], zeros[j])

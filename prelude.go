@@ -594,7 +594,7 @@ func (p *Program) checkInjectsRefused() error {
 	if p.class == StockCompatible {
 		// The stock framing (salamander, gecko) takes any long enough
 		// datagram, so its server, stock or glamour, passes these to QUIC.
-		p.notes = append(p.notes, "a stock-compatible framing accepts any datagram, so its server passes the spec's preludes and injects to QUIC as scrambled junk, which a QUIC stack drops or, for any of 1200 bytes or more, may answer with Version Negotiation")
+		p.notes = append(p.notes, "a stock-compatible framing can't tell preludes and injects from framed data, so its server passes them to QUIC as scrambled junk, which a QUIC stack drops or, under salamander, may answer with Version Negotiation when one reads as a long header of 1200 bytes or more")
 		return nil
 	}
 	if p.class != Engine || p.wireTagged() {
