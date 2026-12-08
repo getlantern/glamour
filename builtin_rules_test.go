@@ -2,7 +2,6 @@ package glamour
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
@@ -11,8 +10,7 @@ import (
 )
 
 // builtinRules writes each built-in spec's prelude and initial as rules
-// (§17.2). Framing stays framing. initial-decoy waits for G2's engine
-// inserts (§17.8).
+// (§17.2). Framing stays framing.
 var builtinRules = map[string]string{
 	"pre-initial-junk": `[{"on":{` + dgOut + `,"where":{"flow_start":true}},"do":[
 		{"inject":{"count":1,"size":{"uniform":[8,64]},"content":{"random":{}},"set":[{"byte":0,"or":128}]}}]}]`,
@@ -113,33 +111,6 @@ func TestBuiltinsAsRules(t *testing.T) {
 			continue
 		}
 		r, err := asRules(t, name)
-		if name == "initial-decoy" {
-			// It fails on the first field G2 adds, and on nothing else: a
-			// typo in the rule form would fail differently.
-			if err == nil || !strings.Contains(err.Error(), `unknown field "largest"`) {
-				t.Errorf("%s: got %v: once G2 adds its fields, compare it below", name, err)
-			}
-			// Decoding stops at the first unknown field, so check the rest
-			// by name: each is insert's today or one G2 adds.
-			var forms []struct {
-				Do []map[string]map[string]any `json:"do"`
-			}
-			if err := json.Unmarshal([]byte(builtinRules[name]), &forms); err != nil {
-				t.Fatal(err)
-			}
-			known := map[string]bool{"frame": true, "count": true, "at": true,
-				"largest": true, "ranges": true, "offset": true, "size": true, "fill": true}
-			for _, f := range forms {
-				for _, st := range f.Do {
-					for k := range st["insert"] {
-						if !known[k] {
-							t.Errorf("%s: insert has no field %q, today or in G2", name, k)
-						}
-					}
-				}
-			}
-			continue
-		}
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -152,6 +123,9 @@ func TestBuiltinsAsRules(t *testing.T) {
 			continue
 		case "webrtc-dtls":
 			compareSTUN(t, name, b, r)
+			continue
+		case "initial-decoy":
+			compareDecoys(t, name, b, r)
 			continue
 		}
 		// Where the draws line up, the rules send the same bytes.
@@ -245,6 +219,52 @@ func compareSTUN(t *testing.T, name string, b, r *Program) {
 		return out
 	}
 	if bs, rs := shape(b), shape(r); !reflect.DeepEqual(bs, rs) {
+		t.Errorf("%s: %v as rules, %v as written", name, rs, bs)
+	}
+}
+
+// compareDecoys checks that the rules put the same frames in the same
+// order, a fake ACK, then the decoy, then the ClientHello, with the same
+// ranges, and that the server's normalizer restores both to the Initial
+// QUIC wrote.
+func compareDecoys(t *testing.T, name string, b, r *Program) {
+	ch := testClientHello(300)
+	shapes := func(p *Program) []string {
+		seen := map[string]bool{}
+		for sd := byte(0); sd < 64; sd++ {
+			got := encodeOne(t, clientFlow(t, string(p.CanonicalJSON()), sd), buildInitial(t, quicVersion1, cryptoFrame(0, ch), 1252))
+			var kinds []string
+			for _, f := range openInitial(t, quicVersion1, got) {
+				switch {
+				case f.kind == 0x02:
+					largest, _, _ := readVarint(f.data, 1)
+					if largest < 65536 || largest > 16777215 {
+						t.Fatalf("%s: seed %d: ACK largest %d", name, sd, largest)
+					}
+					kinds = append(kinds, "ack")
+				case f.kind == 0x06 && f.off >= decoyOffsetMin:
+					if f.off > 12288 || len(f.data) < 1 || len(f.data) > 8 || !bytes.Equal(f.data, make([]byte, len(f.data))) {
+						t.Fatalf("%s: seed %d: decoy at %d, %d bytes", name, sd, f.off, len(f.data))
+					}
+					kinds = append(kinds, "decoy")
+				case f.kind == 0x06:
+					kinds = append(kinds, "crypto")
+				}
+			}
+			var s initialState
+			if !s.normalize(got) || !bytes.Equal(stream(t, openInitial(t, quicVersion1, got)), ch) {
+				t.Fatalf("%s: seed %d: the normalizer didn't restore the Initial", name, sd)
+			}
+			seen[strings.Join(kinds, " ")] = true
+		}
+		var out []string
+		for k := range seen {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	if bs, rs := shapes(b), shapes(r); !reflect.DeepEqual(bs, rs) {
 		t.Errorf("%s: %v as rules, %v as written", name, rs, bs)
 	}
 }

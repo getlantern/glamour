@@ -37,6 +37,11 @@ func TestVocabLevels(t *testing.T) {
 	if !strings.Contains(string(three), `"rule_quic.initial"`) {
 		t.Error("level 3 lacks quic.initial rules")
 	}
+	for _, w := range []string{`"tamper"`, `"ack"`, `"before_crypto"`, `"engine"`} {
+		if strings.Contains(string(three), w) {
+			t.Errorf("level 3 mentions %s", w)
+		}
+	}
 	for _, e := range VocabEntries(levelRules) {
 		if e.Level > levelRules || slices.Contains(e.Units, uInitial) {
 			t.Errorf("level 2 lists %s with units %v", e.Name, e.Units)
@@ -144,7 +149,12 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	sameSet(t, "choose", propNames(node(t, s, "$defs", "choose_"+uDatagram, "properties", "choose", "items")), jsonFields(ChoiceSpec{}))
 	sameSet(t, "split", propNames(in("split")), jsonFields(SplitSpec{}))
 	sameSet(t, "reorder", propNames(in("reorder")), jsonFields(ReorderSpec{}))
-	sameSet(t, "insert", propNames(in("insert")), jsonFields(InsertSpec{}))
+	var insert []string
+	for _, f := range in("insert")["oneOf"].([]any) {
+		insert = append(insert, propNames(f.(map[string]any))...)
+	}
+	sameSet(t, "insert", insert, jsonFields(InsertSpec{}))
+	sameSet(t, "tamper", propNames(in("tamper")), jsonFields(TamperSpec{}))
 	sameSet(t, "pad", propNames(in("pad")), jsonFields(PlaceSpec{}))
 	sameSet(t, "encode", propNames(in("encode")), jsonFields(EncodeSpec{}))
 	sameSet(t, "key", propNames(node(t, s, "properties", "key")), jsonFields(KeySpec{}))
@@ -229,6 +239,11 @@ var rangeProbes = []struct {
 	{"scid_len", 0, 20, `{"on":{` + dgOut + `},"do":[{"inject":{"size":100,"content":{"quic_invalid_initial":{"version":"reserved_random","scid_len":%d}}}}]}`, false, nil},
 	{"qtype", 1, 65535, `{"on":{` + dgOut + `},"do":[{"inject":{"content":{"dns_query":{"names":["a.example"],"qtype":%d}}}}]}`, false, nil},
 	{"span", 1, maxEveryPackets, `{"on":{` + dgOut + `,"where":{"nth":%d}},"do":[{"drop":{}}]}`, false, nil},
+	{"largest", fakeACKMin, 1<<30 - 1, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ack","largest":%d}}]}`, false, nil},
+	{"ranges", 0, 4, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"ack","largest":70000,"ranges":%d}}]}`, false, nil},
+	{"offset", decoyOffsetMin, maxCryptoOffset - 1, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":%d,"size":1}}]}`, false, nil},
+	{"size", 1, capDecoySize, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":9000,"size":%d}}]}`, false, nil},
+	{"value", 1, 3, `{"on":{` + iniOut + `},"do":[{"tamper":{"field":"header.reserved_bits","value":%d}}]}`, false, nil},
 }
 
 // Each range the schema gives compiles at its ends and fails just past them,
@@ -310,12 +325,19 @@ var vocabExamples = map[string]func(unit string) string{
 	"choose": func(u string) string {
 		return ruleOn(u, "", `{"choose":[{"weight":1,"do":[`+stepFor(u)+`]},{"weight":2,"do":[]}]}`)
 	},
-	"split":          stepRule(`{"split":{"field":"crypto","pieces":2}}`),
-	"reorder":        stepRule(`{"reorder":{"field":"crypto","order":"reverse"}}`),
-	"insert":         stepRule(`{"insert":{"frame":"ping"}}`),
-	"pad":            stepRule(`{"pad":{"lead":4}}`),
-	"encode":         stepRule(`{"encode":{"field":"crypto.length","width":2}}`),
-	"tls.sni.middle": stepRule(`{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}}`),
+	"split":                stepRule(`{"split":{"field":"crypto","pieces":2}}`),
+	"reorder":              stepRule(`{"reorder":{"field":"crypto","order":"reverse"}}`),
+	"insert":               stepRule(`{"insert":{"frame":"ping"}}`),
+	"pad":                  stepRule(`{"pad":{"lead":4}}`),
+	"encode":               stepRule(`{"encode":{"field":"crypto.length","width":2}}`),
+	"tls.sni.middle":       stepRule(`{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}}`),
+	"ping":                 stepRule(`{"insert":{"frame":"ping","count":2}}`),
+	"ack":                  stepRule(`{"insert":{"frame":"ack","largest":70000}}`),
+	"crypto":               stepRule(`{"insert":{"frame":"crypto","offset":9000,"size":4}}`),
+	"tamper":               stepRule(`{"tamper":{"field":"header.reserved_bits","op":"or","value":2}}`),
+	"header.reserved_bits": stepRule(`{"tamper":{"field":"header.reserved_bits","value":1}}`),
+	"before_crypto":        stepRule(`{"insert":{"frame":"ping","at":"before_crypto"}}`),
+	"after_crypto":         stepRule(`{"insert":{"frame":"ping","at":"after_crypto"}}`),
 
 	"random":               content(`{"random":{}}`, 40),
 	"hex":                  content(`{"hex":"0x0102"}`, 0),

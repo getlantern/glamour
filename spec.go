@@ -224,13 +224,14 @@ type StepSpec struct {
 	Drop      *struct{}    `json:"drop,omitempty"`
 	Delay     *DelaySpec   `json:"delay,omitempty"`
 	Choose    []ChoiceSpec `json:"choose,omitempty"`
-	// Split, Reorder, Insert, Pad and Encode change a quic.initial unit's
-	// frames.
+	// Split, Reorder, Insert, Pad, Encode and Tamper change a quic.initial
+	// unit's frames or header.
 	Split   *SplitSpec   `json:"split,omitempty"`
 	Reorder *ReorderSpec `json:"reorder,omitempty"`
 	Insert  *InsertSpec  `json:"insert,omitempty"`
 	Pad     *PlaceSpec   `json:"pad,omitempty"`
 	Encode  *EncodeSpec  `json:"encode,omitempty"`
+	Tamper  *TamperSpec  `json:"tamper,omitempty"`
 	// Branches are the step lists for a duplicate's outputs, the original
 	// first. The last list also serves any outputs beyond those listed.
 	Branches [][]StepSpec `json:"branches,omitempty"`
@@ -287,12 +288,39 @@ type ReorderSpec struct {
 
 // InsertSpec adds frames to a quic.initial unit.
 type InsertSpec struct {
-	// Frame is "ping".
+	// Frame is "ping", or, engine class, "ack" (a fake ACK the server's
+	// normalizer strips) or "crypto" (a decoy CRYPTO frame past the
+	// ClientHello, likewise stripped).
 	Frame string `json:"frame"`
-	// Count is how many to insert, 0–4. Absent means 1.
+	// Count is how many PINGs to insert, 0–4. Absent means 1. An ack or
+	// crypto insert adds one frame.
 	Count *Dist `json:"count,omitempty"`
-	// At is random (the default, drawn for each frame), start or end.
+	// At is random, start, end, before_crypto or after_crypto. PINGs
+	// default to random, an ACK to start and a decoy to before_crypto.
 	At string `json:"at,omitempty"`
+	// Largest and Ranges are an ack's Largest Acknowledged, at least
+	// 65536 so the normalizer can tell it from a real ACK, and its extra
+	// ranges, 0–4.
+	Largest *Dist `json:"largest,omitempty"`
+	Ranges  *Dist `json:"ranges,omitempty"`
+	// Offset is a decoy's stream offset, at least 8192; it moves past the
+	// ClientHello's end and past earlier decoys, as initial's do (§3.4).
+	// Size (1–1024) and Fill (random or zero) give its content, or
+	// ClientHello makes it a minimal ClientHello for that name.
+	Offset      *Dist           `json:"offset,omitempty"`
+	Size        *Dist           `json:"size,omitempty"`
+	Fill        string          `json:"fill,omitempty"`
+	ClientHello *DecoyHelloSpec `json:"client_hello,omitempty"`
+}
+
+// TamperSpec changes a header field of a quic.initial unit. The only field
+// so far is header.reserved_bits, which a real Initial sends as zero, so
+// the server's normalizer clears it: engine class.
+type TamperSpec struct {
+	Field string `json:"field"`
+	// Op is set (the default), or or xor.
+	Op    string `json:"op,omitempty"`
+	Value *Dist  `json:"value"`
 }
 
 // PlaceSpec places a quic.initial unit's PADDING among its frames. It is a

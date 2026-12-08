@@ -55,9 +55,12 @@ A rule on `quic.initial` (with the predicates `carries: client_hello` and
 between frames and `encode` CRYPTO varints wider. Datagram rules then see
 the rewritten Initial. Such a spec can't also have an `initial` section or
 framing, and a tree that doesn't fit the room QUIC left goes out as QUIC
-wrote it.
-A spec with rules needs `glamour_v1.2`, and one with `quic.initial` rules
-`glamour_v1.3`.
+wrote it. Engine class, `insert` also adds a fake ACK (`frame: ack`) or a
+decoy CRYPTO frame past the ClientHello (`frame: crypto`), and `tamper`
+sets the header's reserved bits, as `initial`'s engine operations do and
+within their bounds; the server's normalizer undoes them.
+A spec with rules needs `glamour_v1.2`, one with `quic.initial` rules
+`glamour_v1.3`, and one with their engine forms `glamour_v1.4`.
 `defs` names step lists for rules to reuse (§17.3). A def declares its
 `params`, each with a default distribution, and writes `{"param": "n"}`
 wherever a distribution goes; a rule's step
@@ -141,6 +144,10 @@ library, `x/crypto` and `x/sys`. It checks:
 - Rules that inject, duplicate and delay, drop and fire on a timer, against a
   stock quic-go server for QUIC v1 and v2: every handshake and 36 KB echo
   completes.
+- `quic.initial` rules' engine forms (a fake ACK, a decoy, the reserved
+  bits, and all three among client_only steps) against a stock quic-go
+  server, which closes on each, and behind glamour's inbound, whose
+  normalizer lets every handshake complete over QUIC v1 and v2.
 - `quic.initial` rules that split, reorder, pad and re-encode the first
   Initial, with a datagram rule injecting before it, against a stock quic-go
   server for QUIC v1 and v2: every handshake and echo completes, and an

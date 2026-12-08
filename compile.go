@@ -186,6 +186,7 @@ type Program struct {
 	// initRules are the rules on quic.initial, kept apart from rules, which
 	// see datagrams. initRuleGrowth is the most any of them grows an Initial.
 	initRules      []*rule
+	engineRules    bool // a quic.initial rule may fake an ACK, add a decoy or tamper
 	initRuleGrowth int
 
 	lim       caps
@@ -1419,9 +1420,15 @@ func (p *Program) compileOuter(s string) error {
 	return nil
 }
 
+// normalizes reports whether the spec's client Initials carry engine
+// operations, which the server's normalizer undoes (§3.4, §17.4 item 7).
+func (p *Program) normalizes() bool {
+	return p.init != nil && p.init.engine || p.engineRules
+}
+
 func (p *Program) classify() {
 	switch {
-	case p.init != nil && p.init.engine:
+	case p.normalizes():
 		// A stock server closes the connection on these Initials.
 		p.class = Engine
 	case len(p.layers) == 0:
@@ -1484,7 +1491,7 @@ func (p *Program) matchGecko() bool {
 func (p *Program) warn() {
 	// Engine-class Initial rewrites still leave the Initial readable, so
 	// the v1 note applies to them as to client_only specs.
-	engineInitial := p.class == Engine && p.init != nil && p.init.engine
+	engineInitial := p.class == Engine && p.normalizes()
 	if p.class != ClientOnly && !engineInitial {
 		return
 	}

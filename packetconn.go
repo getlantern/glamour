@@ -384,7 +384,7 @@ func (c *PacketConn) readPassthrough(b []byte) (int, net.Addr, error) {
 		}
 		break
 	}
-	if in := c.codec.p.init; in != nil && in.engine && n > 0 && b[0]&0x80 != 0 {
+	if c.codec.p.normalizes() && n > 0 && b[0]&0x80 != 0 {
 		c.rmu.Lock()
 		if c.norm == nil {
 			c.norm = new(initialState)

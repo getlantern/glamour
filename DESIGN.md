@@ -547,8 +547,9 @@ way framing stages do:
     PROTOCOL_VIOLATION (`crypto_stream.go:65`).
 
 **The server-side normalizer** undoes the `engine` operations before
-quic-go sees them. It runs in `PacketConn.ReadFrom` for engine-class
-`initial` specs, so the phase 3 inbound gets it by wrapping its listener,
+quic-go sees them. It runs in `PacketConn.ReadFrom` for every spec whose
+client Initials carry engine operations, from `initial` or from
+`quic.initial` rules (§17.2), so the phase 3 inbound gets it by wrapping its listener,
 and `Stats.InitialsNormalized` counts it. It decrypts each client Initial
 and overwrites the decoy and fake-ACK frames with PADDING bytes of the same
 length. It clears the reserved bits and seals the packet again. The
@@ -933,6 +934,7 @@ but never loosen them.
 | Spec JSON size, as written and in canonical form, after defs expand (§17.3) / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
 | Defs per spec / params per def / name length (§17.3) | 16 / 8 / 32 | keeps expansion small; a def's steps count toward its rule's caps |
 | Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
+| quic.initial tree: growth / PINGs / fake ACKs / decoys (§17.2) | 32 bytes / 4 / 1 / 2 | the growth QUIC can be asked to leave; the normalizer's stateless bounds (§3.4) |
 | `delay` per unit; blocking per write, total: the write's prelude `gap_ms`, its rules' gaps and delays, and any timer tick it waits out (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
 | Prelude datagrams / bytes per flow, and units any rule creates (§17.2) | 64 / 64 KiB | stops a bad spec from becoming a flood |
@@ -1927,7 +1929,20 @@ unit. As a rule, the shipped `initial-decoy` (§4.8) would be:
 The ACK goes first and the decoy just before the real CRYPTO frames, the
 order §3.4 sends them in, and a decoy CRYPTO frame goes only into the
 Initial holding the ClientHello's complete 4-byte header at offset 0, as
-`insert`'s entry requires. The Pakistan program adds leading PADDING and
+`insert`'s entry requires. G2 implements this form, and a test compares it
+with the builtin. The engine forms keep `initial`'s bounds: an ACK's
+Largest Acknowledged is 65536 to 2^30−1 with 0–4 extra ranges, at most one
+per tree and exact (17 bytes of growth); a decoy's offset is 8192 or more,
+placed past the ClientHello's end and past other decoys, with 1–1024 bytes
+of random or zero content or a `client_hello` decoy, at most two per tree.
+A decoy is a filler, like `pad`: it spends the Initial's PADDING and is
+left out, latest first, when the room is short or the Initial lacks the
+header. `insert` adds the positions `before_crypto` and `after_crypto`.
+`initial`'s header edit is `{ "tamper": { "field":
+"header.reserved_bits", "op": "set", "value": { "uniform": [1, 3] } } }`,
+where `op` is `set` (the default), `or` or `xor`, applied in step order.
+Any of these makes a spec `engine` class at `glamour_v1.4`; `split` never
+cuts a decoy. The Pakistan program adds leading PADDING and
 puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
 range, once the normalizer accepts it (§17.5). A TLS-over-TCP strategy from
 §17.1 needs no new grammar, only the TLS and TCP layers:
@@ -2075,15 +2090,16 @@ A primitive below is any vocabulary entry of §17.3.
    space stays consistent across protocols.
 6. **The compiler keeps the bounds.** Growth, amplification and state stay
    provable. A primitive that can't be bounded statically doesn't go in.
-7. **A generic normalizer.** Today the server's normalizer recognises each
-   engine operation by its own rule (§3.4), so every new engine primitive
-   needs server code. The target rule is generic: keep the CRYPTO frames
+7. **A generic normalizer.** The server's normalizer (§3.4) applies this
+   rule from the packet's bytes alone, with no per-spec configuration, to
+   every Initial of a spec with engine operations, from `initial` or from
+   rules (G2). The rule: keep the CRYPTO frames
    that build the real stream from offset 0 and every frame a QUIC stack
    sends itself (a real ACK of the server's Initial has Largest
    Acknowledged below 65536), turn only engine-built frames into PADDING,
    and clear the reserved bits. Decoys keep today's floor: offset at least
-   8192 and at or past the ClientHello's end. A real Initial stays unchanged, as
-   it does today. Whether a new primitive needs normalizer code depends on
+   8192 and at or past the ClientHello's end. A real Initial stays
+   unchanged. Whether a new primitive needs normalizer code depends on
    its class:
    - a `client_only` primitive needs none. The quic-go our servers run
      (§3.4) accepts what it inserts, so the normalizer leaves it alone,

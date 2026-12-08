@@ -17,6 +17,9 @@ const (
 	levelRules     = 2
 	// levelInitialRules adds the quic.initial unit and its actions.
 	levelInitialRules = 3
+	// levelEngineRules adds quic.initial's engine forms: insert ack and
+	// crypto, and tamper, which the server's normalizer undoes.
+	levelEngineRules = 4
 )
 
 const (
@@ -30,15 +33,32 @@ const (
 	sInsert
 	sPad
 	sEncode
+	sTamper
 )
 
-var stepNames = [...]string{"inject", "duplicate", "drop", "delay", "choose", "split", "reorder", "insert", "pad", "encode"}
+var stepNames = [...]string{"inject", "duplicate", "drop", "delay", "choose", "split", "reorder", "insert", "pad", "encode", "tamper"}
 
 // Positions an insert step puts frames at.
 const (
 	atRandom = iota
 	atStart
 	atEnd
+	atBeforeCrypto // before the first CRYPTO frame, or at the end without one
+	atAfterCrypto  // after the last CRYPTO frame, or at the end without one
+)
+
+// What an insert step adds.
+const (
+	framePing = iota
+	frameACK
+	frameCrypto
+)
+
+// Tamper operations.
+const (
+	opSet = iota
+	opOr
+	opXor
 )
 
 // step is one compiled action. A duplicate or choose ends its list and
@@ -57,7 +77,10 @@ type step struct {
 	between *dist // pad
 	sni     bool  // split at tls.sni.middle
 	all     bool  // reorder every frame, not only CRYPTO; encode the length, not the offset
-	order   uint8 // reorder
+	order   uint8 // reorder; tamper: the op
+	frame   uint8 // insert: framePing, frameACK or frameCrypto
+	ranges  *dist // insert ack: extra ACK ranges; count is Largest Acknowledged
+	decoy   *decoyCfg
 	at      uint8 // insert
 }
 
@@ -66,6 +89,8 @@ type rule struct {
 	index         int  // position in the spec's rules
 	initial       bool // the unit is quic.initial, not quic.datagram
 	carries       bool // carries: client_hello
+	engine        bool // quic.initial: the tree may fake an ACK, add a decoy or tamper
+	engineLevel   bool // quic.initial: the tree uses levelEngineRules vocabulary
 	timer         bool
 	periodic      *dist
 	whileActiveNS int64
@@ -110,6 +135,10 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 		r.index = i
 		if r.initial {
 			p.level = max(p.level, levelInitialRules)
+			if r.engineLevel {
+				p.level = max(p.level, levelEngineRules)
+			}
+			p.engineRules = p.engineRules || r.engine
 			p.initRules = append(p.initRules, r)
 			p.initRuleGrowth = max(p.initRuleGrowth, r.growth)
 			continue
@@ -260,6 +289,13 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 		if g.pings > capInitialPings {
 			return nil, fmt.Errorf("do: up to %d PINGs, over the cap of %d", g.pings, capInitialPings)
 		}
+		if g.acks > 1 {
+			return nil, fmt.Errorf("do: up to %d fake ACKs, over the cap of 1", g.acks)
+		}
+		if g.decoys > capInitialDecoys {
+			return nil, fmt.Errorf("do: up to %d decoys, over the cap of %d", g.decoys, capInitialDecoys)
+		}
+		r.engine, r.engineLevel = g.engine, g.engine || g.crypto
 		r.growth = g.growth
 		if g.filler {
 			// pad and encode take whatever of the reserve the other steps
@@ -397,9 +433,9 @@ func minUnits(l []step) int {
 func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step, error) {
 	var st step
 	n := 0
-	field := s.Split != nil || s.Reorder != nil || s.Insert != nil || s.Pad != nil || s.Encode != nil
+	field := s.Split != nil || s.Reorder != nil || s.Insert != nil || s.Pad != nil || s.Encode != nil || s.Tamper != nil
 	for _, set := range []bool{s.Inject != nil, s.Duplicate != nil, s.Drop != nil, s.Delay != nil, s.Choose != nil,
-		s.Split != nil, s.Reorder != nil, s.Insert != nil, s.Pad != nil, s.Encode != nil} {
+		s.Split != nil, s.Reorder != nil, s.Insert != nil, s.Pad != nil, s.Encode != nil, s.Tamper != nil} {
 		if set {
 			n++
 		}
@@ -412,9 +448,9 @@ func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step,
 	}
 	switch {
 	case c.initial && !field && s.Choose == nil:
-		return st, fmt.Errorf("%s: quic.initial takes split, reorder, insert, pad, encode and choose; send datagrams with a quic.datagram rule, which sees the rewritten Initial", at)
+		return st, fmt.Errorf("%s: quic.initial takes split, reorder, insert, pad, encode, tamper and choose; send datagrams with a quic.datagram rule, which sees the rewritten Initial", at)
 	case !c.initial && field:
-		return st, fmt.Errorf("%s: split, reorder, insert, pad and encode act on quic.initial", at)
+		return st, fmt.Errorf("%s: split, reorder, insert, pad, encode and tamper act on quic.initial", at)
 	}
 	var err error
 	switch {
