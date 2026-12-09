@@ -156,7 +156,7 @@ func TestDNSProbeLive(t *testing.T) {
 	defer cancel()
 	rep, err := glamour.ProbeDNS(ctx, glamour.DNSProbeConfig{
 		Resolvers: liveResolvers(t), Strategies: strategies, Names: names,
-		Trusted: &glamour.DoHResolver{URL: doh, Client: client}, TLSCheck: glamour.DNSTLSCheck(5 * time.Second),
+		Trusted: &glamour.DoHResolver{URL: doh, Client: client}, TLSCheck: glamour.DNSTLSCheck(client, 10*time.Second),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -23,16 +23,39 @@ type DNSSelectOptions struct {
 //     answered honestly anywhere;
 //   - as the reject list, the addresses all three kinds of evidence hold
 //     against: poisoned for two or more names, in no trusted answer, and
-//     presenting no valid certificate for any of those names over TLS.
+//     presenting no valid certificate for any of those names over TLS
+//     while some check completed.
+//
+// A (resolver, strategy, name) counts as answered honestly only if a
+// client with that reject list gets the honest answer: one an unrejected
+// injected answer came ahead of doesn't. It refuses an incomplete report.
 func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error) {
+	if r.Incomplete {
+		return nil, errors.New("glamour: dns select: the probe was cut short; probe again")
+	}
 	if o.MaxResolvers <= 0 {
 		o.MaxResolvers = 8
+	}
+	var reject []string
+	rejected := map[netip.Addr]bool{}
+	for _, sus := range r.Suspects {
+		if len(sus.Names) < suspectMinNames || sus.InTrusted || sus.TLSValid == nil || *sus.TLSValid {
+			continue
+		}
+		a, err := netip.ParseAddr(sus.Addr)
+		if err != nil {
+			continue
+		}
+		a = a.Unmap()
+		rejected[a] = true
+		reject = append(reject, netip.PrefixFrom(a, a.BitLen()).String())
 	}
 	type key struct{ ri, si, ni int }
 	honest := map[key]bool{}
 	for _, res := range r.Results {
-		if res.Verdict == probeVerdictHonest && res.Resolver < len(r.Resolvers) &&
-			res.Strategy < len(r.Strategies) && res.Name < len(r.Names) {
+		if res.Verdict == probeVerdictHonest && res.Resolver >= 0 && res.Resolver < len(r.Resolvers) &&
+			res.Strategy >= 0 && res.Strategy < len(r.Strategies) && res.Name >= 0 && res.Name < len(r.Names) &&
+			refusedFirst(res, rejected) {
 			honest[key{res.Resolver, res.Strategy, res.Name}] = true
 		}
 	}
@@ -77,16 +100,16 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	// pairs, shaped first.
 	covered := map[[2]int]bool{}
 	used := map[int]bool{}
-	unshaped := -1
+	unshapedAt := map[int]bool{}
 	for si, raw := range r.Strategies {
 		if string(raw) == "null" {
-			unshaped = si
+			unshapedAt[si] = true
 		}
 	}
 	for {
 		best, gain := -1, 0
 		for si := range r.Strategies {
-			if used[si] || si == unshaped {
+			if used[si] || unshapedAt[si] {
 				continue
 			}
 			g := 0
@@ -119,7 +142,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	type sscore struct{ si, n int }
 	var rest []sscore
 	for si := range r.Strategies {
-		if used[si] || si == unshaped {
+		if used[si] || unshapedAt[si] {
 			continue
 		}
 		n := 0
@@ -138,11 +161,13 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	for _, x := range rest {
 		p.Strategies = append(p.Strategies, r.Strategies[x.si])
 	}
-	if unshaped >= 0 && func() bool {
-		for _, s := range rs {
-			for ni := range r.Names {
-				if honest[key{s.ri, unshaped, ni}] {
-					return true
+	if func() bool {
+		for si := range unshapedAt {
+			for _, s := range rs {
+				for ni := range r.Names {
+					if honest[key{s.ri, si, ni}] {
+						return true
+					}
 				}
 			}
 		}
@@ -150,18 +175,37 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	}() {
 		p.Strategies = append(p.Strategies, json.RawMessage("null"))
 	}
-	for _, sus := range r.Suspects {
-		if len(sus.Names) < suspectMinNames || sus.InTrusted || sus.TLSValid == nil || *sus.TLSValid {
-			continue
-		}
-		a, err := netip.ParseAddr(sus.Addr)
-		if err != nil {
-			continue
-		}
-		p.Reject = append(p.Reject, netip.PrefixFrom(a, a.BitLen()).String())
-	}
+	p.Reject = reject
 	if _, err := p.ClientConfig(); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// refusedFirst reports whether a client with the profile's reject list
+// reaches res's honest answer: every response before it carried addresses,
+// all of them rejected. An injected NXDOMAIN, empty answer or unrejected
+// address ahead of it is the answer the client would take.
+func refusedFirst(res DNSProbeResult, rejected map[netip.Addr]bool) bool {
+	if !res.Injected {
+		return true
+	}
+	for _, pr := range res.Responses {
+		if pr.Verdict == probeVerdictHonest {
+			return true
+		}
+		if pr.Rcode != 0 && pr.Rcode != 3 {
+			continue // an error rcode: the client listens on
+		}
+		if len(pr.Addrs) == 0 {
+			return false
+		}
+		for _, s := range pr.Addrs {
+			a, err := netip.ParseAddr(s)
+			if err != nil || !rejected[a.Unmap()] {
+				return false
+			}
+		}
+	}
+	return false
 }

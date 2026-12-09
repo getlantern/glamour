@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -32,6 +35,20 @@ type DNSTrustedAnswer struct {
 	Addrs []netip.Addr
 }
 
+// DNSTLSResult is what a TLS check of an address for a name found.
+type DNSTLSResult int8
+
+const (
+	// DNSTLSUnknown: the check didn't complete (a timeout, a reset, no
+	// TLS): no evidence either way.
+	DNSTLSUnknown DNSTLSResult = iota
+	// DNSTLSValid: a certificate valid for the name.
+	DNSTLSValid
+	// DNSTLSInvalid: a completed handshake whose certificate isn't valid
+	// for the name.
+	DNSTLSInvalid
+)
+
 // DNSProbeConfig is what ProbeDNS measures: every name under every
 // strategy at every resolver.
 type DNSProbeConfig struct {
@@ -44,24 +61,32 @@ type DNSProbeConfig struct {
 	Names   []string
 	QType   uint16 // zero means A
 	Trusted DNSTrusted
-	// TLSCheck, if set, reports whether a TLS handshake with addr for name
-	// presents a valid certificate, from where the probe runs: the third
-	// kind of evidence against an address (DNSTLSCheck).
-	TLSCheck func(ctx context.Context, addr netip.Addr, name string) bool
-	// Wait is how long each query is listened to, every response that
-	// pairs recorded. Zero means 2 s.
+	// TLSCheck, if set, asks whether an address answered for a name
+	// serves it: a certificate valid for the name over TLS. Run it over
+	// the trusted path (DNSTLSCheck with the trusted path's client), where
+	// the censor can't interfere: from in-country, a blocked name's real
+	// server can look as dead as a forged address.
+	TLSCheck func(ctx context.Context, addr netip.Addr, name string) DNSTLSResult
+	// Wait is how long each query is listened to, unless an honest
+	// answer comes first; every response that pairs is recorded. Zero
+	// means 2 s.
 	Wait time.Duration
 	// Parallel bounds the queries in flight. Zero means 16.
 	Parallel int
 	// Dial opens the socket to a resolver; otherwise a net.Dialer's UDP.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	Seed *[32]byte
+	// Progress, if set, is called as queries finish.
+	Progress func(done, total int)
+	Seed     *[32]byte
 }
 
 // DNSProbeReport is what ProbeDNS measured, for SelectDNSProfile.
 type DNSProbeReport struct {
-	Country    string            `json:"country,omitempty"`
-	Started    time.Time         `json:"started"`
+	Country string    `json:"country,omitempty"`
+	Started time.Time `json:"started"`
+	// Incomplete is set when the probe was cut short: queries it didn't
+	// run are "skipped". SelectDNSProfile refuses such a report.
+	Incomplete bool              `json:"incomplete,omitempty"`
 	QType      uint16            `json:"qtype"`
 	Resolvers  []string          `json:"resolvers"`
 	Strategies []json.RawMessage `json:"strategies"`
@@ -86,8 +111,9 @@ type DNSProbeResult struct {
 	Resolver int `json:"resolver"`
 	Strategy int `json:"strategy"`
 	Name     int `json:"name"`
-	// Verdict is the best of the responses' verdicts: honest, poisoned,
-	// empty, error, unjudged, or silent if none paired.
+	// Verdict is the best of the responses' verdicts, in the order
+	// honest, unverified, poisoned, empty, error, unjudged; silent if none
+	// paired, skipped if the probe was cut short first.
 	Verdict string `json:"verdict"`
 	// Injected is set when an honest answer came after one that wasn't:
 	// the strategy works only if the client refuses the first.
@@ -102,10 +128,19 @@ type DNSProbeResponse struct {
 	Rcode   int      `json:"rcode"`
 	TC      bool     `json:"tc,omitempty"`
 	Addrs   []string `json:"addrs,omitempty"`
-	// Verdict: honest (an address the trusted answer has, or in one of
-	// its ASes, or no addresses where it has none), poisoned (addresses,
-	// none of them so), empty (none where it has some), error (an error
-	// rcode) or unjudged (no trusted answer).
+	// Verdict:
+	//   - honest: an address the trusted answer has, or in the same /24
+	//     (/48) as one, or with a certificate valid for the name; or no
+	//     addresses with the trusted answer's rcode and none either;
+	//   - unverified: only in one of the trusted answer's ASes, which a
+	//     forgery can be too (a CDN's, a big platform's), with no
+	//     certificate check to settle it;
+	//   - poisoned: an invalid certificate, or every address outside the
+	//     trusted answer's ASes;
+	//   - empty: no addresses where the trusted answer has some, or a
+	//     different rcode;
+	//   - error: an error rcode;
+	//   - unjudged: no trusted answer, or truncated.
 	Verdict string `json:"verdict"`
 }
 
@@ -116,32 +151,38 @@ type DNSProbeSuspect struct {
 	Names []string `json:"names"`
 	// InTrusted is set if any trusted answer carries it.
 	InTrusted bool `json:"in_trusted,omitempty"`
-	// TLSValid is whether a handshake with it presented a valid
-	// certificate for one of Names; absent if not checked.
+	// TLSValid is whether it presented a certificate valid for one of
+	// Names: true if it did for any, false if checks completed for some
+	// and none did, absent if no check completed.
 	TLSValid *bool `json:"tls_valid,omitempty"`
 }
 
 const (
-	probeVerdictHonest   = "honest"
-	probeVerdictPoisoned = "poisoned"
-	probeVerdictEmpty    = "empty"
-	probeVerdictError    = "error"
-	probeVerdictUnjudged = "unjudged"
-	probeVerdictSilent   = "silent"
-	// Suspects need at least this many names to be checked over TLS, and
-	// so to be rejected; at most this many are checked.
+	probeVerdictHonest     = "honest"
+	probeVerdictUnverified = "unverified"
+	probeVerdictPoisoned   = "poisoned"
+	probeVerdictEmpty      = "empty"
+	probeVerdictError      = "error"
+	probeVerdictUnjudged   = "unjudged"
+	probeVerdictSilent     = "silent"
+	probeVerdictSkipped    = "skipped"
+	// suspectMinNames is how many names an address must be poisoned for
+	// before it can be rejected.
 	suspectMinNames = 2
-	suspectTLSNames = 3
+	// probeTLSAddrs bounds the addresses of one response checked over TLS.
+	probeTLSAddrs = 2
 )
 
 // probeVerdictRank orders verdicts, best first, for a result's verdict.
 var probeVerdictRank = map[string]int{
-	probeVerdictHonest: 0, probeVerdictPoisoned: 1, probeVerdictEmpty: 2,
-	probeVerdictError: 3, probeVerdictUnjudged: 4, probeVerdictSilent: 5,
+	probeVerdictHonest: 0, probeVerdictUnverified: 1, probeVerdictPoisoned: 2, probeVerdictEmpty: 3,
+	probeVerdictError: 4, probeVerdictUnjudged: 5, probeVerdictSilent: 6, probeVerdictSkipped: 7,
 }
 
 // ProbeDNS measures cfg, in-country: every name under every strategy at
 // every resolver, each response that pairs judged against cfg.Trusted.
+// If ctx ends first, it returns what it has, marked Incomplete, with
+// ctx's error.
 func ProbeDNS(ctx context.Context, cfg DNSProbeConfig) (*DNSProbeReport, error) {
 	if len(cfg.Resolvers) == 0 || len(cfg.Strategies) == 0 || len(cfg.Names) == 0 {
 		return nil, errors.New("glamour: dns probe: resolvers, strategies and names are all needed")
@@ -180,20 +221,20 @@ func ProbeDNS(ctx context.Context, cfg DNSProbeConfig) (*DNSProbeReport, error) 
 	for _, r := range cfg.Resolvers {
 		rep.Resolvers = append(rep.Resolvers, r.String())
 	}
-	j := newProbeJudge(cfg.Trusted)
-	trusted := make([]*DNSTrustedAnswer, len(cfg.Names))
+	j := newProbeJudge(cfg.Trusted, cfg.TLSCheck)
+	trusted := make([]*probeTrusted, len(cfg.Names))
 	for i, n := range cfg.Names {
 		pn := DNSProbeName{Name: n}
 		ans, err := cfg.Trusted.Lookup(ctx, n, cfg.QType)
 		if err != nil {
 			pn.Error = err.Error()
 		} else {
-			trusted[i] = &ans
+			t := j.trustedFor(ctx, ans)
+			trusted[i] = t
 			pn.Rcode = ans.Rcode
-			pn.ASNs = j.trustedASNs(ctx, ans.Addrs)
+			pn.ASNs = t.asnList
 			for _, a := range ans.Addrs {
 				pn.Addrs = append(pn.Addrs, a.String())
-				j.inTrusted[a.Unmap()] = true
 			}
 		}
 		rep.Names = append(rep.Names, pn)
@@ -208,42 +249,58 @@ func ProbeDNS(ctx context.Context, cfg DNSProbeConfig) (*DNSProbeReport, error) 
 		}
 	}
 	rep.Results = make([]DNSProbeResult, len(cells))
+	for k, c := range cells {
+		rep.Results[k] = DNSProbeResult{Resolver: c.ri, Strategy: c.si, Name: c.ni, Verdict: probeVerdictSkipped}
+	}
 	sem := make(chan struct{}, cfg.Parallel)
 	var wg sync.WaitGroup
+	var pmu sync.Mutex
+	done := 0
 	for k, c := range cells {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
 		if ctx.Err() != nil {
 			break
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			res := DNSProbeResult{Resolver: c.ri, Strategy: c.si, Name: c.ni}
-			resps, err := probeOnce(ctx, cfg, progs[c.si], cfg.Resolvers[c.ri], cfg.Names[c.ni])
-			if err != nil {
-				res.Error = err.Error()
-			}
-			res.Verdict = probeVerdictSilent
+			res := DNSProbeResult{Resolver: c.ri, Strategy: c.si, Name: c.ni, Verdict: probeVerdictSilent}
 			bad := false
-			for _, r := range resps {
+			err := probeOnce(ctx, cfg, progs[c.si], cfg.Resolvers[c.ri], cfg.Names[c.ni], func(r probeResp) bool {
 				pr := j.judge(ctx, r, trusted[c.ni], cfg.Names[c.ni])
 				res.Responses = append(res.Responses, pr)
 				if probeVerdictRank[pr.Verdict] < probeVerdictRank[res.Verdict] {
 					res.Verdict = pr.Verdict
 				}
-				if pr.Verdict == probeVerdictHonest && bad {
-					res.Injected = true
-				}
-				bad = bad || pr.Verdict == probeVerdictPoisoned || pr.Verdict == probeVerdictEmpty
+				honest := pr.Verdict == probeVerdictHonest
+				res.Injected = res.Injected || honest && bad
+				bad = bad || !honest
+				return honest
+			})
+			if err != nil {
+				res.Error = err.Error()
+			}
+			if ctx.Err() != nil {
+				return // cut short: left skipped
 			}
 			rep.Results[k] = res
+			if cfg.Progress != nil {
+				pmu.Lock()
+				done++
+				cfg.Progress(done, len(cells))
+				pmu.Unlock()
+			}
 		}()
 	}
 	wg.Wait()
+	rep.Suspects = j.suspects()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		rep.Incomplete = true
+		return rep, err
 	}
-	rep.Suspects = j.suspects(ctx, rep, cfg.TLSCheck)
 	return rep, nil
 }
 
@@ -252,45 +309,48 @@ type probeResp struct {
 	msg   []byte
 }
 
-// probeOnce sends name, shaped by p (nil: unshaped), to r and returns
-// every response that pairs with it within cfg.Wait.
-func probeOnce(ctx context.Context, cfg DNSProbeConfig, p *Program, r netip.AddrPort, name string) ([]probeResp, error) {
+// probeOnce sends name, shaped by p (nil: unshaped), to r and gives each
+// response that pairs with it to seen, until seen returns true or
+// cfg.Wait passes.
+func probeOnce(ctx context.Context, cfg DNSProbeConfig, p *Program, r netip.AddrPort, name string, seen func(probeResp) bool) error {
 	q, err := newDNSQuery(name, cfg.QType)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	shaped := q
 	if p != nil {
 		sh, err := p.NewDNSShaper(Env{Seed: cfg.Seed})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		shaped = sh.Shape(q)
 	}
-	ctx, cancel := context.WithTimeout(ctx, cfg.Wait)
+	wctx, cancel := context.WithTimeout(ctx, cfg.Wait)
 	defer cancel()
-	conn, err := cfg.Dial(ctx, "udp", r.String())
+	conn, err := cfg.Dial(wctx, "udp", r.String())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	stop := context.AfterFunc(wctx, func() { conn.Close() })
 	defer stop()
-	deadline, _ := ctx.Deadline()
+	deadline, _ := wctx.Deadline()
 	conn.SetDeadline(deadline)
 	sent := time.Now()
 	if _, err := conn.Write(shaped); err != nil {
-		return nil, err
+		return err
 	}
-	var out []probeResp
 	buf := make([]byte, 65535)
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
-			return out, nil // the wait is over
+			if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) || wctx.Err() != nil {
+				return nil // the wait is over
+			}
+			continue // an ICMP error a censor can forge: the real answer may follow
 		}
-		if DNSResponseMatches(q, buf[:n]) {
-			out = append(out, probeResp{time.Since(sent), append([]byte(nil), buf[:n]...)})
+		if DNSResponseMatches(q, buf[:n]) && seen(probeResp{time.Since(sent), append([]byte(nil), buf[:n]...)}) {
+			return nil
 		}
 	}
 }
@@ -310,82 +370,118 @@ func newDNSQuery(name string, qtype uint16) ([]byte, error) {
 	return binary.BigEndian.AppendUint16(q, 1), nil
 }
 
+// probeTrusted is a name's trusted answer, with its ASes.
+type probeTrusted struct {
+	DNSTrustedAnswer
+	asns    map[uint32]bool
+	asnList []uint32
+	asnsOK  bool // every address's ASes were looked up
+}
+
 // probeJudge judges responses against the trusted path, caching AS
-// lookups, and collects the addresses poisoned answers carry.
+// lookups and TLS checks, and collects the addresses poisoned answers
+// carry.
 type probeJudge struct {
 	t         DNSTrusted
+	check     func(context.Context, netip.Addr, string) DNSTLSResult
 	mu        sync.Mutex
-	asns      map[netip.Addr][]uint32
+	asns      map[netip.Addr][]uint32 // successful lookups only
+	tlsSeen   map[tlsKey]DNSTLSResult
 	inTrusted map[netip.Addr]bool
 	poisoned  map[netip.Addr]map[string]bool // address: the names it was poisoned for
-	nameASNs  map[*DNSTrustedAnswer]map[uint32]bool
 }
 
-func newProbeJudge(t DNSTrusted) *probeJudge {
-	return &probeJudge{t: t, asns: map[netip.Addr][]uint32{}, inTrusted: map[netip.Addr]bool{},
-		poisoned: map[netip.Addr]map[string]bool{}, nameASNs: map[*DNSTrustedAnswer]map[uint32]bool{}}
+type tlsKey struct {
+	a    netip.Addr
+	name string
 }
 
-// asnsOf looks a's ASes up once; a failed lookup is no AS.
-func (j *probeJudge) asnsOf(ctx context.Context, a netip.Addr) []uint32 {
+func newProbeJudge(t DNSTrusted, check func(context.Context, netip.Addr, string) DNSTLSResult) *probeJudge {
+	return &probeJudge{t: t, check: check, asns: map[netip.Addr][]uint32{}, tlsSeen: map[tlsKey]DNSTLSResult{},
+		inTrusted: map[netip.Addr]bool{}, poisoned: map[netip.Addr]map[string]bool{}}
+}
+
+// asnsOf looks a's ASes up, caching only a lookup that succeeded.
+func (j *probeJudge) asnsOf(ctx context.Context, a netip.Addr) ([]uint32, bool) {
 	j.mu.Lock()
 	got, ok := j.asns[a]
 	j.mu.Unlock()
 	if ok {
-		return got
+		return got, true
 	}
-	got, _ = j.t.ASNs(ctx, a)
+	got, err := j.t.ASNs(ctx, a)
+	if err != nil {
+		return nil, false
+	}
 	j.mu.Lock()
 	j.asns[a] = got
 	j.mu.Unlock()
+	return got, true
+}
+
+// tlsOf checks a for name once, caching a completed check only.
+func (j *probeJudge) tlsOf(ctx context.Context, a netip.Addr, name string) DNSTLSResult {
+	if j.check == nil {
+		return DNSTLSUnknown
+	}
+	k := tlsKey{a, name}
+	j.mu.Lock()
+	got, ok := j.tlsSeen[k]
+	j.mu.Unlock()
+	if ok {
+		return got
+	}
+	got = j.check(ctx, a, name)
+	if got != DNSTLSUnknown {
+		j.mu.Lock()
+		j.tlsSeen[k] = got
+		j.mu.Unlock()
+	}
 	return got
 }
 
-func (j *probeJudge) trustedASNs(ctx context.Context, addrs []netip.Addr) []uint32 {
-	seen := map[uint32]bool{}
-	var out []uint32
-	for _, a := range addrs {
-		for _, n := range j.asnsOf(ctx, a.Unmap()) {
-			if !seen[n] {
-				seen[n] = true
-				out = append(out, n)
+func (j *probeJudge) trustedFor(ctx context.Context, ans DNSTrustedAnswer) *probeTrusted {
+	t := &probeTrusted{DNSTrustedAnswer: ans, asns: map[uint32]bool{}, asnsOK: true}
+	for _, a := range ans.Addrs {
+		a = a.Unmap()
+		j.mu.Lock()
+		j.inTrusted[a] = true
+		j.mu.Unlock()
+		got, ok := j.asnsOf(ctx, a)
+		t.asnsOK = t.asnsOK && ok
+		for _, n := range got {
+			if !t.asns[n] {
+				t.asns[n] = true
+				t.asnList = append(t.asnList, n)
 			}
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a] < out[b] })
-	return out
+	sort.Slice(t.asnList, func(a, b int) bool { return t.asnList[a] < t.asnList[b] })
+	return t
 }
 
-func (j *probeJudge) judge(ctx context.Context, r probeResp, t *DNSTrustedAnswer, name string) DNSProbeResponse {
+func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, name string) DNSProbeResponse {
 	pr := DNSProbeResponse{AfterMS: r.after.Milliseconds(), Rcode: dnsRcode(r.msg), TC: r.msg[2]&0x02 != 0}
 	addrs := DNSAnswerAddrs(r.msg)
-	for _, a := range addrs {
-		pr.Addrs = append(pr.Addrs, a.String())
+	for i, a := range addrs {
+		addrs[i] = a.Unmap()
+		pr.Addrs = append(pr.Addrs, addrs[i].String())
 	}
 	switch {
 	case pr.Rcode != 0 && pr.Rcode != 3:
 		pr.Verdict = probeVerdictError
-	case t == nil:
+	case t == nil, pr.TC: // a truncated answer's records may be cut short
 		pr.Verdict = probeVerdictUnjudged
 	case len(addrs) == 0:
 		pr.Verdict = probeVerdictEmpty
 		if len(t.Addrs) == 0 && pr.Rcode == t.Rcode {
 			pr.Verdict = probeVerdictHonest
 		}
-	case pr.TC:
-		pr.Verdict = probeVerdictUnjudged // its records may be cut short
 	default:
-		pr.Verdict = probeVerdictPoisoned
-		for _, a := range addrs {
-			if j.matches(ctx, a.Unmap(), t) {
-				pr.Verdict = probeVerdictHonest
-				break
-			}
-		}
+		pr.Verdict = j.judgeAddrs(ctx, addrs, t, name)
 		if pr.Verdict == probeVerdictPoisoned {
 			j.mu.Lock()
 			for _, a := range addrs {
-				a = a.Unmap()
 				if j.poisoned[a] == nil {
 					j.poisoned[a] = map[string]bool{}
 				}
@@ -397,74 +493,137 @@ func (j *probeJudge) judge(ctx context.Context, r probeResp, t *DNSTrustedAnswer
 	return pr
 }
 
-// matches reports whether a is in t's answer, or in one of its ASes.
-func (j *probeJudge) matches(ctx context.Context, a netip.Addr, t *DNSTrustedAnswer) bool {
-	for _, b := range t.Addrs {
-		if b.Unmap() == a {
-			return true
+// judgeAddrs judges an answer's addresses for name: honest if one is the
+// trusted answer's, or near one, or serves the name over TLS; poisoned if
+// a TLS check fails, or every address is outside the trusted answer's
+// ASes; unverified otherwise.
+func (j *probeJudge) judgeAddrs(ctx context.Context, addrs []netip.Addr, t *probeTrusted, name string) string {
+	for _, a := range addrs {
+		for _, b := range t.Addrs {
+			if near(a, b.Unmap()) {
+				return probeVerdictHonest
+			}
 		}
 	}
-	j.mu.Lock()
-	want, ok := j.nameASNs[t]
-	j.mu.Unlock()
-	if !ok {
-		want = map[uint32]bool{}
-		for _, n := range j.trustedASNs(ctx, t.Addrs) {
-			want[n] = true
-		}
-		j.mu.Lock()
-		j.nameASNs[t] = want
-		j.mu.Unlock()
+	if len(t.Addrs) == 0 {
+		return probeVerdictPoisoned // addresses for a name with none
 	}
-	for _, n := range j.asnsOf(ctx, a) {
-		if want[n] {
-			return true
+	invalid := false
+	for i, a := range addrs {
+		if i == probeTLSAddrs {
+			break
+		}
+		switch j.tlsOf(ctx, a, name) {
+		case DNSTLSValid:
+			return probeVerdictHonest
+		case DNSTLSInvalid:
+			invalid = true
 		}
 	}
-	return false
+	if invalid {
+		return probeVerdictPoisoned
+	}
+	if !t.asnsOK || len(t.asns) == 0 {
+		return probeVerdictUnverified
+	}
+	for _, a := range addrs {
+		got, ok := j.asnsOf(ctx, a)
+		if !ok {
+			return probeVerdictUnverified
+		}
+		for _, n := range got {
+			if t.asns[n] {
+				return probeVerdictUnverified
+			}
+		}
+	}
+	return probeVerdictPoisoned
+}
+
+// near reports whether a and b share a /24 (IPv4) or /48 (IPv6).
+func near(a, b netip.Addr) bool {
+	if a.Is4() != b.Is4() {
+		return false
+	}
+	bits := 48
+	if a.Is4() {
+		bits = 24
+	}
+	pf, _ := a.Prefix(bits)
+	return pf.Contains(b)
 }
 
 // suspects lists the poisoned addresses with the evidence against each,
-// checking over TLS those that could be rejected.
-func (j *probeJudge) suspects(ctx context.Context, rep *DNSProbeReport, check func(context.Context, netip.Addr, string) bool) []DNSProbeSuspect {
+// from the TLS checks the judging ran.
+func (j *probeJudge) suspects() []DNSProbeSuspect {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	var out []DNSProbeSuspect
 	for a, names := range j.poisoned {
 		s := DNSProbeSuspect{Addr: a.String(), InTrusted: j.inTrusted[a]}
+		valid, invalid := false, false
 		for n := range names {
 			s.Names = append(s.Names, n)
-		}
-		sort.Strings(s.Names)
-		if check != nil && !s.InTrusted && len(s.Names) >= suspectMinNames {
-			valid := false
-			for i, n := range s.Names {
-				if i == suspectTLSNames || ctx.Err() != nil {
-					break
-				}
-				if check(ctx, a, n) {
-					valid = true
-					break
-				}
+			switch j.tlsSeen[tlsKey{a, n}] {
+			case DNSTLSValid:
+				valid = true
+			case DNSTLSInvalid:
+				invalid = true
 			}
+		}
+		if valid || invalid {
 			s.TLSValid = &valid
 		}
+		sort.Strings(s.Names)
 		out = append(out, s)
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].Addr < out[b].Addr })
 	return out
 }
 
-// DNSTLSCheck returns a TLSCheck for DNSProbeConfig: a handshake with
-// addr:443 for name, verified against the system's roots, within timeout.
-func DNSTLSCheck(timeout time.Duration) func(ctx context.Context, addr netip.Addr, name string) bool {
-	return func(ctx context.Context, addr netip.Addr, name string) bool {
+// tlsCheckPort is the port DNSTLSCheck connects to; tests move it.
+var tlsCheckPort uint16 = 443
+
+// DNSTLSCheck returns a TLSCheck for DNSProbeConfig: an HTTPS request to
+// addr for name, over client's transport, so through its proxy (give it
+// the trusted path's), within timeout. A response, whatever its status,
+// is DNSTLSValid; a certificate that doesn't verify for name is
+// DNSTLSInvalid; anything else, DNSTLSUnknown.
+func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Context, addr netip.Addr, name string) DNSTLSResult {
+	return func(ctx context.Context, addr netip.Addr, name string) DNSTLSResult {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		d := tls.Dialer{Config: &tls.Config{ServerName: name}}
-		c, err := d.DialContext(ctx, "tcp", netip.AddrPortFrom(addr, 443).String())
-		if err != nil {
-			return false
+		tr := &http.Transport{}
+		if client != nil {
+			if base, ok := client.Transport.(*http.Transport); ok {
+				tr = base.Clone()
+			}
 		}
-		c.Close()
-		return true
+		if tr.TLSClientConfig != nil {
+			tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+		} else {
+			tr.TLSClientConfig = &tls.Config{}
+		}
+		tr.TLSClientConfig.ServerName = name
+		tr.DisableKeepAlives = true
+		defer tr.CloseIdleConnections()
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+netip.AddrPortFrom(addr, tlsCheckPort).String()+"/", nil)
+		if err != nil {
+			return DNSTLSUnknown
+		}
+		req.Host = name
+		res, err := (&http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+		if err == nil {
+			res.Body.Close()
+			return DNSTLSValid
+		}
+		var verr *tls.CertificateVerificationError
+		var herr x509.HostnameError
+		var uerr x509.UnknownAuthorityError
+		var cerr x509.CertificateInvalidError
+		if errors.As(err, &verr) || errors.As(err, &herr) || errors.As(err, &uerr) || errors.As(err, &cerr) {
+			return DNSTLSInvalid
+		}
+		return DNSTLSUnknown
 	}
 }

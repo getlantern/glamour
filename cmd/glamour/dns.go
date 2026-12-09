@@ -42,7 +42,9 @@ func dnsUsage() {
 
 probe, run in-country, sends every name under every strategy (and unshaped)
 to every resolver, and judges each answer against --trusted, a DoH URL
-reached through --proxy (socks5:// or http://), out of the country.
+reached through --proxy (socks5:// or http://), out of the country; the
+TLS checks of suspect addresses go through it too. An interrupt writes
+the report so far, marked incomplete, which select refuses.
 Resolver files hold an address per line, # comments, as Soar's lists do.
 --strategies is a JSON array of specs with dns.query rules.
 `)
@@ -67,12 +69,18 @@ func dnsProbe(args []string) {
 		dnsUsage()
 	}
 	cfg := glamour.DNSProbeConfig{Country: strings.ToUpper(*country), Wait: *wait, Parallel: *parallel}
+	seen := map[netip.AddrPort]bool{}
 	for _, f := range strings.Split(*resolvers, ",") {
 		rs, err := readResolvers(f)
 		if err != nil {
 			fail(err)
 		}
-		cfg.Resolvers = append(cfg.Resolvers, rs...)
+		for _, r := range rs {
+			if !seen[r] {
+				seen[r] = true
+				cfg.Resolvers = append(cfg.Resolvers, r)
+			}
+		}
 	}
 	for _, n := range strings.Split(*names, ",") {
 		if n = strings.TrimSpace(n); n != "" {
@@ -113,15 +121,28 @@ func dnsProbe(args []string) {
 	}
 	cfg.Trusted = &glamour.DoHResolver{URL: *trusted, Client: client}
 	if !*noTLS {
-		cfg.TLSCheck = glamour.DNSTLSCheck(5 * time.Second)
+		cfg.TLSCheck = glamour.DNSTLSCheck(client, 10*time.Second)
+	}
+	last := -1
+	cfg.Progress = func(done, total int) {
+		if pct := done * 100 / total; pct/5 != last/5 || done == total {
+			last = pct
+			fmt.Fprintf(os.Stderr, "\rprobe: %d/%d queries (%d%%)", done, total, pct)
+			if done == total {
+				fmt.Fprintln(os.Stderr)
+			}
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	rep, err := glamour.ProbeDNS(ctx, cfg)
+	if rep != nil {
+		writeJSON(rep) // on an interrupt too: marked incomplete
+	}
 	if err != nil {
+		fmt.Fprintln(os.Stderr)
 		fail(err)
 	}
-	writeJSON(rep)
 }
 
 func dnsSelect(args []string) {
