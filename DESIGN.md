@@ -2311,19 +2311,25 @@ the stack builds the content, a pluggable backend applies the rules.
   UDP and returns the first answer that pairs with it and that the
   caller's `Accept` takes, its test for a poisoned answer, with the
   caller's ID; on the wire each query has a fresh random ID (sing-box's
-  own lookups use 0). A FORMERR, NOTIMP or REFUSED to a shaped query, or
-  an answer `Accept` refuses, counts against that strategy on that
-  resolver for 10 minutes, and the next strategy is tried there. A shaped
-  query that goes unanswered passes to the next strategy too, and counts
-  as refused once another strategy answers there; a resolver that sends
-  nothing back at all is skipped for 30 s. As an injector can forge an
-  answer or an error ahead of the real one, an attempt keeps listening
-  after an answer `Accept` refuses, and for 300 ms after an error rcode,
-  and only a query the strategy actually changed counts against it. Each
-  resolver starts from the strategy that last worked there, and has its
-  own shapers, drawn afresh when a refusal lapses. `Reset` forgets it all
-  on a network change, and a truncated answer returns with
-  `ErrDNSTruncated`, for the caller to retry over TCP. The resolvers are the caller's: lantern-box's `dnspool` wraps a
+  own lookups use 0). It tells three things apart that all look like
+  failure. A refusal (FORMERR, NOTIMP, REFUSED) of a query the strategy
+  changed, or an answer `Accept` refuses, is the shape's: the strategy is
+  refused on that resolver for 10 minutes. A SERVFAIL is the name's: the
+  next strategy is tried, with nothing held against either. Silence could
+  be the resolver, the name or the shape: the next strategy is tried; a
+  shape that was silent counts as refused once another strategy answers
+  there; two silent attempts in a row pass to the next resolver; and a
+  resolver is skipped for 30 s only after three exchanges in a row heard
+  nothing from it. A caller's cancel records nothing. As an injector can
+  forge an answer or an error ahead of the real one, an attempt keeps
+  listening after an answer `Accept` refuses, and after an error rcode for
+  two of the resolver's round trips and 300 ms, or the rest of the timeout
+  before it has answered once. Each resolver starts from the strategy that
+  last worked there, and has its own shapers, drawn afresh when a refusal
+  lapses. `Reset` forgets it all on a network change, an exchange in
+  flight across it writing nothing, and a truncated answer returns with
+  `ErrDNSTruncated`, for the caller to retry over TCP.
+  The resolvers are the caller's: lantern-box's `dnspool` wraps a
   client with its locale's list, and `interop`'s live test takes them from
   `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged.
 - **HTTP.** A request template with mutations: line endings, whitespace,
