@@ -2311,23 +2311,22 @@ the stack builds the content, a pluggable backend applies the rules.
   UDP and returns the first answer that pairs with it and that the
   caller's `Accept` takes, its test for a poisoned answer, with the
   caller's ID; on the wire each query has a fresh random ID (sing-box's
-  own lookups use 0). It tells three things apart that all look like
-  failure. A refusal (FORMERR, NOTIMP, REFUSED) of a query the strategy
-  changed, or an answer `Accept` refuses, is the shape's: the strategy is
-  refused on that resolver for 10 minutes. A SERVFAIL is the name's: the
-  next strategy is tried, with nothing held against either. Silence could
-  be the resolver, the name or the shape: the next strategy is tried; a
-  shape that was silent counts as refused once another strategy answers
-  there; two silent attempts in a row pass to the next resolver; and a
-  resolver is skipped for 30 s only after three exchanges in a row heard
-  nothing from it. A caller's cancel records nothing. As an injector can
-  forge an answer or an error ahead of the real one, an attempt keeps
-  listening after an answer `Accept` refuses, and after an error rcode for
-  two of the resolver's round trips and 300 ms, or the rest of the timeout
-  before it has answered once. Each resolver starts from the strategy that
-  last worked there, and has its own shapers, drawn afresh when a refusal
-  lapses. `Reset` forgets it all on a network change, an exchange in
-  flight across it writing nothing, and a truncated answer returns with
+  own lookups use 0). It learns from answers only. On each resolver the
+  strategies that got an accepted answer there in the last 10 minutes go
+  first, then the rest in the caller's order, and a resolver that answered
+  lately is tried first. It never acts on a refusal, a rejected answer or
+  silence: an on-path censor can forge each, and packet loss can fake
+  silence, so none of them can steer it away from a strategy or resolver
+  that works. Every strategy stays in play, within a budget: an error
+  rcode passes to the next strategy, and two attempts in a row that get
+  only silence or answers `Accept` refuses pass to the next resolver. An
+  attempt keeps listening after an answer `Accept` refuses, and after an
+  error rcode for two of the resolver's round trips and 300 ms (1 s before
+  it has one), since an injector can forge either ahead of the real
+  answer. A caller's deadline or cancel ends the exchange with its error.
+  Each resolver has its own shapers, as a shaper is one flow. `Reset`
+  forgets what was learned on a network change, an exchange in flight
+  across it recording nothing, and a truncated answer returns with
   `ErrDNSTruncated`, for the caller to retry over TCP.
   The resolvers are the caller's: lantern-box's `dnspool` wraps a
   client with its locale's list, and `interop`'s live test takes them from
