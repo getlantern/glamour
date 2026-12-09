@@ -145,6 +145,12 @@ func TestFramingTailErrors(t *testing.T) {
 			t.Errorf("%s:\n got %v, want %q", spec, err, want)
 		}
 	}
+	// The shortest data datagram carries the inner header too: 2 + 2 − 1
+	// is 1, not negative.
+	inner := `{"shaping":1,"framing":{"stages":[{"header":[{"name":"i","bytes":2,"kind":"const","value":7}]},{"header":[{"name":"l","bytes":2,"kind":"length","of":"rest","adjust":-1}]}]}}`
+	if _, err := CompileJSON([]byte(inner), CompileOptions{}); err != nil {
+		t.Fatalf("an inner header's bytes left out of the shortest datagram: %v", err)
+	}
 	// With options of one length, replies are fine.
 	ok := `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"e"},"framing":{"stages":[{"header":[
 	  {"name":"type","bytes":1,"kind":"message"},{"name":"t","bytes":8,"kind":"tag"},{"name":"c","kind":"choice","options":["0x01","0x02"]}],

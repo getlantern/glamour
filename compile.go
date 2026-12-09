@@ -940,10 +940,22 @@ func (p *Program) compileFraming(fr *FramingSpec, nfields *int, names map[string
 		if f.lenOf == lenPadding {
 			return fmt.Errorf("field %q: a padding length is plain", f.name)
 		}
-		// Its value at the shortest and the longest datagram must fit.
+		// Its value at the shortest and the longest datagram must fit. A
+		// data datagram carries every header but a fragment stage's, and a
+		// control message only the outermost.
 		lo := 0
 		if f.lenOf != lenPayload {
-			lo = w.hdrLen + w.tailMin
+			lo = w.tailMin
+			for li, l := range p.layers {
+				if p.frag == nil || li != 0 {
+					lo += l.hdrLen
+				}
+			}
+			for _, m := range p.msgs {
+				if !m.payload {
+					lo = w.hdrLen + w.tailMin
+				}
+			}
 		}
 		if _, ok := f.lengthAt(lo); !ok {
 			return fmt.Errorf("field %q: can't hold the length of the shortest datagram", f.name)
