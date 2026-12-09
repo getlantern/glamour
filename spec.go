@@ -291,7 +291,7 @@ type InsertSpec struct {
 	// Frame is "ping", or, engine class, "ack" (a fake ACK the server's
 	// normalizer strips) or "crypto" (a decoy CRYPTO frame past the
 	// ClientHello, likewise stripped).
-	Frame string `json:"frame"`
+	Frame string `json:"frame,omitempty"`
 	// Count is how many PINGs to insert, 0–4. Absent means 1. An ack or
 	// crypto insert adds one frame.
 	Count *Dist `json:"count,omitempty"`
@@ -312,6 +312,28 @@ type InsertSpec struct {
 	Size        *Dist           `json:"size,omitempty"`
 	Fill        string          `json:"fill,omitempty"`
 	ClientHello *DecoyHelloSpec `json:"client_hello,omitempty"`
+
+	// On dns.query (§17.6), Record is "question" or "opt". A question is
+	// the query's own name again, as a compression pointer (Copy
+	// "pointer") or spelled out (Copy "labels"), or Name, another name;
+	// Type and Class default to the query's, and Count is how many, 1–4.
+	// An opt is an EDNS0 OPT record: UDPSize (its class), Version, DO,
+	// and Options of random content, each a Code and a Size.
+	Record  string       `json:"record,omitempty"`
+	Copy    string       `json:"copy,omitempty"`
+	Name    string       `json:"name,omitempty"`
+	Type    *Dist        `json:"type,omitempty"`
+	Class   *Dist        `json:"class,omitempty"`
+	UDPSize *Dist        `json:"udp_size,omitempty"`
+	Version *Dist        `json:"version,omitempty"`
+	DO      bool         `json:"do,omitempty"`
+	Options []OptionSpec `json:"options,omitempty"`
+}
+
+// OptionSpec is one EDNS0 option of random content.
+type OptionSpec struct {
+	Code *Dist `json:"code"`
+	Size *Dist `json:"size,omitempty"`
 }
 
 // TamperSpec changes a header field of a quic.initial unit. The only field
@@ -337,15 +359,25 @@ type PlaceSpec struct {
 	Lead *Dist `json:"lead,omitempty"`
 	// Between is how many go before each later frame, drawn per frame.
 	Between *Dist `json:"between,omitempty"`
+	// Trail, on dns.query, is how many random bytes follow the message.
+	Trail *Dist `json:"trail,omitempty"`
 }
 
 // EncodeSpec picks the varint widths of a quic.initial unit's CRYPTO
 // frames, drawn per frame and rounded up to 1, 2, 4 or 8 bytes. It is a
 // filler: widths that don't fit are dropped, latest frame first.
 type EncodeSpec struct {
-	// Field is "crypto.offset" or "crypto.length".
+	// Field is "crypto.offset" or "crypto.length", or on dns.query
+	// "question.name".
 	Field string `json:"field"`
-	Width *Dist  `json:"width"`
+	Width *Dist  `json:"width,omitempty"`
+	// On dns.query: Case "random" draws each letter's case (0x20); Chain,
+	// 1–16, writes the name as that many compression pointers in a row
+	// ending at its labels, after the records, and Via "answer" starts the
+	// chain from a synthetic answer record's name.
+	Case  string `json:"case,omitempty"`
+	Chain *Dist  `json:"chain,omitempty"`
+	Via   string `json:"via,omitempty"`
 }
 
 // DelaySpec holds a unit a rule created.

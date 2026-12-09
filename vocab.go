@@ -20,7 +20,7 @@ func decoyFloor(level int) int64 {
 }
 
 // LevelMax is the highest client level this build compiles to.
-const LevelMax = levelFramingTail
+const LevelMax = levelDNS
 
 // VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
 // a timer event, a trigger predicate, an action, a frame insert adds, a
@@ -49,6 +49,7 @@ type VocabEntry struct {
 
 const (
 	uDatagram = "quic.datagram"
+	uDNS      = "dns.query"
 	uInitial  = "quic.initial"
 	uTimer    = "periodic_ms"
 )
@@ -57,6 +58,7 @@ var vocabEntries = []VocabEntry{
 	{Name: uDatagram, Kind: "unit", Level: levelRules, Doc: "each datagram the client sends, after preludes and any initial rewrite; dir out"},
 	{Name: uInitial, Kind: "unit", Level: levelInitialRules, Doc: "each client QUIC Initial, decrypted to its frames and sealed again; dir out"},
 	{Name: uTimer, Kind: "event", Level: levelRules, Doc: "a timer rule: fires every periodic_ms while the flow carried traffic within while_active_ms, and carries no unit"},
+	{Name: uDNS, Kind: "unit", Level: levelDNS, Doc: "each of the client's own plaintext DNS queries, a stub query of one question and at most an OPT record, which a DNSShaper reshapes; dir out, and p (§17.6)"},
 
 	{Name: "flow_start", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "the flow's first unit"},
 	{Name: "client_hello", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "a datagram that may carry a ClientHello (§3.1)"},
@@ -64,7 +66,7 @@ var vocabEntries = []VocabEntry{
 	{Name: "after_idle_ms", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "the unit that resumes a flow idle this long"},
 	{Name: "nth", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial}, Doc: "units whose 1-based position among those QUIC wrote is in [lo, hi]"},
 	{Name: "carries", Kind: "predicate", Level: levelInitialRules, Units: []string{uInitial}, Doc: "client_hello: the Initial holds the ClientHello's complete 4-byte header at stream offset 0"},
-	{Name: "p", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer}, Doc: "the percent chance the rule fires; a failed draw passes the unit to the next rule"},
+	{Name: "p", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer, uDNS}, Doc: "the percent chance the rule fires; a failed draw passes the unit to the next rule"},
 
 	{Name: "inject", Kind: "action", Level: levelRules, Units: []string{uDatagram, uTimer}, Class: "client_only", Fit: "exact",
 		Bound: "units: count, at most 16 injected per tree; blocking: count × gap_ms, with the rest of the write's, at most 200 ms",
@@ -77,15 +79,21 @@ var vocabEntries = []VocabEntry{
 	{Name: "delay", Kind: "action", Level: levelRules, Units: []string{uDatagram}, Class: "client_only", Fit: "exact",
 		Bound: "blocking: ms, with the rest of the write's, at most 200 ms",
 		Doc:   "holds a unit a rule created, never one QUIC wrote"},
-	{Name: "choose", Kind: "action", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer}, Class: "client_only", Fit: "exact",
+	{Name: "choose", Kind: "action", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer, uDNS}, Class: "client_only", Fit: "exact",
 		Bound: "its costliest choice", Doc: "runs one of 2–8 step lists, picked by weight; ends its list"},
 	{Name: "split", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
 		Bound: "growth: 5 bytes per CRYPTO frame beyond QUIC's, up to pieces − 1; an SNI cut adds one more only when earlier splits already reach that count; at most 32 bytes per tree",
 		Doc:   "cuts the CRYPTO data into pieces; frames already there count, and an at position adds a cut there"},
 	{Name: "reorder", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
 		Bound: "none", Doc: "keeps, reverses or shuffles the CRYPTO frames among their positions, or every frame"},
-	{Name: "insert", Kind: "action", Level: levelInitialRules, Units: []string{uInitial},
-		Bound: "its frame's", Doc: "inserts a frame at a position; its class and fit are its frame's"},
+	{Name: "insert", Kind: "action", Level: levelInitialRules, Units: []string{uInitial, uDNS},
+		Bound: "its frame's or record's", Doc: "inserts a frame at a position, or on dns.query a record; its class and fit are its frame's or record's"},
+	{Name: "question", Kind: "record", Level: levelDNS, Units: []string{uDNS}, Class: "client_only", Fit: "exact",
+		Bound: "growth: per question 6 bytes as a pointer, the name's length + 4 spelled out (at most 2 such copies per tree) or a named name's + 4; 1–4 per insert",
+		Doc:   "extra questions after the query's own: its name again as a compression pointer (copy pointer) or spelled out (copy labels), or another name; type and class default to the query's"},
+	{Name: "opt", Kind: "record", Level: levelDNS, Units: []string{uDNS}, Class: "client_only", Fit: "exact",
+		Bound: "growth: 11 bytes, and 4 + size per option, at most 4 options",
+		Doc:   "an EDNS0 OPT record in the additional section, after any the query has: udp_size, version, do, and options of random content"},
 	{Name: "ping", Kind: "frame", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
 		Bound: "growth: 1 byte per PING, at most 4 PINGs per tree", Doc: "count PING frames, each at its own drawn position when random"},
 	{Name: "ack", Kind: "frame", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "exact",
@@ -96,15 +104,19 @@ var vocabEntries = []VocabEntry{
 		Doc:   "a decoy CRYPTO frame at offset 8192 or more (0 or more from low_decoy_offset's level), moved past the ClientHello's end and other decoys, only in the Initial carrying the ClientHello's header; the normalizer strips it"},
 	{Name: "low_decoy_offset", Kind: "range", Level: levelLowDecoys, Units: []string{uInitial}, Class: "engine",
 		Doc: "insert crypto's offset may fall below 8192, so a decoy sits just past the ClientHello. Such a decoy carries an 8-byte keyed tag, so the spec needs a key and the decoy random fill of 8 bytes or more, or client_hello; only a server that checks the tag strips it (§17.5)"},
-	{Name: "pad", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "trimmable",
-		Bound: "reserves the 32-byte growth cap; draws shrink to the room",
-		Doc:   "places PADDING before the first frame and between later ones; each draw belongs to the frame it precedes"},
-	{Name: "encode", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "trimmable",
-		Bound: "reserves the 32-byte growth cap; widths drop, latest frame first, to the room",
-		Doc:   "writes each CRYPTO frame's offset or length varint at a drawn width of 1, 2, 4 or 8 bytes"},
+	{Name: "pad", Kind: "action", Level: levelInitialRules, Units: []string{uInitial, uDNS}, Class: "client_only", Fit: "trimmable",
+		Bound: "quic.initial: reserves the 32-byte growth cap, and draws shrink to the room; dns.query: trail bytes, 1–64",
+		Doc:   "places PADDING before the first frame and between later ones, each draw belonging to the frame it precedes; on dns.query, random bytes after the message (trail)"},
+	{Name: "encode", Kind: "action", Level: levelInitialRules, Units: []string{uInitial, uDNS}, Class: "client_only", Fit: "trimmable",
+		Bound: "quic.initial: reserves the 32-byte growth cap, and widths drop, latest frame first, to the room; dns.query: a chain adds 2 bytes per pointer, and 16 for via answer",
+		Doc:   "writes each CRYPTO frame's offset or length varint at a drawn width of 1, 2, 4 or 8 bytes; on dns.query, writes question.name in a random case per letter (0x20) or as a chain of compression pointers"},
+	{Name: "question.name", Kind: "field", Level: levelDNS, Units: []string{uDNS}, Class: "client_only",
+		Doc: "the query's own name: encode case random draws each letter's case; encode chain, 1–16, writes it as that many compression pointers in a row ending at its labels, placed after the records, and via answer starts the chain from a synthetic A record's name"},
 
-	{Name: "tamper", Kind: "action", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine", Fit: "exact",
+	{Name: "tamper", Kind: "action", Level: levelEngineRules, Units: []string{uInitial, uDNS}, Class: "engine", Fit: "exact",
 		Bound: "none", Doc: "sets, ORs or XORs a header field; its class is the field's"},
+	{Name: "header.dns", Kind: "field", Level: levelDNS, Units: []string{uDNS}, Class: "client_only",
+		Doc: "a DNS header's flags, qdcount, ancount, nscount or arcount (as header.flags and so on), set after the records are counted, so the counts may disagree with them; never the ID"},
 	{Name: "header.reserved_bits", Kind: "field", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine",
 		Doc: "the long header's two reserved bits, which a real Initial sends as zero, so the normalizer clears them; tamper takes values 1–3"},
 
@@ -179,6 +191,9 @@ func Vocab(level int) ([]byte, error) {
 	rules := []any{ref("rule_" + uDatagram), ref("rule_" + uTimer)}
 	if level >= levelInitialRules {
 		rules = slices.Insert(rules, 1, any(ref("rule_"+uInitial)))
+	}
+	if level >= levelDNS {
+		rules = append(rules, ref("rule_"+uDNS))
 	}
 	s := obj{
 		"$schema":     "https://json-schema.org/draft/2020-12/schema",
@@ -388,6 +403,9 @@ func (b *vocabBuilder) build(def bool) {
 	if b.has(levelInitialRules) {
 		lists = append(lists, uInitial)
 	}
+	if b.has(levelDNS) {
+		lists = append(lists, uDNS)
+	}
 	if def {
 		lists = append(lists, "any")
 	}
@@ -455,6 +473,44 @@ func (b *vocabBuilder) build(def bool) {
 		}), nil)
 	}
 
+	if b.has(levelDNS) {
+		question := props([]string{"record"}, obj{
+			"record": obj{"const": "question", "x-glamour": b.entry("question")},
+			"copy":   obj{"enum": []string{"pointer", "labels"}},
+			"name":   obj{"type": "string"},
+			"count":  b.dist(1, capDNSQuestions, false),
+			"type":   b.dist(0, 65535, false),
+			"class":  b.dist(0, 65535, false),
+		})
+		question["oneOf"] = []any{obj{"required": []string{"copy"}}, obj{"required": []string{"name"}}}
+		opt := props([]string{"record"}, obj{
+			"record":   obj{"const": "opt", "x-glamour": b.entry("opt")},
+			"udp_size": b.dist(0, 65535, false),
+			"version":  b.dist(0, 255, false),
+			"do":       obj{"type": "boolean"},
+			"options": obj{"type": "array", "maxItems": capDNSOptions,
+				"items": props([]string{"code"}, obj{"code": b.dist(0, 65535, false), "size": b.dist(0, capDNSOptSize, false)})},
+		})
+		d["insert_dns"+sfx] = b.action("insert", obj{"oneOf": []any{question, opt}}, nil)
+		enc := props([]string{"field"}, obj{
+			"field": obj{"const": "question.name", "x-glamour": b.entry("question.name")},
+			"case":  obj{"const": "random"},
+			"chain": b.dist(1, capDNSChain, false),
+			"via":   obj{"const": "answer"},
+		})
+		enc["oneOf"] = []any{
+			obj{"required": []string{"case"}, "not": obj{"anyOf": []any{obj{"required": []string{"chain"}}, obj{"required": []string{"via"}}}}},
+			obj{"required": []string{"chain"}, "not": obj{"required": []string{"case"}}},
+		}
+		d["encode_dns"+sfx] = b.action("encode", enc, nil)
+		d["tamper_dns"+sfx] = b.action("tamper", props([]string{"field", "value"}, obj{
+			"field": obj{"enum": []string{"header.flags", "header.qdcount", "header.ancount", "header.nscount", "header.arcount"}, "x-glamour": b.entry("header.dns")},
+			"op":    obj{"enum": []string{"set", "or", "xor"}},
+			"value": b.dist(0, 65535, false),
+		}), nil)
+		d["pad_dns"+sfx] = b.action("pad", props([]string{"trail"}, obj{"trail": b.dist(1, capDNSTrail, false)}), nil)
+	}
+
 	stepsOf := map[string][]string{
 		uDatagram: {"inject", "duplicate", "drop", "delay", "choose_" + uDatagram},
 		uTimer:    {"inject", "choose_" + uTimer},
@@ -462,6 +518,10 @@ func (b *vocabBuilder) build(def bool) {
 	}
 	if b.has(levelEngineRules) {
 		stepsOf[uInitial] = append(stepsOf[uInitial], "tamper")
+	}
+	dnsSteps := []string{"insert_dns", "encode_dns", "tamper_dns", "pad_dns"}
+	if b.has(levelDNS) {
+		stepsOf[uDNS] = append(slices.Clone(dnsSteps), "choose_"+uDNS)
 	}
 	if def {
 		// A def's body has no unit of its own: it takes every action, and
@@ -472,6 +532,9 @@ func (b *vocabBuilder) build(def bool) {
 		}
 		if b.has(levelEngineRules) {
 			all = append(all, "tamper")
+		}
+		if b.has(levelDNS) {
+			all = append(all, dnsSteps...)
 		}
 		stepsOf["any"] = all
 	}
@@ -638,9 +701,19 @@ func (b *vocabBuilder) triggers() {
 			"p": p,
 		})
 	}
+	if b.has(levelDNS) {
+		b.defs["on_"+uDNS] = props([]string{"unit", "dir"}, obj{
+			"unit": obj{"const": uDNS, "x-glamour": b.entry(uDNS)},
+			"dir":  out,
+			"p":    p,
+		})
+	}
 	units := []string{uDatagram, uTimer}
 	if b.has(levelInitialRules) {
 		units = append(units, uInitial)
+	}
+	if b.has(levelDNS) {
+		units = append(units, uDNS)
 	}
 	for _, u := range units {
 		b.defs["rule_"+u] = props([]string{"on", "do"}, obj{"on": ref("on_" + u), "do": obj{

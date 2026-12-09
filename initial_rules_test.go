@@ -10,6 +10,8 @@ import (
 
 const iniOut = `"unit":"quic.initial","dir":"out"`
 
+const dnsOut = `"unit":"dns.query","dir":"out"`
+
 func iniRule(where, do string) string {
 	on := iniOut
 	if where != "" {

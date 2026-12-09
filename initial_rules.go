@@ -2,6 +2,7 @@ package glamour
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -703,16 +704,8 @@ func initialStepString(st *step) string {
 
 // allRules returns every rule in spec order.
 func (p *Program) allRules() []*rule {
-	all := make([]*rule, 0, len(p.rules)+len(p.initRules))
-	i, j := 0, 0
-	for i < len(p.rules) || j < len(p.initRules) {
-		if j == len(p.initRules) || i < len(p.rules) && p.rules[i].index < p.initRules[j].index {
-			all = append(all, p.rules[i])
-			i++
-		} else {
-			all = append(all, p.initRules[j])
-			j++
-		}
-	}
+	all := make([]*rule, 0, len(p.rules)+len(p.initRules)+len(p.dnsRules))
+	all = append(append(append(all, p.rules...), p.initRules...), p.dnsRules...)
+	slices.SortFunc(all, func(a, b *rule) int { return a.index - b.index })
 	return all
 }

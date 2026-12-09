@@ -30,6 +30,9 @@ const (
 	// levelFramingTail lets the outermost framing header use them too,
 	// which the server parses (§17.3).
 	levelFramingTail = 7
+	// levelDNS adds the dns.query unit, a client's own DNS queries
+	// reshaped (§17.6).
+	levelDNS = 8
 )
 
 const (
@@ -92,12 +95,15 @@ type step struct {
 	ranges  *dist // insert ack: extra ACK ranges; count is Largest Acknowledged
 	decoy   *decoyCfg
 	at      uint8 // insert
+
+	dns *dnsStep // a dns.query step
 }
 
 type rule struct {
 	// The trigger: a unit with predicates, or a timer.
 	index         int  // position in the spec's rules
 	initial       bool // the unit is quic.initial, not quic.datagram
+	dns           bool // the unit is dns.query
 	carries       bool // carries: client_hello
 	engine        bool // quic.initial: the tree may fake an ACK, add a decoy or tamper
 	engineLevel   bool // quic.initial: the tree uses levelEngineRules vocabulary
@@ -144,6 +150,11 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 			return fmt.Errorf("rules[%d]: %w", i, err)
 		}
 		r.index = i
+		if r.dns {
+			p.level = max(p.level, levelDNS)
+			p.dnsRules = append(p.dnsRules, r)
+			continue
+		}
 		if r.initial {
 			p.level = max(p.level, levelInitialRules)
 			if r.engineLevel {
@@ -190,7 +201,7 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 	if write+tick > int64(p.lim.gapMS) {
 		return fmt.Errorf("rules: a write can block %d ms on its own gaps and delays and %d ms waiting out a timer tick, over the %d ms cap", write, tick, p.lim.gapMS)
 	}
-	for _, l := range [][]*rule{p.rules, p.initRules} {
+	for _, l := range [][]*rule{p.rules, p.initRules, p.dnsRules} {
 		for i, r := range l {
 			if r.timer || !r.always() {
 				continue
@@ -207,6 +218,9 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 }
 
 func (r *rule) unitName() string {
+	if r.dns {
+		return "dns.query"
+	}
 	if r.initial {
 		return "quic.initial"
 	}
@@ -272,10 +286,18 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 		if err := p.compileWhere(r, on.Where, nextID); err != nil {
 			return nil, err
 		}
+	case on.Unit == "dns.query":
+		r.dns = true
+		if on.WhileActiveMS != 0 || on.Where != nil {
+			return nil, errors.New("on: dns.query takes dir and p only")
+		}
+		if on.Dir != "out" {
+			return nil, errors.New("on.dir: dns.query is out")
+		}
 	case on.Unit == "":
 		return nil, errors.New("on: needs a unit or periodic_ms")
 	default:
-		return nil, fmt.Errorf("on.unit: unknown unit %q (this build knows quic.datagram and quic.initial)", on.Unit)
+		return nil, fmt.Errorf("on.unit: unknown unit %q (this build knows quic.datagram, quic.initial and dns.query)", on.Unit)
 	}
 	if on.P != nil {
 		if r.p, err = compileDist(on.P, "on.p", nextID(), false); err != nil {
@@ -288,12 +310,22 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 	if rs.Do == nil {
 		return nil, errors.New("do: missing")
 	}
-	c := treeCompiler{p: p, nfields: nfields, nextID: nextID, timer: r.timer, initial: r.initial}
+	c := treeCompiler{p: p, nfields: nfields, nextID: nextID, timer: r.timer, initial: r.initial, dns: r.dns}
 	if r.do, err = c.list(rs.Do, "do", 1, !r.timer); err != nil {
 		return nil, err
 	}
 	if c.steps > capRuleSteps {
 		return nil, fmt.Errorf("do: %d steps, over the cap of %d", c.steps, capRuleSteps)
+	}
+	if r.dns {
+		g := dnsBound(r.do)
+		if g.growth > capDNSGrowth {
+			return nil, fmt.Errorf("do: a rewrite may add %d bytes besides copies of the name, over the cap of %d", g.growth, capDNSGrowth)
+		}
+		if g.copies > capDNSNameCopies {
+			return nil, fmt.Errorf("do: up to %d spelled-out copies of the name, over the cap of %d", g.copies, capDNSNameCopies)
+		}
+		return r, nil
 	}
 	if r.initial {
 		g := initialBound(r.do)
@@ -383,6 +415,7 @@ type treeCompiler struct {
 	nextID  func() int
 	timer   bool
 	initial bool
+	dns     bool
 	steps   int
 }
 
@@ -461,6 +494,10 @@ func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step,
 		return st, fmt.Errorf("%s: only duplicate takes branches", at)
 	}
 	switch {
+	case c.dns && field:
+		return c.dnsStep(s, at)
+	case c.dns && s.Choose == nil:
+		return st, fmt.Errorf("%s: %w", at, errDNSUnit)
 	case c.initial && !field && s.Choose == nil:
 		return st, fmt.Errorf("%s: quic.initial takes split, reorder, insert, pad, encode, tamper and choose; send datagrams with a quic.datagram rule, which sees the rewritten Initial", at)
 	case !c.initial && field:
@@ -468,7 +505,7 @@ func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step,
 	}
 	var err error
 	switch {
-	case field:
+	case field && !c.dns:
 		return c.fieldStep(s, at)
 	case s.Inject != nil:
 		st.kind = sInject
@@ -876,6 +913,10 @@ func stepsString(l []step) string {
 	for i := range l {
 		st := &l[i]
 		s := stepNames[st.kind]
+		if st.dns != nil {
+			parts = append(parts, dnsStepString(st.dns))
+			continue
+		}
 		if st.kind >= sSplit {
 			parts = append(parts, initialStepString(st))
 			continue

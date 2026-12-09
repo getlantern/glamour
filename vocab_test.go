@@ -112,9 +112,9 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	in := func(action string) map[string]any { return node(t, s, "$defs", action, "properties", action) }
 
 	var on, where, step []string
-	for _, u := range []string{uDatagram, uTimer, uInitial} {
+	for _, u := range []string{uDatagram, uTimer, uInitial, uDNS} {
 		on = append(on, propNames(d("on_"+u))...)
-		if u != uTimer {
+		if u != uTimer && u != uDNS {
 			where = append(where, propNames(node(t, s, "$defs", "on_"+u, "properties", "where"))...)
 		}
 		for _, alt := range d("step_" + u)["oneOf"].([]any) {
@@ -138,7 +138,7 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 		return out
 	}
 	var all []string
-	for _, u := range []string{uDatagram, uTimer, uInitial} {
+	for _, u := range []string{uDatagram, uTimer, uInitial, uDNS} {
 		all = append(all, actions("step_"+u)...)
 	}
 	sameSet(t, "def step", actions("step_any_in_def"), all)
@@ -149,14 +149,17 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	sameSet(t, "choose", propNames(node(t, s, "$defs", "choose_"+uDatagram, "properties", "choose", "items")), jsonFields(ChoiceSpec{}))
 	sameSet(t, "split", propNames(in("split")), jsonFields(SplitSpec{}))
 	sameSet(t, "reorder", propNames(in("reorder")), jsonFields(ReorderSpec{}))
+	// quic.initial's and dns.query's forms of an action, together.
+	inDNS := func(action string) map[string]any { return node(t, s, "$defs", action+"_dns", "properties", action) }
 	var insert []string
-	for _, f := range in("insert")["oneOf"].([]any) {
+	for _, f := range append(in("insert")["oneOf"].([]any), inDNS("insert")["oneOf"].([]any)...) {
 		insert = append(insert, propNames(f.(map[string]any))...)
 	}
 	sameSet(t, "insert", insert, jsonFields(InsertSpec{}))
-	sameSet(t, "tamper", propNames(in("tamper")), jsonFields(TamperSpec{}))
-	sameSet(t, "pad", propNames(in("pad")), jsonFields(PlaceSpec{}))
-	sameSet(t, "encode", propNames(in("encode")), jsonFields(EncodeSpec{}))
+	sameSet(t, "tamper", append(propNames(in("tamper")), propNames(inDNS("tamper"))...), jsonFields(TamperSpec{}))
+	sameSet(t, "pad", append(propNames(in("pad")), propNames(inDNS("pad"))...), jsonFields(PlaceSpec{}))
+	sameSet(t, "encode", append(propNames(in("encode")), propNames(inDNS("encode"))...), jsonFields(EncodeSpec{}))
+	sameSet(t, "option", propNames(node(t, inDNS("insert")["oneOf"].([]any)[1].(map[string]any), "properties", "options", "items")), jsonFields(OptionSpec{}))
 	sameSet(t, "key", propNames(node(t, s, "properties", "key")), jsonFields(KeySpec{}))
 
 	var content []string
@@ -279,6 +282,17 @@ var rangeProbes = []struct {
 	}},
 	{"size", 1, capDecoySize, `{"on":{` + iniOut + `},"do":[{"insert":{"frame":"crypto","offset":9000,"size":%d}}]}`, false, nil},
 	{"value", 1, 3, `{"on":{` + iniOut + `},"do":[{"tamper":{"field":"header.reserved_bits","value":%d}}]}`, false, nil},
+	// dns.query's.
+	{"count", 1, capDNSQuestions, `{"on":{` + dnsOut + `},"do":[{"insert":{"record":"question","copy":"pointer","count":%d}}]}`, false, nil},
+	{"type", 0, 65535, `{"on":{` + dnsOut + `},"do":[{"insert":{"record":"question","copy":"pointer","type":%d}}]}`, false, nil},
+	{"class", 0, 65535, `{"on":{` + dnsOut + `},"do":[{"insert":{"record":"question","copy":"pointer","class":%d}}]}`, false, nil},
+	{"udp_size", 0, 65535, `{"on":{` + dnsOut + `},"do":[{"insert":{"record":"opt","udp_size":%d}}]}`, false, nil},
+	{"version", 0, 255, `{"on":{` + dnsOut + `},"do":[{"insert":{"record":"opt","version":%d}}]}`, false, nil},
+	{"code", 0, 65535, `{"on":{` + dnsOut + `},"do":[{"insert":{"record":"opt","options":[{"code":%d}]}}]}`, false, nil},
+	{"size", 0, capDNSOptSize, `{"on":{` + dnsOut + `},"do":[{"insert":{"record":"opt","options":[{"code":10,"size":%d}]}}]}`, false, nil},
+	{"chain", 1, capDNSChain, `{"on":{` + dnsOut + `},"do":[{"encode":{"field":"question.name","chain":%d}}]}`, false, nil},
+	{"value", 0, 65535, `{"on":{` + dnsOut + `},"do":[{"tamper":{"field":"header.flags","value":%d}}]}`, false, nil},
+	{"trail", 1, capDNSTrail, `{"on":{` + dnsOut + `},"do":[{"pad":{"trail":%d}}]}`, false, nil},
 }
 
 // Each range the schema gives compiles at its ends and fails just past them,
@@ -363,15 +377,19 @@ var vocabExamples = map[string]func(unit string) string{
 	},
 	"split":                stepRule(`{"split":{"field":"crypto","pieces":2}}`),
 	"reorder":              stepRule(`{"reorder":{"field":"crypto","order":"reverse"}}`),
-	"insert":               stepRule(`{"insert":{"frame":"ping"}}`),
-	"pad":                  stepRule(`{"pad":{"lead":4}}`),
-	"encode":               stepRule(`{"encode":{"field":"crypto.length","width":2}}`),
+	"insert":               perUnit(`{"insert":{"frame":"ping"}}`, `{"insert":{"record":"question","copy":"pointer"}}`),
+	"pad":                  perUnit(`{"pad":{"lead":4}}`, `{"pad":{"trail":4}}`),
+	"encode":               perUnit(`{"encode":{"field":"crypto.length","width":2}}`, `{"encode":{"field":"question.name","chain":3}}`),
+	"question":             stepRule(`{"insert":{"record":"question","name":"example.com","type":16,"class":3,"count":2}}`),
+	"opt":                  stepRule(`{"insert":{"record":"opt","udp_size":4096,"do":true,"options":[{"code":10,"size":8}]}}`),
+	"question.name":        stepRule(`{"encode":{"field":"question.name","chain":12,"via":"answer"}}`),
+	"header.dns":           stepRule(`{"tamper":{"field":"header.flags","op":"or","value":512}}`),
 	"tls.sni.middle":       stepRule(`{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}}`),
 	"ping":                 stepRule(`{"insert":{"frame":"ping","count":2}}`),
 	"ack":                  stepRule(`{"insert":{"frame":"ack","largest":70000}}`),
 	"crypto":               stepRule(`{"insert":{"frame":"crypto","offset":9000,"size":4}}`),
 	"low_decoy_offset":     stepRule(`{"insert":{"frame":"crypto","offset":100,"size":8}}`),
-	"tamper":               stepRule(`{"tamper":{"field":"header.reserved_bits","op":"or","value":2}}`),
+	"tamper":               perUnit(`{"tamper":{"field":"header.reserved_bits","op":"or","value":2}}`, `{"tamper":{"field":"header.qdcount","value":3}}`),
 	"header.reserved_bits": stepRule(`{"tamper":{"field":"header.reserved_bits","value":1}}`),
 	"before_crypto":        stepRule(`{"insert":{"frame":"ping","at":"before_crypto"}}`),
 	"after_crypto":         stepRule(`{"insert":{"frame":"ping","at":"after_crypto"}}`),
@@ -397,6 +415,9 @@ func stepFor(u string) string {
 	if u == uInitial {
 		return `{"insert":{"frame":"ping"}}`
 	}
+	if u == uDNS {
+		return `{"encode":{"field":"question.name","case":"random"}}`
+	}
 	return `{"inject":{"size":30,"content":{"random":{}}}}`
 }
 
@@ -413,6 +434,18 @@ func stepRule(step string) func(string) string {
 	return func(u string) string { return ruleOn(u, "", step) }
 }
 
+// perUnit is an action's example, one step for quic.initial (and any
+// other unit) and another for dns.query, where the action takes other
+// keys.
+func perUnit(step, dns string) func(string) string {
+	return func(u string) string {
+		if u == uDNS {
+			return ruleOn(u, "", dns)
+		}
+		return ruleOn(u, "", step)
+	}
+}
+
 func content(c string, size int) func(string) string {
 	return func(u string) string {
 		in := `{"inject":{"content":` + c
@@ -424,7 +457,7 @@ func content(c string, size int) func(string) string {
 }
 
 func TestVocabEntriesCompile(t *testing.T) {
-	units := []string{uDatagram, uTimer, uInitial}
+	units := []string{uDatagram, uTimer, uInitial, uDNS}
 	for _, e := range VocabEntries(LevelMax) {
 		ex, ok := vocabExamples[e.Name]
 		if !ok {
