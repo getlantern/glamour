@@ -130,6 +130,8 @@ func TestFramingTailErrors(t *testing.T) {
 		hdr(`{"name":"m","bytes":1,"kind":"const","value":1},{"name":"e","bytes":2,"kind":"echo","of":"c"},{"name":"c","kind":"choice","options":["0x01","0x02"]}`): "follows a choice",
 		// A padding length is plain.
 		hdr(`{"name":"p","bytes":2,"kind":"length","of":"padding","varint":true}`): "padding length is plain",
+		// A length the shortest datagram would make negative.
+		hdr(`{"name":"l","bytes":2,"kind":"length","of":"datagram","varint":true,"adjust":-100},{"name":"c","kind":"choice","options":["0x01","0x0203"]}`): "shortest datagram",
 		// A varint that can't hold a wire-sized datagram.
 		hdr(`{"name":"l","bytes":1,"kind":"length","of":"datagram","varint":true}`): "too narrow",
 		// Replies with a tail that varies could amplify.
