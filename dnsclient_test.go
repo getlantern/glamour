@@ -747,3 +747,21 @@ func TestDNSClientTruncatedNamesResolver(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// Accept keeps what it was given: the answer returned is a different
+// slice, so restoring the caller's ID, or the caller's own changes, don't
+// reach what Accept may hold.
+func TestDNSClientAcceptOwnsItsCopy(t *testing.T) {
+	f := newFakeResolver(t)
+	var kept []byte
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Accept: func(resp []byte) bool { kept = resp; return true }})
+	resp, err := ask(t, c, 7, "a.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := append([]byte(nil), kept...)
+	resp[3] ^= 0xff
+	if string(kept) != string(was) {
+		t.Fatal("Accept's copy is the one returned")
+	}
+}

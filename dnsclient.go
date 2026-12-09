@@ -484,7 +484,9 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 				graceFrom()
 				continue
 			}
-			if c.cfg.Accept != nil && !c.cfg.Accept(own) {
+			// Accept's copy is its own: the one returned is rewritten
+			// with the caller's ID and handed on.
+			if c.cfg.Accept != nil && !c.cfg.Accept(append([]byte(nil), own...)) {
 				if out == outSilent {
 					out, why = outRejected, errors.New("only answers Accept refused")
 				}
