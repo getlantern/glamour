@@ -2,6 +2,7 @@ package glamour
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -9,6 +10,19 @@ import (
 func (c *treeCompiler) fieldStep(s *StepSpec, at string) (step, error) {
 	var st step
 	var err error
+	// dns.query's keys, which a quic.initial step would otherwise ignore
+	// while they stay in the canonical JSON, where an older client's
+	// parser refuses them.
+	if in := s.Insert; in != nil && (in.Record != "" || in.Copy != "" || in.Name != "" || in.Type != nil || in.Class != nil ||
+		in.UDPSize != nil || in.Version != nil || in.DO || in.Options != nil) {
+		return st, fmt.Errorf("%s.insert: record, copy, name, type, class, udp_size, version, do and options are dns.query's", at)
+	}
+	if s.Pad != nil && s.Pad.Trail != nil {
+		return st, fmt.Errorf("%s.pad: trail is dns.query's", at)
+	}
+	if en := s.Encode; en != nil && (en.Case != "" || en.Chain != nil || en.Via != "") {
+		return st, fmt.Errorf("%s.encode: case, chain and via are dns.query's", at)
+	}
 	switch {
 	case s.Split != nil:
 		st.kind = sSplit
@@ -703,16 +717,8 @@ func initialStepString(st *step) string {
 
 // allRules returns every rule in spec order.
 func (p *Program) allRules() []*rule {
-	all := make([]*rule, 0, len(p.rules)+len(p.initRules))
-	i, j := 0, 0
-	for i < len(p.rules) || j < len(p.initRules) {
-		if j == len(p.initRules) || i < len(p.rules) && p.rules[i].index < p.initRules[j].index {
-			all = append(all, p.rules[i])
-			i++
-		} else {
-			all = append(all, p.initRules[j])
-			j++
-		}
-	}
+	all := make([]*rule, 0, len(p.rules)+len(p.initRules)+len(p.dnsRules))
+	all = append(append(append(all, p.rules...), p.initRules...), p.dnsRules...)
+	slices.SortFunc(all, func(a, b *rule) int { return a.index - b.index })
 	return all
 }

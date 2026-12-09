@@ -2271,12 +2271,40 @@ the stack builds the content, a pluggable backend applies the rules.
   - splitting the handshake across TLS records applies only to TLS over
     TCP. TLS over QUIC carries the handshake in CRYPTO frames, where
     `crypto.pieces` already cuts it.
-- **DNS.** A message builder: typed questions, flags, opcode and RCODE,
-  counts set independently, OPT records with options, compression pointers
-  with symbolic targets, raw bytes, and per-letter case. One UDP datagram,
-  no state. It targets the client's own lookups under DNS censorship
-  (bootstrap and config domains), not the QUIC transport. It extends the
-  `dns_query` prelude (§3.1) and is the easiest first component.
+- **DNS.** The `dns.query` unit (`glamour_v1.8`): a client's own plaintext
+  DNS query, reshaped before it leaves, so it slips past an on-path
+  injector while the resolver it is sent to still answers. Lantern's own
+  lookups are DoH, where shaping is invisible to a censor, so its consumer
+  is a shaped plain-UDP resolver in lantern-box's `dnspool` (G3b2), the
+  setting CircumVolve's 110 China programs evolved in. Every change is
+  `client_only`, and a query that isn't a stub's (one question, at most an
+  OPT record, no compression) or would pass 512 bytes goes unshaped. Its
+  actions, on the verbs quic.initial uses:
+  - `encode` `question.name`: `case: random` draws each letter's case
+    (0x20); `chain: n` (1–16) writes the name as n compression pointers in
+    a row ending at its labels, after the records, and `via: answer`
+    starts the chain from a synthetic A record's name, as the evolved
+    pointer-chain programs do;
+  - `insert` a `question` (the name again as a pointer or spelled out, or
+    another name, any type and class, 1–4) or an `opt` record (UDP size,
+    version, DO, options of random content);
+  - `tamper` `header.flags` or a count, set after the records are counted
+    so it may disagree with them, never the ID;
+  - `pad` `trail`: random bytes after the message.
+  A shaper is one flow, so a distribution drawn `per_flow`, `p` included,
+  keeps its value for the shaper's life. `DNSShaper.Shape` reshapes a
+  query; `DNSResponseMatches` pairs a response
+  with the query as the client built it, by ID and its question in any
+  case, following at most 32 pointers. A refusal such as FORMERR still
+  pairs, so a caller reads the rcode. Asked live (`interop`, `-tags live`),
+  8.8.8.8 and 1.1.1.1 answer 0x20 case, pointer chains (direct and via an
+  answer), EDNS0, odd flags and trailing bytes, and refuse with FORMERR
+  every query of more than one question and any count that disagrees:
+  almost half the evolved programs (51 of 110 add a question), whose China
+  successes don't carry over to these resolvers. Those two are test
+  resolvers: in a censored country they must be assumed blocked, so G3b2
+  sends to resolvers chosen per locale, ones the censor leaves reachable,
+  and keeps a strategy only where it resolves through them.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
@@ -2328,7 +2356,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: a shaped UDP resolver in lantern-box's `dnspool`; G3b3: per-locale config. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't

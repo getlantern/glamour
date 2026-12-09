@@ -14,6 +14,7 @@ func FuzzCompile(f *testing.F) {
 	}
 	f.Add([]byte(`{"shaping":1}`))
 	f.Add([]byte(quicLikeFraming))
+	f.Add([]byte(dnsFuzzSpecs[1]))
 	// Tailed outermost headers: no prefix, a masked bit field and a rest
 	// length, a varint payload length beside hex, a one-option choice.
 	f.Add([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"f"},"framing":{"stages":[{"header":[{"name":"c","kind":"choice","options":["0x01","0x0203"]},{"name":"r","bytes":12,"kind":"random"}]}]}}`))

@@ -185,7 +185,9 @@ type Program struct {
 	init *initialCfg
 	// initRules are the rules on quic.initial, kept apart from rules, which
 	// see datagrams. initRuleGrowth is the most any of them grows an Initial.
-	initRules      []*rule
+	initRules []*rule
+	// dnsRules are the rules on dns.query, which a DNSShaper runs (§17.6).
+	dnsRules       []*rule
 	engineRules    bool // a quic.initial rule may fake an ACK, add a decoy or tamper
 	initRuleGrowth int
 
