@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 )
 
 // DNSProfile is what a DNSClient needs for one country (§17.6): resolvers
@@ -78,29 +79,26 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 	return cfg, nil
 }
 
-// DNSBogons are the ranges censors answer blocked names with: no public
-// name resolves into them, so an answer carrying one is poisoned. Iran's
-// injector uses 10.10.34.0/24, for one.
+// DNSBogons are the ranges censors answer blocked names with that no
+// public name resolves into: unspecified, loopback, Iran's injector
+// (10.10.34.0/24), multicast and reserved, and their IPv6 kin. The wider
+// private and shared ranges are left out, as some public names do resolve
+// into them (plex.direct, nip.io, a cloud's internal names); a country
+// whose injector uses one gets it in its profile's reject list, measured.
 var DNSBogons = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("10.10.34.0/24"),
 	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("224.0.0.0/3"),
 	netip.MustParsePrefix("::/127"),
 	netip.MustParsePrefix("::ffff:0:0/96"),
-	netip.MustParsePrefix("fc00::/7"),
-	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("ff00::/8"),
 }
 
 // DNSAccept returns an Accept for DNSClientConfig that refuses an answer
-// carrying an address in reject or in DNSBogons. An answer with no
-// addresses, such as NXDOMAIN or one of other record types, passes.
+// carrying an address in reject or in DNSBogons (which hold every
+// v4-mapped one). An answer with no addresses (NXDOMAIN, no data, a CNAME alone)
+// passes: an injector that forges one of those isn't caught here.
 func DNSAccept(reject []netip.Prefix) func(resp []byte) bool {
 	all := append(append([]netip.Prefix(nil), DNSBogons...), reject...)
 	return func(resp []byte) bool {
@@ -152,26 +150,39 @@ func DNSAnswerAddrs(resp []byte) []netip.Addr {
 	return out
 }
 
-// parseResolverAddr parses "ip" or "ip:port", the port 53 if absent.
+// parseResolverAddr parses "ip", "[ip]" or "ip:port", the port 53 if
+// absent; a v4-mapped address is read as IPv4.
 func parseResolverAddr(s string) (netip.AddrPort, error) {
-	if ap, err := netip.ParseAddrPort(s); err == nil {
-		return ap, nil
-	}
-	a, err := netip.ParseAddr(s)
+	ap, err := netip.ParseAddrPort(s)
 	if err != nil {
-		return netip.AddrPort{}, err
+		a, aerr := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"))
+		if aerr != nil {
+			return netip.AddrPort{}, aerr
+		}
+		ap = netip.AddrPortFrom(a, 53)
 	}
-	return netip.AddrPortFrom(a, 53), nil
+	if ap.Port() == 0 {
+		return netip.AddrPort{}, errors.New("port 0")
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
-// parsePrefixOrAddr parses a prefix, or an address as its own prefix.
+// parsePrefixOrAddr parses a prefix, or an address as its own prefix; a
+// v4-mapped one is read as IPv4, so it matches A answers.
 func parsePrefixOrAddr(s string) (netip.Prefix, error) {
-	if pf, err := netip.ParsePrefix(s); err == nil {
-		return pf.Masked(), nil
-	}
-	a, err := netip.ParseAddr(s)
+	pf, err := netip.ParsePrefix(s)
 	if err != nil {
-		return netip.Prefix{}, err
+		a, aerr := netip.ParseAddr(s)
+		if aerr != nil {
+			return netip.Prefix{}, aerr
+		}
+		pf = netip.PrefixFrom(a, a.BitLen())
 	}
-	return netip.PrefixFrom(a, a.BitLen()), nil
+	if a := pf.Addr(); a.Is4In6() {
+		if pf.Bits() < 96 {
+			return netip.Prefix{}, errors.New("a v4-mapped prefix must be /96 or longer")
+		}
+		pf = netip.PrefixFrom(a.Unmap(), pf.Bits()-96)
+	}
+	return pf.Masked(), nil
 }
