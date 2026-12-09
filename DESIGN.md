@@ -2087,8 +2087,8 @@ That makes growth safe:
     rest stay random (QUIC's type bits, a reserved version's nibbles);
   - `hex`: fixed bytes, 1–255 of them;
   - `random` runs of up to 255 bytes (a connection ID);
-  - a `length` of the `rest` (the bytes after it), written as a QUIC
-    variable-length integer with `varint`;
+  - a `length` of the `rest` (the bytes after it), and a `length` written
+    as a QUIC variable-length integer with `varint`, each on its own;
   - `choice`: one of up to 16 byte strings, drawn per datagram. The
     strings are prefix-free (none begins another), so a datagram reads
     one way, and the server, which checks the prefix, then the tag, then

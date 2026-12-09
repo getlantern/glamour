@@ -437,6 +437,8 @@ func TestTemplateLengthBounds(t *testing.T) {
 		templateSpec("", `{"name":"l","bytes":1,"kind":"length","of":"datagram","adjust":-3},{"name":"c","kind":"choice","options":["0x01","0x0203"]}`): "can't hold",
 		// match_next's floor is the longest tail, so 3−3 = 0 is the least.
 		templateSpec(`"size":"match_next","size_fallback":40,`, `{"name":"l","bytes":2,"kind":"length","of":"rest","adjust":-3},{"name":"c","kind":"choice","options":["0x01","0x020304"]}`): "",
+		// The least adjust would wrap if negated.
+		templateSpec(`"size":9,`, `{"name":"l","bytes":8,"kind":"length","of":"rest","adjust":-9223372036854775808}`): "can't hold",
 		// 1 + (2^63 − 1) = 2^63 fits eight bytes, unsigned.
 		templateSpec(`"size":9,`, `{"name":"l","bytes":8,"kind":"length","of":"rest","adjust":9223372036854775807}`): "",
 		// A legacy template keeps its old check and message.
@@ -459,5 +461,21 @@ func TestTemplateLengthBounds(t *testing.T) {
 	d[0] = 63
 	if !l.matches(d) {
 		t.Fatal("a 64-byte datagram's length of 63 didn't match")
+	}
+}
+
+// The long-header note reads a template's first bit from its choice when
+// it has no fixed prefix: 0x00 options never make a long header, a 0x80
+// one can.
+func TestTemplateFirstBitFromChoice(t *testing.T) {
+	for opts, want := range map[string]bool{
+		`["0x00","0x0102"]`: false,
+		`["0x00","0x80"]`:   true,
+		`["0x80"]`:          true,
+	} {
+		p := compileSpec(t, `{"shaping":1,"prelude":[{"when":"flow_start","size":1252,"content":{"template":[{"name":"c","kind":"choice","options":`+opts+`},{"name":"r","bytes":200,"kind":"random"}]}}]}`)
+		if got := p.preludes[0].longHeaderAtLeast1200(capWire); got != want {
+			t.Errorf("%s: long header %v, want %v", opts, got, want)
+		}
 	}
 }

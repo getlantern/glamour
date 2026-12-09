@@ -222,6 +222,44 @@ func (l *layer) tailMatches(d []byte, at int) bool {
 	return ok
 }
 
+// firstBit reports which values a datagram's first bit can take under the
+// layout: its prefix's first field, or, with no prefix, the tail's first,
+// whose choice options each give theirs.
+func (l *layer) firstBit() (can [2]bool) {
+	if l.hdrLen > 0 {
+		if v, ok := constBit(l, 0); ok {
+			can[b2i(v)] = true
+			return can
+		}
+		return [2]bool{true, true} // random, a DNS transaction ID
+	}
+	if len(l.tail) > 0 {
+		switch f := &l.tail[0]; f.kind {
+		case fChoice:
+			for _, o := range f.opts {
+				can[o[0]>>7] = true
+			}
+			return can
+		case fHex:
+			can[f.hex[0]>>7] = true
+			return can
+		case fConst:
+			if top := uint64(1) << (f.bits - 1); f.fixedMask()&top != 0 {
+				can[b2i(f.value&top != 0)] = true
+				return can
+			}
+		}
+	}
+	return [2]bool{true, true}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // knownBits marks in ones and zeros, over their length, the bits every
 // datagram under the layout has: its prefix's, and its tail's as far as the
 // tail's offsets are fixed, which a choice of options of different lengths

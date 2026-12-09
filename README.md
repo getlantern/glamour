@@ -65,8 +65,8 @@ A spec with rules needs `glamour_v1.2`, one with `quic.initial` rules
 offset below 8192 (as `initial` or a rule) needs `glamour_v1.5` and a
 `key`: such a decoy carries a keyed tag, which only a server from then on
 checks before stripping it (§3.4). A template using §17.3's newer elements
-(a masked `const`, `hex`, `choice`, a `random` run past 8 bytes, or a
-varint `length` of the `rest`) needs `glamour_v1.6`.
+(a masked `const`, `hex`, `choice`, a `random` run past 8 bytes, a
+`length` of the `rest`, or a `varint` length) needs `glamour_v1.6`.
 `defs` names step lists for rules to reuse (§17.3). A def declares its
 `params`, each with a default distribution, and writes `{"param": "n"}`
 wherever a distribution goes; a rule's step

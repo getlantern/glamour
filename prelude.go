@@ -97,11 +97,7 @@ func (pr *prelude) longHeaderAtLeast1200(wire int) bool {
 	case cHex:
 		can[pr.hex[0]>>7] = true
 	case cTemplate, cSTUN, cUTPSyn, cDNS, cInvalidInitial:
-		if v, ok := constBit(pr.layout(), 0); ok {
-			can[map[bool]int{false: 0, true: 1}[v]] = true
-		} else {
-			can = [2]bool{true, true} // a DNS transaction ID, or a random bit 0
-		}
+		can = pr.layout().firstBit()
 	default: // random content
 		can = [2]bool{true, true}
 	}
@@ -655,7 +651,7 @@ func (f *field) lengthAt(n int) (uint64, bool) {
 	if f.lenOf == lenRest {
 		base -= int64(f.restFrom())
 	}
-	if base < 0 || f.adjust < 0 && base < -f.adjust {
+	if base < 0 || f.adjust < -base { // never -adjust, which overflows at its minimum
 		return 0, false
 	}
 	v := uint64(base) + uint64(f.adjust)
