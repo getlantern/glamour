@@ -576,7 +576,9 @@ func (pr *prelude) drawSize(f *flow, next []byte) int {
 // tail ends. The tail is drawn first, since lengths and the tag cover it.
 func (l *layer) writeTemplate(d []byte, f *flow, now int64, trim bool) int {
 	if len(l.tail) > 0 {
-		end := l.writeTail(d, l.hdrLen, f)
+		var sel [capFields]uint8
+		l.drawTail(f.rng, &sel)
+		end := l.putTail(d, l.hdrLen, &sel)
 		if trim {
 			d = d[:end]
 		}
@@ -604,18 +606,34 @@ func (l *layer) writeTemplate(d []byte, f *flow, now int64, trim bool) int {
 	return len(d)
 }
 
-// writeTail lays out the tail from byte at, drawing each choice, and
-// returns where it ends. Random fields keep d's random bytes.
-func (l *layer) writeTail(d []byte, at int, f *flow) int {
+// drawTail draws each choice's option into sel, in the tail's order, and
+// returns the tail's length. Only a choice of more than one option draws.
+func (l *layer) drawTail(r *prng, sel *[capFields]uint8) int {
+	n := 0
+	for i := range l.tail {
+		fl := &l.tail[i]
+		if fl.kind != fChoice {
+			n += fl.width()
+			continue
+		}
+		sel[i] = 0
+		if len(fl.opts) > 1 {
+			sel[i] = uint8(r.Uint64() % uint64(len(fl.opts)))
+		}
+		n += len(fl.opts[sel[i]])
+	}
+	return n
+}
+
+// putTail writes the tail from byte at with sel's options, and returns
+// where it ends. Random fields, and a masked const's free bits, keep d's
+// bytes, which the caller has made random.
+func (l *layer) putTail(d []byte, at int, sel *[capFields]uint8) int {
 	for i := range l.tail {
 		fl := &l.tail[i]
 		switch fl.kind {
 		case fChoice:
-			o := fl.opts[0]
-			if len(fl.opts) > 1 {
-				o = fl.opts[f.rng.Uint64()%uint64(len(fl.opts))]
-			}
-			at += copy(d[at:], o)
+			at += copy(d[at:], fl.opts[sel[i]])
 		case fHex:
 			at += copy(d[at:], fl.hex)
 		case fConst:
@@ -631,6 +649,14 @@ func (l *layer) writeTail(d []byte, at int, f *flow) int {
 		}
 	}
 	return at
+}
+
+// width is a fixed-width tail field's length in bytes.
+func (f *field) width() int {
+	if f.kind == fHex {
+		return len(f.hex)
+	}
+	return f.bits / 8
 }
 
 // lengthValue is what a length field holds in a datagram of n bytes.
@@ -655,11 +681,16 @@ func (f *field) lengthAt(n int) (uint64, bool) {
 		return 0, false
 	}
 	v := uint64(base) + uint64(f.adjust)
-	hold := f.mask()
+	return v, f.holds(v)
+}
+
+// holds reports whether a length field can hold v: within its width, less
+// a varint's two width bits.
+func (f *field) holds(v uint64) bool {
 	if f.varint {
-		hold = 1<<(f.bits-2) - 1 // the top two bits give the width
+		return v <= 1<<(f.bits-2)-1 // the top two bits give the width
 	}
-	return v, v <= hold
+	return v <= f.mask()
 }
 
 // legacyLength is whether a length field keeps its checks from before

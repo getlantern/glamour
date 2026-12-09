@@ -1,6 +1,7 @@
 package glamour
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"time"
@@ -261,15 +262,23 @@ type chainArgs struct {
 // encodeChain writes payload framed by layers (inner → outer) into buf and
 // returns the wire length, advancing on_send counters.
 func (c *codec) encodeChain(buf, payload []byte, layers []*layer, a chainArgs, ps *peerState, r *prng, now int64, sc *scratch) int {
-	var pads, regions [capStages]int
+	var pads, regions, hdr [capStages]int
+	// Each header's length: the outermost one's prefix and the tail this
+	// datagram draws, fixed for the rest.
+	last := len(layers) - 1
+	var sel [capFields]uint8
 	outside := 0
-	for _, l := range layers {
-		outside += l.hdrLen
+	for i, l := range layers {
+		hdr[i] = l.hdrLen
+		if i == last && len(l.tail) > 0 {
+			hdr[i] += l.drawTail(r, &sel)
+		}
+		outside += hdr[i]
 	}
 	cur := len(payload)
 	for i, l := range layers {
-		outside -= l.hdrLen
-		before := cur + l.hdrLen
+		outside -= hdr[i]
+		before := cur + hdr[i]
 		if l.pad != nil && !a.control {
 			wireNoPad := before + outside
 			lim := c.padCap(ps)
@@ -286,7 +295,7 @@ func (c *codec) encodeChain(buf, payload []byte, layers []*layer, a chainArgs, p
 	pos := 0
 	for i := len(layers) - 1; i >= 0; i-- {
 		hdrAt[i] = pos
-		pos += layers[i].hdrLen
+		pos += hdr[i]
 		if !layers[i].padAtEnd() {
 			padAt[i] = pos
 			pos += pads[i]
@@ -308,17 +317,32 @@ func (c *codec) encodeChain(buf, payload []byte, layers []*layer, a chainArgs, p
 		}
 	}
 	d := buf[:total]
+	if w := layers[last]; len(w.tail) > 0 || w.level >= levelFormatTail {
+		// The outermost header's random runs and tail start random, and its
+		// choices, hex and consts are written over them.
+		r.fill(d[:hdr[last]])
+		w.putTail(d, w.hdrLen, &sel)
+	}
 	for i, l := range layers {
 		h := d[hdrAt[i]:]
 		for j := range l.fields {
 			f := &l.fields[j]
 			var v uint64
 			switch f.kind {
+			case fHex:
+				copy(h[f.byteOff():], f.hex)
+				continue
 			case fConst:
 				v = f.value
+				if f.cmask != 0 {
+					v = getField(h, f)&^f.cmask | f.value
+				}
 			case fMessage:
 				v = c.p.msgs[a.msg].value
 			case fRandom:
+				if f.bits > 64 {
+					continue // filled above
+				}
 				v = r.Uint64()
 			case fCounter:
 				v = ps.ctr[f.ctrSlot]
@@ -336,15 +360,17 @@ func (c *codec) encodeChain(buf, payload []byte, layers []*layer, a chainArgs, p
 			case fLength:
 				switch f.lenOf {
 				case lenPayload:
-					v = uint64(regions[i] - l.hdrLen)
+					v = uint64(regions[i] - hdr[i])
 				case lenPadding:
 					v = uint64(pads[i])
 				case lenDatagram:
 					// This stage's header and everything inside it, which is
 					// what the decoder sees once outer stages are removed.
 					v = uint64(regions[i])
+				case lenRest:
+					v = uint64(regions[i] - f.restFrom())
 				}
-				v = uint64(int64(v) + f.adjust)
+				v = f.encodeLen(uint64(int64(v) + f.adjust))
 			case fFragIndex:
 				v = uint64(a.fragIdx)
 			case fFragCount:
@@ -355,8 +381,8 @@ func (c *codec) encodeChain(buf, payload []byte, layers []*layer, a chainArgs, p
 			putField(h, f, v)
 		}
 	}
-	w := layers[len(layers)-1]
-	c.applyCipher(d, w.hdrLen, sc)
+	w := layers[last]
+	c.applyCipher(d, hdr[last], sc)
 	if w.tagField >= 0 {
 		writeTag(d, &w.fields[w.tagField], c.k)
 	}
@@ -503,11 +529,20 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 	}
 	for i := range w.fields {
 		f := &w.fields[i]
+		switch {
+		case f.kind == fHex:
+			if !bytes.Equal(d[f.byteOff():f.byteOff()+len(f.hex)], f.hex) {
+				return dropMalformed
+			}
+			continue
+		case f.kind == fRandom && f.bits > 64:
+			continue
+		}
 		v := getField(d, f)
 		out.wireVals[i] = v
 		switch f.kind {
 		case fConst:
-			if v != f.value {
+			if v&f.fixedMask() != f.value {
 				return dropMalformed
 			}
 		case fMessage:
@@ -526,7 +561,18 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 	if w.tagField >= 0 && !checkTag(d, &w.fields[w.tagField], c.k) {
 		return dropTag
 	}
-	body, ok := checkLayer(d, w, out.wireVals[:len(w.fields)], out.control)
+	// The tail, after the tag when the header has one, so then a datagram
+	// without the key never reaches it; one cursor either way, linear, as
+	// its choices are prefix-free.
+	hl := w.hdrLen
+	if len(w.tail) > 0 {
+		end, ok := w.tailEnd(d, w.hdrLen)
+		if !ok {
+			return dropMalformed
+		}
+		hl = end
+	}
+	body, ok := checkLayer(d, w, out.wireVals[:len(w.fields)], out.control, hl)
 	if !ok {
 		return dropMalformed
 	}
@@ -534,7 +580,7 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 		out.payload = nil
 		return dropNone
 	}
-	c.applyCipher(d, w.hdrLen, sc)
+	c.applyCipher(d, hl, sc)
 	inner := len(p.layers) - 2
 	stop := 0
 	if p.frag != nil {
@@ -553,7 +599,7 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 				return dropMalformed
 			}
 		}
-		if body, ok = checkLayer(body, l, vals[:len(l.fields)], false); !ok {
+		if body, ok = checkLayer(body, l, vals[:len(l.fields)], false, l.hdrLen); !ok {
 			return dropMalformed
 		}
 	}
@@ -569,7 +615,7 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 				return dropMalformed
 			}
 		}
-		if body, ok = checkLayer(body, l, vals[:len(l.fields)], false); !ok {
+		if body, ok = checkLayer(body, l, vals[:len(l.fields)], false, l.hdrLen); !ok {
 			return dropMalformed
 		}
 		out.frag = true
@@ -584,10 +630,10 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 }
 
 // checkLayer verifies a layer's length fields against the datagram d that
-// starts with its header, and returns the bytes inside it with any padding
-// removed.
-func checkLayer(d []byte, l *layer, vals []uint64, control bool) ([]byte, bool) {
-	body := d[l.hdrLen:]
+// starts with its header, hl bytes long (the outermost one's prefix and
+// tail), and returns the bytes inside it with any padding removed.
+func checkLayer(d []byte, l *layer, vals []uint64, control bool, hl int) ([]byte, bool) {
+	body := d[hl:]
 	pad := 0
 	for j := range l.fields {
 		f := &l.fields[j]
@@ -600,6 +646,8 @@ func checkLayer(d []byte, l *layer, vals []uint64, control bool) ([]byte, bool) 
 			want = int64(len(body))
 		case lenDatagram:
 			want = int64(len(d))
+		case lenRest:
+			want = int64(len(d) - f.restFrom())
 		case lenPadding:
 			pv := int64((vals[j] - uint64(f.adjust)) & f.mask())
 			if pv > int64(len(body)) {
@@ -607,6 +655,14 @@ func checkLayer(d []byte, l *layer, vals []uint64, control bool) ([]byte, bool) 
 			}
 			if j == l.padField {
 				pad = int(pv)
+			}
+			continue
+		}
+		if f.varint || f.lenOf == lenRest {
+			// One that can't hold the length never matches its truncation.
+			v := want + f.adjust
+			if want < 0 || f.adjust < -want || !f.holds(uint64(v)) || vals[j] != f.encodeLen(uint64(v)) {
+				return nil, false
 			}
 			continue
 		}

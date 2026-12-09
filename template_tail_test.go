@@ -115,16 +115,18 @@ func TestTemplateTailErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "size: must be 3") {
 		t.Errorf("small size: %v", err)
 	}
-	// Framing headers take none of it.
+	// An inner framing header takes none of it; the outermost one does
+	// (glamour_v1.7, framing_tail_test.go).
 	for _, f := range []string{
 		`{"name":"a","bytes":1,"kind":"const","value":0,"mask":1}`,
 		`{"name":"a","bytes":2,"kind":"length","of":"rest"}`,
 		`{"name":"h","kind":"hex","hex":"0x01"}`,
 		`{"name":"r","bytes":12,"kind":"random"}`,
+		`{"name":"c","kind":"choice","options":["0x01","0x0203"]}`,
 	} {
-		js := `{"shaping":1,"framing":{"stages":[{"header":[` + f + `]}]}}`
-		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil {
-			t.Errorf("a framing header took %s", f)
+		js := `{"shaping":1,"framing":{"stages":[{"header":[` + f + `]},{"header":[{"name":"m","bytes":1,"kind":"const","value":7}]}]}}`
+		if _, err := CompileJSON([]byte(js), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "outermost header") {
+			t.Errorf("an inner framing header took %s: %v", f, err)
 		}
 	}
 }

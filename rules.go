@@ -27,6 +27,9 @@ const (
 	// language: masked consts, hex and choice fields, varint lengths, a
 	// length of the rest, and random runs past 8 bytes.
 	levelFormatTail = 6
+	// levelFramingTail lets the outermost framing header use them too,
+	// which the server parses (§17.3).
+	levelFramingTail = 7
 )
 
 const (

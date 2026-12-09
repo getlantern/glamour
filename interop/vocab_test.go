@@ -80,6 +80,9 @@ var vocabSeeds = []string{
 	`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":2}},"do":[{"inject":{"content":{"template":[
 	  {"name":"f","bytes":1,"kind":"const","value":192,"mask":240},{"name":"l","bytes":2,"kind":"length","of":"rest","varint":true},
 	  {"name":"r","bytes":20,"kind":"random"},{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]},{"name":"h","kind":"hex","hex":"0x00"}]}}}]}]}`,
+	// A level-7 framing header beside a level-2 rule.
+	`{"shaping":1,"framing":{"stages":[{"header":[{"name":"r","bytes":9,"kind":"random"}]}]},
+	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,
 	`{"shaping":1,"name":"with-framing","framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,
 }
@@ -99,13 +102,13 @@ func checkSound(t *testing.T, b []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The level the rules and defs need: the vocab leaves initial and
-	// prelude unchecked, so a level only they need (a low decoy, a tail in
-	// a prelude template) doesn't count.
+	// The level the rules and defs need: the vocab leaves initial, prelude
+	// and framing unchecked, so a level only they need (a low decoy, a
+	// tail in a prelude template or a framing header) doesn't count.
 	rulesLevel := p.Level()
-	if s.Initial != nil || s.Prelude != nil {
+	if s.Initial != nil || s.Prelude != nil || s.Framing != nil {
 		bare := *s
-		bare.Initial, bare.Prelude = nil, nil
+		bare.Initial, bare.Prelude, bare.Framing = nil, nil, nil
 		rulesLevel = 0
 		if q, err := glamour.Compile(&bare, glamour.CompileOptions{}); err == nil {
 			rulesLevel = q.Level()

@@ -166,7 +166,11 @@ func (p *Program) Explain() string {
 		case l.pad != nil:
 			kind = "pad"
 		}
-		fmt.Fprintf(&b, "stage[%d]:    %s, %d header bytes", i, kind, l.hdrLen)
+		if len(l.tail) > 0 {
+			fmt.Fprintf(&b, "stage[%d]:    %s, %d header bytes and a %d–%d-byte tail", i, kind, l.hdrLen, l.tailMin, l.tailMax)
+		} else {
+			fmt.Fprintf(&b, "stage[%d]:    %s, %d header bytes", i, kind, l.hdrLen)
+		}
 		if l.pad != nil {
 			where := "after header"
 			if l.pad.atEnd {
@@ -179,7 +183,11 @@ func (p *Program) Explain() string {
 	}
 	if c := p.cipher; c != nil {
 		name := []string{"aes-256-ctr", "blake2b256-xor", "chacha20"}[c.kind]
-		fmt.Fprintf(&b, "stage[%d]:    cipher %s over bytes after the %d-byte outer header", len(p.layers), name, p.wire().hdrLen)
+		if w := p.wire(); len(w.tail) > 0 {
+			fmt.Fprintf(&b, "stage[%d]:    cipher %s over bytes after the outer header's %d bytes and %d–%d-byte tail", len(p.layers), name, w.hdrLen, w.tailMin, w.tailMax)
+		} else {
+			fmt.Fprintf(&b, "stage[%d]:    cipher %s over bytes after the %d-byte outer header", len(p.layers), name, w.hdrLen)
+		}
 		switch c.kind {
 		case cipherAESCTR:
 			fmt.Fprintf(&b, "; iv header bytes %v, %d-byte block counter, key pad %v", c.ivRanges, c.blockCounter, c.ivPadKey)
@@ -200,7 +208,8 @@ func (p *Program) Explain() string {
 		}
 		b.WriteString("\n")
 		for on, rep := range p.hsReply {
-			fmt.Fprintf(&b, "reply:       %s → %s (%d ≤ %d bytes)\n", p.msgs[on].name, p.msgs[rep].name, p.wire().hdrLen, p.wire().hdrLen)
+			n := p.wire().hdrLen + p.wire().tailMax // a fixed-width tail with replies
+			fmt.Fprintf(&b, "reply:       %s → %s (%d ≤ %d bytes)\n", p.msgs[on].name, p.msgs[rep].name, n, n)
 		}
 	}
 	return b.String()
@@ -209,19 +218,50 @@ func (p *Program) Explain() string {
 func writeOps(b *strings.Builder, l *layer, indent string) {
 	for _, f := range l.fields {
 		fmt.Fprintf(b, "%sbits %3d–%-3d %-14s %s", indent, f.bitOff, f.bitOff+f.bits-1, fieldKindNames[f.kind], f.name)
-		switch f.kind {
-		case fConst:
-			fmt.Fprintf(b, " = %d", f.value)
-		case fLength:
-			fmt.Fprintf(b, " of %s", []string{"payload", "padding", "datagram"}[f.lenOf])
-		case fEcho, fEchoDelta:
-			fmt.Fprintf(b, " of %s", l.fields[f.of].name)
-		}
-		if f.le {
-			b.WriteString(" (le)")
-		}
-		b.WriteString("\n")
+		writeOpDetail(b, l, &f)
 	}
+	if len(l.tail) > 0 {
+		fmt.Fprintf(b, "%stail, %d–%d bytes, laid out per datagram:\n", indent, l.tailMin, l.tailMax)
+		for _, f := range l.tail {
+			fmt.Fprintf(b, "%s  %-14s %s", indent, fieldKindNames[f.kind], f.name)
+			if f.kind == fRandom || f.kind == fConst {
+				fmt.Fprintf(b, " (%d bytes)", f.bits/8)
+			}
+			writeOpDetail(b, l, &f)
+		}
+	}
+}
+
+// lenOfNames names a length field's of.
+var lenOfNames = [...]string{lenPayload: "payload", lenPadding: "padding", lenDatagram: "datagram", lenRest: "rest"}
+
+func writeOpDetail(b *strings.Builder, l *layer, f *field) {
+	switch f.kind {
+	case fConst:
+		fmt.Fprintf(b, " = %d", f.value)
+		if f.cmask != 0 {
+			fmt.Fprintf(b, " in mask %#x", f.cmask)
+		}
+	case fHex:
+		fmt.Fprintf(b, " = 0x%x", f.hex)
+	case fChoice:
+		var o []string
+		for _, x := range f.opts {
+			o = append(o, fmt.Sprintf("0x%x", x))
+		}
+		fmt.Fprintf(b, " one of %s", strings.Join(o, ", "))
+	case fLength:
+		fmt.Fprintf(b, " of %s", lenOfNames[f.lenOf])
+		if f.varint {
+			b.WriteString(" (varint)")
+		}
+	case fEcho, fEchoDelta:
+		fmt.Fprintf(b, " of %s", l.fields[f.of].name)
+	}
+	if f.le {
+		b.WriteString(" (le)")
+	}
+	b.WriteString("\n")
 }
 
 var contentNames = []string{"random", "hex", "template", "quic_invalid_initial", "dns_query", "stun_binding_request", "utp_syn"}

@@ -221,7 +221,7 @@ const (
 	lenPayload = iota
 	lenPadding
 	lenDatagram
-	lenRest // a template's: the bytes after the field
+	lenRest // the bytes after the field (a template or the outermost header)
 )
 
 // maxChoiceOptions is how many byte strings a choice field may hold.
@@ -252,11 +252,17 @@ type field struct {
 	lenOf  uint8
 	adjust int64
 
-	// Inject templates only (levelFormatTail).
+	// From levelFormatTail: templates, and the outermost header.
 	cmask  uint64   // const: the bits value fixes, or 0 for all
 	varint bool     // length: a QUIC variable-length integer
 	hex    []byte   // hex
 	opts   [][]byte // choice
+}
+
+// formatTail is whether a field uses an element of levelFormatTail, which
+// only a template or the outermost header takes.
+func (f *field) formatTail() bool {
+	return f.kind == fHex || f.kind == fChoice || f.cmask != 0 || f.varint || f.lenOf == lenRest && f.kind == fLength || f.kind == fRandom && f.bits > 64
 }
 
 // fixedMask is the bits of a const field that hold value.
@@ -735,7 +741,7 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int, tpl bool
 				f.lenOf = lenRest
 				l.level = max(l.level, templateOfLevel["rest"])
 			default:
-				return nil, fmt.Errorf("field %q: length of must be payload, padding or datagram", fsp.Name)
+				return nil, fmt.Errorf("field %q: length of must be payload, padding, datagram or rest", fsp.Name)
 			}
 			f.adjust = fsp.Adjust
 			if fsp.Varint {
@@ -799,6 +805,12 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int, tpl bool
 			continue
 		}
 		j, ok := local[fs[i].Of]
+		if ok && j >= len(l.fields) {
+			return nil, fmt.Errorf("field %q: of names %q, which follows a choice", f.name, fs[i].Of)
+		}
+		if ok && (l.fields[j].kind == fHex || l.fields[j].bits > 64) {
+			return nil, fmt.Errorf("field %q: of names %q, which has no value to echo", f.name, fs[i].Of)
+		}
 		if !ok {
 			return nil, fmt.Errorf("field %q: of names %q, which is not a field of the same header", f.name, fs[i].Of)
 		}
@@ -863,7 +875,7 @@ func (p *Program) compileFraming(fr *FramingSpec, nfields *int, names map[string
 			if s.Header == nil {
 				return fmt.Errorf("framing.stages[%d]: empty stage", i)
 			}
-			l, err := compileFields(s.Header, names, nfields, false)
+			l, err := compileFields(s.Header, names, nfields, true)
 			if err != nil {
 				return fmt.Errorf("framing.stages[%d]: %w", i, err)
 			}
@@ -899,11 +911,59 @@ func (p *Program) compileFraming(fr *FramingSpec, nfields *int, names map[string
 				return fmt.Errorf("field %q: %s fields belong to the outermost header", f.name, d.name)
 			case d.fragOnly && !l.frag:
 				return fmt.Errorf("field %q: %s belongs in a fragment header", f.name, d.name)
+			case !isWire && f.formatTail():
+				return fmt.Errorf("field %q: masked consts, hex, choice, random runs past 8 bytes, lengths of the rest and varints belong to the outermost header", f.name)
 			}
 		}
 	}
+	for li, l := range p.layers {
+		if li != len(p.layers)-1 && len(l.tail) > 0 {
+			return fmt.Errorf("field %q: a choice belongs to the outermost header", l.tail[0].name)
+		}
+	}
+	if w.level >= levelFormatTail {
+		p.level = max(p.level, levelFramingTail)
+	}
 	if err := p.compileControl(ws, w); err != nil {
 		return err
+	}
+	// The no-amplification rule compares a reply with the datagram that
+	// draws it, header to header; a tail drawn per datagram could make the
+	// reply's longer.
+	if len(p.hsReply) > 0 && w.tailMin != w.tailMax {
+		return errors.New("handshake.responder: a reply's header must be no longer than its trigger's, so a header with replies needs choices whose options share a length")
+	}
+	for _, f := range w.fields {
+		if f.kind != fLength || !f.varint && f.lenOf != lenRest {
+			continue
+		}
+		if f.lenOf == lenPadding {
+			return fmt.Errorf("field %q: a padding length is plain", f.name)
+		}
+		// Its value at the shortest and the longest datagram must fit. A
+		// data datagram carries every inner header but a fragment stage's
+		// inside the outermost one, and a control message none.
+		inner := 0
+		for li, l := range p.layers[:len(p.layers)-1] {
+			if p.frag == nil || li != 0 {
+				inner += l.hdrLen
+			}
+		}
+		for _, m := range p.msgs {
+			if !m.payload {
+				inner = 0
+			}
+		}
+		lo := inner // the outermost header's payload
+		if f.lenOf != lenPayload {
+			lo += w.hdrLen + w.tailMin
+		}
+		if _, ok := f.lengthAt(lo); !ok {
+			return fmt.Errorf("field %q: can't hold the length of the shortest datagram", f.name)
+		}
+		if _, ok := f.lengthAt(p.lim.wire); !ok {
+			return fmt.Errorf("field %q: too narrow for %d-byte datagrams", f.name, p.lim.wire)
+		}
 	}
 	if w.tagField >= 0 {
 		p.needsKey = true
@@ -941,7 +1001,7 @@ func (p *Program) compileFraming(fr *FramingSpec, nfields *int, names map[string
 		return fmt.Errorf("framing: %d echoed fields, over the cap of %d (per-peer state is fixed-size)", p.recvSlots, maxRecvSlots)
 	}
 	for _, l := range p.layers {
-		p.overhead += l.hdrLen
+		p.overhead += l.hdrLen + l.tailMax // a tail's longest
 	}
 	if p.lim.wire-p.overhead < minInitialLength {
 		return fmt.Errorf("framing: a %d-byte wire cap less %d bytes of overhead can't carry QUIC's %d-byte Initial", p.lim.wire, p.overhead, minInitialLength)
@@ -1571,7 +1631,8 @@ func (p *Program) isSalamanderTail(layers []*layer) bool {
 		return false
 	}
 	l := layers[0]
-	return len(l.fields) == 1 && l.fields[0].kind == fRandom && l.fields[0].bits == 64 && l.pad == nil && p.cipher.saltOff == 0
+	// A stock inbound reads a fixed 8-byte salt and nothing after it.
+	return len(l.fields) == 1 && len(l.tail) == 0 && l.fields[0].kind == fRandom && l.fields[0].bits == 64 && l.pad == nil && p.cipher.saltOff == 0
 }
 
 func (p *Program) matchSalamander() bool {
@@ -1658,8 +1719,8 @@ func (p *Program) Class() Class { return p.class }
 // Level is the minimum glamour_v1.N client feature level the spec needs.
 func (p *Program) Level() int { return p.level }
 
-// MaxOverhead is the fixed framing overhead per wire datagram: the bytes of
-// every header the stages add.
+// MaxOverhead is the largest framing overhead per wire datagram: the bytes
+// of every header the stages add, with the outermost one's longest tail.
 func (p *Program) MaxOverhead() int { return p.overhead }
 
 // Hash is the SHA-256 of the spec's canonical JSON: the bandit arm ID.

@@ -222,15 +222,17 @@ overhead per datagram from the stages. `expect.overhead` is an optional
 assertion that fails compilation if it is wrong. It costs nothing and catches
 mistakes in review.
 
-**Two size quantities, kept separate.** *Framing overhead* is the fixed number
-of bytes the stages add to every datagram (headers, tags); it is what the MTU
+**Two size quantities, kept separate.** *Framing overhead* is the number of
+bytes the stages add to every datagram (headers, tags), at most: an outermost
+header with a variable tail (§17.3) counts its longest. It is what the MTU
 rule in §6 constrains, and what `expect.overhead` and `MaxOverhead` mean.
 *Padding expansion* is variable: a padding stage may grow a small datagram up
 to its size ceiling (for example a 100-byte datagram padded to 1200). Padding
 is bounded by its ceiling, not by the framing overhead, and the ceiling itself
 must leave room for the framing overhead within the path budget. So the wire
 length of input x is at most max(len(x), padding ceiling) + framing overhead,
-and exactly len(x) + framing overhead for a spec with no padding.
+and exactly len(x) + framing overhead for a spec with no padding and no
+variable tail.
 
 ### Distributions
 
@@ -1472,7 +1474,8 @@ thing for older quic-go. So the rule is that glamour conns never expose
    callbacks on the fd path. The new interface would be
    `ShapeSegments(dst, b []byte, seg int, addr) (out []byte, outSeg int)` plus
    an in-place `UnshapeBatch(ms []ipv4.Message)` after `ReadBatch`. Specs with
-   a fixed overhead and no padding (utpshape, Salamander) keep GSO, since the
+   a fixed overhead, no padding and no variable header tail (utpshape,
+   Salamander) keep GSO, since the
    segment size simply grows by O. Specs with variable size can't use GSO
    (every segment except the last must be the same size), so they fall back to
    `sendmmsg` through the existing `segmentWriter`. This needs either an
@@ -1589,7 +1592,7 @@ instead of `UTP{}`; nothing else in `transport/hy2` changes. P2P has its own nee
   - `Decode(Encode(x)) == x`.
   - Wire length ≤ max(len(x), padding ceiling) + `MaxOverhead` (framing
     overhead; see §3), and exactly len(x) + `MaxOverhead` for specs without
-    padding.
+    padding or a variable tail (§17.3), whose shorter draws make it less.
   - Replies ≤ 1 per received datagram and no longer than it.
   - `AllocsPerRun == 0`.
 - **Fuzzing:** `go test -fuzz` on `Parse` and `Compile` with arbitrary JSON:
@@ -2081,7 +2084,8 @@ That makes growth safe:
   may sit (any header, only the outermost, only a fragment header, an
   inject template, and for a template's `length` only `of: datagram` or
   `rest`). The compiler and the vocab's template schema both read it.
-  From `glamour_v1.6` a template, though never a framing header, also
+  From `glamour_v1.6` a template (and from `glamour_v1.7` the outermost
+  framing header, below) also
   takes:
   - a `const` with a `mask`: it fixes only the bits the mask sets, and the
     rest stay random (QUIC's type bits, a reserved version's nibbles);
@@ -2107,9 +2111,21 @@ That makes growth safe:
   (§17.4) proves every content's bits from its layout, with no
   hand-written bit patterns left, and tests parse every builder's output
   under its layout so the two can't drift. A fuzz target does the same for
-  any template that compiles. Framing headers keep fixed fields: parsing a
-  variable tail on the server, with IV ranges and the tag before it, is
-  G3a3.
+  any template that compiles. From `glamour_v1.7` the outermost framing
+  header takes the same elements and tail, so a declared framing can look
+  like a QUIC long header or a DNS message end to end; inner and fragment
+  headers keep fixed fields. Everything both ends must agree on sits in
+  the header's fixed prefix: the tag, the message and conn_id fields, a
+  padding length, and the cipher's IV ranges and nonce fields. The server
+  checks the prefix, then the tag if the header has one, then reads the
+  tail with one cursor: with a tag, a datagram without the key never
+  reaches the tail, and without one the scan is still linear, as a
+  choice's options are prefix-free. The cipher and the inner stages start
+  where the tail ends. Overhead and the padding cap
+  count the longest tail, and a header with handshake replies needs choices
+  whose options share a length, so no reply outgrows its trigger (§5). A
+  spec's bytes per seed don't change unless its outermost header uses these
+  elements.
 - **Reuse.** A spec's `defs` name step lists, and `{ "use": "name", "with":
   { ... } }` expands one, with parameters, at compile time. A def declares
   its parameters with defaults, `"params": { "pieces": { "uniform": [2, 4]
@@ -2312,7 +2328,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: variable tails in framing headers, parsed by the server. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
