@@ -2348,36 +2348,39 @@ the stack builds the content, a pluggable backend applies the rules.
   a network change, an exchange in flight across it recording nothing. The
   resolvers are the caller's: lantern-box's `dnspool` wraps a client with
   its locale's list, and `interop`'s live test takes them from
-  `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged. G3b3 supplies
-  those lists. A `DNSProfile` is the data for one country: resolvers,
-  strategies (specs, null meaning unshaped) and addresses to reject.
-  `ClientConfig` compiles it into a `DNSClientConfig` whose `Accept` refuses
-  an answer carrying an address in the reject list, so the client keeps
-  listening for the real one. There is no global list: every range an
-  injector answers with is some public name's answer somewhere (loopback for
-  localtest.me and blocklists, 0.0.0.0 and private ranges for nip.io,
-  multicast for IANA's MCAST.NET), so even Iran's 10.10.34.0/24 is in Iran's
-  measured list, and no entry may span more than a /8 of IPv4 or a /32 of
-  IPv6. An injector that forges NXDOMAIN or an empty answer isn't caught
-  this way: an answer without addresses passes. Profiles are measured, not
-  written by hand: `glamour dns probe`, run in-country, sends every test
-  name under every strategy, and unshaped, to every candidate resolver
-  (Soar's per-country lists, passed in as data), and records every response
-  that pairs, not only the first, and when it came. Each is judged against a
-  trusted path, DoH through a proxy out of the country: honest if an address
-  matches the trusted answer's or lies in the same AS (looked up over the
-  same path, from Team Cymru's DNS), poisoned if none does. `glamour dns
-  select` turns a report into a profile: the resolvers that answered
-  honestly, strategies picked greedily to cover the most (resolver, name)
-  pairs, unshaped last if it works anywhere, and as the reject list the
-  addresses all three kinds of evidence hold against: poisoned for two or
-  more unrelated names, never in any trusted answer, and, from in-country,
-  completing no TLS handshake with a valid certificate for any of those
-  names. One differing answer isn't enough, as CDNs and in-ISP caches answer
-  in-country with addresses in other ASes, and an address on the list is
-  refused for every name. G3b4 delivers it: lantern-cloud's per-country DNS
-  section carries the profile, and a lantern-box DNS server type wraps a
-  `DNSClient` as a `dnspool` member.
+  `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged, as does its
+  probe test, with `GLAMOUR_DNS_NAMES`, `GLAMOUR_DOH` and
+  `GLAMOUR_DOH_PROXY`. G3b3 supplies those lists. A `DNSProfile` is the data
+  for one country: resolvers, strategies (specs, null meaning unshaped) and
+  addresses to reject. `ClientConfig` compiles it into a `DNSClientConfig`
+  whose `Accept` refuses an answer carrying an address in the reject list,
+  so the client keeps listening for the real one. There is no global list:
+  every range an injector answers with is some public name's answer
+  somewhere (loopback for localtest.me and blocklists, 0.0.0.0 and private
+  ranges for nip.io, multicast for IANA's MCAST.NET), so even Iran's
+  10.10.34.0/24 is in Iran's measured list, and no entry may span more than
+  a /8 of IPv4 or a /32 of IPv6. An injector that forges NXDOMAIN or an
+  empty answer isn't caught this way: an answer without addresses passes.
+  Profiles are measured, not written by hand: `glamour dns probe`, run
+  in-country, sends every test name under every strategy, and unshaped, to
+  every candidate resolver (Soar's per-country lists, passed in as data),
+  and records every response that pairs, not only the first, and when it
+  came. Each is judged against a trusted path, DoH through a proxy out of
+  the country: honest if an address matches the trusted answer's or lies in
+  the same AS (looked up over the same path, from Team Cymru's DNS),
+  poisoned if none does. `glamour dns select` turns a report into a profile:
+  the resolvers that answered honestly, strategies picked greedily to cover
+  the most (resolver, name) pairs, then every other shape that answered
+  honestly somewhere as fallbacks, should the censor learn one (the client
+  tries them all within its budget), unshaped last if it works anywhere, and
+  as the reject list the addresses all three kinds of evidence hold against:
+  poisoned for two or more unrelated names, never in any trusted answer,
+  and, from in-country, completing no TLS handshake with a valid certificate
+  for any of those names. One differing answer isn't enough, as CDNs and
+  in-ISP caches answer in-country with addresses in other ASes, and an
+  address on the list is refused for every name. G3b4 delivers it:
+  lantern-cloud's per-country DNS section carries the profile, and a
+  lantern-box DNS server type wraps a `DNSClient` as a `dnspool` member.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape

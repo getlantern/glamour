@@ -1,0 +1,417 @@
+package glamour
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeTrusted answers from maps: names to addresses (none: NXDOMAIN),
+// addresses to ASes.
+type fakeTrusted struct {
+	names map[string][]string
+	asns  map[string][]uint32
+	fail  map[string]bool
+}
+
+func (f *fakeTrusted) Lookup(_ context.Context, name string, _ uint16) (DNSTrustedAnswer, error) {
+	if f.fail[name] {
+		return DNSTrustedAnswer{}, errors.New("trusted path down")
+	}
+	addrs, ok := f.names[name]
+	if !ok {
+		return DNSTrustedAnswer{Rcode: 3}, nil
+	}
+	var out []netip.Addr
+	for _, a := range addrs {
+		out = append(out, netip.MustParseAddr(a))
+	}
+	return DNSTrustedAnswer{Addrs: out}, nil
+}
+
+func (f *fakeTrusted) ASNs(_ context.Context, a netip.Addr) ([]uint32, error) {
+	return f.asns[a.String()], nil
+}
+
+func rawSpecs(t *testing.T, steps ...string) []json.RawMessage {
+	t.Helper()
+	var out []json.RawMessage
+	for _, s := range steps {
+		if s == "" {
+			out = append(out, json.RawMessage("null"))
+			continue
+		}
+		out = append(out, json.RawMessage(dnsSpec(s)))
+	}
+	return out
+}
+
+func TestProbeDNS(t *testing.T) {
+	ok, inject, silent, dropmulti := newFakeResolver(t), newFakeResolver(t, "inject"), newFakeResolver(t, "silent"), newFakeResolver(t, "dropmulti")
+	cfg := DNSProbeConfig{
+		Country:    "XX",
+		Resolvers:  []netip.AddrPort{ok.addr(), inject.addr(), silent.addr(), dropmulti.addr()},
+		Strategies: rawSpecs(t, caseQ, multiQ, ""),
+		Names:      []string{"a.example", "b.example"},
+		Trusted:    &fakeTrusted{names: map[string][]string{"a.example": {"192.0.2.1"}, "b.example": {"192.0.2.1"}}},
+		TLSCheck:   func(context.Context, netip.Addr, string) bool { return false },
+		Wait:       300 * time.Millisecond,
+		Seed:       &[32]byte{},
+	}
+	rep, err := ProbeDNS(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Country != "XX" || len(rep.Resolvers) != 4 || len(rep.Names) != 2 || len(rep.Results) != 4*3*2 {
+		t.Fatalf("report shape: %+v", rep)
+	}
+	got := map[[3]int]DNSProbeResult{}
+	for _, r := range rep.Results {
+		got[[3]int{r.Resolver, r.Strategy, r.Name}] = r
+	}
+	for ni := range 2 {
+		for si := range 3 {
+			if si == 1 { // the fake, like 8.8.8.8, refuses two questions with FORMERR
+				for ri := range 2 {
+					if v := got[[3]int{ri, si, ni}]; v.Verdict != "error" || v.Responses[0].Rcode != 1 {
+						t.Errorf("multi-question at %d: %+v", ri, v)
+					}
+				}
+			} else {
+				if v := got[[3]int{0, si, ni}]; v.Verdict != "honest" || v.Injected {
+					t.Errorf("ok resolver, strategy %d name %d: %+v", si, ni, v)
+				}
+				if v := got[[3]int{1, si, ni}]; v.Verdict != "honest" || !v.Injected || len(v.Responses) != 2 || v.Responses[0].Verdict != "poisoned" {
+					t.Errorf("injecting resolver, strategy %d name %d: %+v", si, ni, v)
+				}
+			}
+			if v := got[[3]int{2, si, ni}]; v.Verdict != "silent" {
+				t.Errorf("silent resolver: %+v", v)
+			}
+		}
+		if v := got[[3]int{3, 1, ni}]; v.Verdict != "silent" {
+			t.Errorf("multi-question at the dropping resolver: %+v", v)
+		}
+		if v := got[[3]int{3, 0, ni}]; v.Verdict != "honest" {
+			t.Errorf("case at the dropping resolver: %+v", v)
+		}
+	}
+	if len(rep.Suspects) != 1 || rep.Suspects[0].Addr != "10.0.0.1" || len(rep.Suspects[0].Names) != 2 ||
+		rep.Suspects[0].InTrusted || rep.Suspects[0].TLSValid == nil || *rep.Suspects[0].TLSValid {
+		t.Fatalf("suspects %+v", rep.Suspects)
+	}
+	// The report survives JSON, and select makes a profile of it.
+	b, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back DNSProbeReport
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	p, err := SelectDNSProfile(&back, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Resolvers) != 3 || p.Resolvers[2] != dropmulti.addr().String() {
+		t.Errorf("resolvers %v", p.Resolvers)
+	}
+	if len(p.Strategies) != 2 || string(p.Strategies[0]) != dnsSpec(caseQ) || string(p.Strategies[1]) != "null" {
+		t.Errorf("strategies %s", p.Strategies)
+	}
+	if len(p.Reject) != 1 || p.Reject[0] != "10.0.0.1/32" {
+		t.Errorf("reject %v", p.Reject)
+	}
+	if p.Country != "XX" {
+		t.Errorf("country %q", p.Country)
+	}
+}
+
+func TestProbeDNSConfig(t *testing.T) {
+	f := newFakeResolver(t)
+	base := DNSProbeConfig{Resolvers: []netip.AddrPort{f.addr()}, Strategies: rawSpecs(t, ""), Names: []string{"a.example"}, Trusted: &fakeTrusted{}}
+	for want, mod := range map[string]func(*DNSProbeConfig){
+		"are all needed":     func(c *DNSProbeConfig) { c.Names = nil },
+		"no trusted path":    func(c *DNSProbeConfig) { c.Trusted = nil },
+		"no dns.query rules": func(c *DNSProbeConfig) { c.Strategies = []json.RawMessage{json.RawMessage(`{"shaping":1}`)} },
+		"strategy 0":         func(c *DNSProbeConfig) { c.Strategies = []json.RawMessage{json.RawMessage(`{"shaping":99}`)} },
+	} {
+		c := base
+		mod(&c)
+		if _, err := ProbeDNS(context.Background(), c); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v", want, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ProbeDNS(ctx, base); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+}
+
+func TestProbeJudge(t *testing.T) {
+	tr := &fakeTrusted{asns: map[string][]uint32{"192.0.2.1": {64500}, "198.51.100.7": {64500}, "203.0.113.9": {64999}}}
+	j := newProbeJudge(tr)
+	has := &DNSTrustedAnswer{Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}
+	nx := &DNSTrustedAnswer{Rcode: 3}
+	tc := answer(0, "203.0.113.9")
+	tc[2] |= 0x02
+	for _, c := range []struct {
+		msg  []byte
+		t    *DNSTrustedAnswer
+		want string
+	}{
+		{answer(0, "192.0.2.1"), has, "honest"},
+		{answer(0, "198.51.100.7"), has, "honest"}, // the same AS: a CDN's other edge
+		{answer(0, "203.0.113.9"), has, "poisoned"},
+		{answer(0, "203.0.113.9", "192.0.2.1"), has, "honest"},
+		{answer(0, "::ffff:192.0.2.1"), has, "honest"},
+		{answer(0), has, "empty"},
+		{answer(3), has, "empty"}, // a forged NXDOMAIN
+		{answer(3), nx, "honest"},
+		{answer(0), nx, "empty"}, // no data, for a name that doesn't exist
+		{answer(0, "192.0.2.1"), nx, "poisoned"},
+		{answer(2), has, "error"},
+		{answer(0, "192.0.2.1"), nil, "unjudged"},
+		{tc, has, "unjudged"},
+	} {
+		if got := j.judge(context.Background(), probeResp{msg: c.msg}, c.t, "a.example"); got.Verdict != c.want {
+			t.Errorf("%v (rcode %d) against %v: got %s, want %s", DNSAnswerAddrs(c.msg), c.msg[3]&0x0f, c.t, got.Verdict, c.want)
+		}
+	}
+	// 203.0.113.9 out of AS, and 192.0.2.1 for a name that doesn't exist.
+	if len(j.poisoned) != 2 || !j.poisoned[netip.MustParseAddr("203.0.113.9")]["a.example"] || !j.poisoned[netip.MustParseAddr("192.0.2.1")]["a.example"] {
+		t.Errorf("poisoned %v", j.poisoned)
+	}
+}
+
+// A failed trusted lookup leaves its name's answers unjudged, not
+// poisoned, and a name with no honest answer anywhere is no reason to
+// drop the rest.
+func TestProbeDNSUnjudged(t *testing.T) {
+	f := newFakeResolver(t)
+	rep, err := ProbeDNS(context.Background(), DNSProbeConfig{
+		Resolvers: []netip.AddrPort{f.addr()}, Strategies: rawSpecs(t, ""), Names: []string{"a.example", "down.example"},
+		Trusted: &fakeTrusted{names: map[string][]string{"a.example": {"192.0.2.1"}}, fail: map[string]bool{"down.example": true}},
+		Wait:    200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Names[1].Error == "" || rep.Results[1].Verdict != "unjudged" || len(rep.Suspects) != 0 {
+		t.Fatalf("%+v %+v", rep.Names[1], rep.Results[1])
+	}
+	if p, err := SelectDNSProfile(rep, DNSSelectOptions{}); err != nil || len(p.Resolvers) != 1 {
+		t.Fatalf("%v %v", p, err)
+	}
+}
+
+func TestSelectDNSProfile(t *testing.T) {
+	yes, no := true, false
+	r := &DNSProbeReport{
+		Country:    "XX",
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53", "192.0.2.12:53", "192.0.2.13:53"},
+		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":4}}`, "", multiQ, `{"pad":{"trail":8}}`, `{"pad":{"trail":2}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
+		Suspects: []DNSProbeSuspect{
+			{Addr: "203.0.113.1", Names: []string{"a", "b"}, TLSValid: &no},
+			{Addr: "203.0.113.2", Names: []string{"a"}, TLSValid: &no},                       // one name
+			{Addr: "203.0.113.3", Names: []string{"a", "b"}, InTrusted: true, TLSValid: &no}, // trusted
+			{Addr: "203.0.113.4", Names: []string{"a", "b"}, TLSValid: &yes},                 // valid TLS
+			{Addr: "203.0.113.5", Names: []string{"a", "b"}},                                 // unchecked
+			{Addr: "2001:db8::66", Names: []string{"a", "c"}, TLSValid: &no},
+		},
+	}
+	h := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest"}
+	}
+	r.Results = []DNSProbeResult{
+		// Resolver 1 answers every name: pad for a and b, multiQ for c.
+		h(1, 1, 0), h(1, 1, 1), h(1, 3, 2),
+		// Resolver 0 answers two: case for a, pad for b; unshaped for a.
+		h(0, 0, 0), h(0, 1, 1), h(0, 2, 0),
+		// Resolver 3 answers one, by case and by both other pads, which
+		// add nothing to the cover; pad 2 also at resolver 1.
+		h(3, 0, 2), h(3, 4, 2), h(3, 5, 2), h(1, 5, 0),
+		// Resolver 2 answers nothing honestly.
+		{Resolver: 2, Strategy: 0, Name: 0, Verdict: "poisoned"},
+		// Out of range: ignored.
+		h(9, 0, 0), h(0, 9, 0), h(0, 0, 9),
+	}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(p.Resolvers, " ") != "192.0.2.11:53 192.0.2.10:53 192.0.2.13:53" {
+		t.Errorf("resolvers %v", p.Resolvers)
+	}
+	// pad covers (1,a) (1,b) (0,b): 3; then case (0,a) (3,c): 2; then
+	// multiQ (1,c): 1; then the fallbacks, pad 2 (2 honest) before pad 8
+	// (1); unshaped last.
+	var got []string
+	for _, s := range p.Strategies {
+		got = append(got, string(s))
+	}
+	want := []string{dnsSpec(`{"pad":{"trail":4}}`), dnsSpec(caseQ), dnsSpec(multiQ), dnsSpec(`{"pad":{"trail":2}}`), dnsSpec(`{"pad":{"trail":8}}`), "null"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("strategies\n got %v\nwant %v", got, want)
+	}
+	if strings.Join(p.Reject, " ") != "203.0.113.1/32 2001:db8::66/128" {
+		t.Errorf("reject %v", p.Reject)
+	}
+	if p, err := SelectDNSProfile(r, DNSSelectOptions{MaxResolvers: 1}); err != nil || len(p.Resolvers) != 1 || len(p.Strategies) != 3 { // pad 4, multiQ, then pad 2
+		t.Errorf("max 1: %v %v", p, err)
+	}
+	r.Results = r.Results[10:11]
+	if _, err := SelectDNSProfile(r, DNSSelectOptions{}); err == nil {
+		t.Error("no honest resolver, yet a profile")
+	}
+}
+
+// dohServer answers DoH POSTs: names to A addresses, and Team Cymru's
+// TXT for addresses.
+func dohServer(t *testing.T, a map[string]string, txt map[string]string) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/dns-message" {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		q, _ := io.ReadAll(r.Body)
+		if binary.BigEndian.Uint16(q) != 0 {
+			http.Error(w, "nonzero ID", 400)
+			return
+		}
+		name := dnsQueryName(q)
+		resp := append([]byte(nil), q...)
+		resp[2], resp[3] = 0x81, 0x80
+		switch {
+		case name == "broken.example":
+			resp[0] = 1 // not the query's ID
+		case a[name] != "":
+			resp[7] = 1
+			ip := netip.MustParseAddr(a[name]).As4()
+			resp = append(resp, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
+			resp = append(resp, ip[:]...)
+		case txt[name] != "":
+			resp[7] = 1
+			v := txt[name]
+			resp = append(resp, 0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60)
+			resp = binary.BigEndian.AppendUint16(resp, uint16(len(v)+1))
+			resp = append(resp, byte(len(v)))
+			resp = append(resp, v...)
+		case name == "servfail.example":
+			resp[3] = 0x82
+		default:
+			resp[3] = 0x83
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(resp)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// dnsQueryName is a query's question name, dotted.
+func dnsQueryName(q []byte) string {
+	l, _, ok := readDNSName(q, dnsHeaderLen)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for at := 0; at < len(l) && l[at] != 0; at += 1 + int(l[at]) {
+		parts = append(parts, string(l[at+1:at+1+int(l[at])]))
+	}
+	return strings.Join(parts, ".")
+}
+
+func TestDoHResolver(t *testing.T) {
+	s := dohServer(t, map[string]string{"a.example": "192.0.2.1"},
+		map[string]string{"1.2.0.192.origin.asn.cymru.com": "64500 64501 | 192.0.2.0/24 | ZZ | test | 2026-01-01"})
+	d := &DoHResolver{URL: s.URL, Client: s.Client()}
+	ctx := context.Background()
+	got, err := d.Lookup(ctx, "a.example", 1)
+	if err != nil || got.Rcode != 0 || len(got.Addrs) != 1 || got.Addrs[0] != netip.MustParseAddr("192.0.2.1") {
+		t.Fatalf("lookup: %+v %v", got, err)
+	}
+	if got, err := d.Lookup(ctx, "nx.example", 1); err != nil || got.Rcode != 3 || len(got.Addrs) != 0 {
+		t.Fatalf("nxdomain: %+v %v", got, err)
+	}
+	for _, n := range []string{"servfail.example", "broken.example"} {
+		if _, err := d.Lookup(ctx, n, 1); err == nil {
+			t.Errorf("%s: no error", n)
+		}
+	}
+	asns, err := d.ASNs(ctx, netip.MustParseAddr("192.0.2.1"))
+	if err != nil || len(asns) != 2 || asns[0] != 64500 || asns[1] != 64501 {
+		t.Fatalf("asns %v %v", asns, err)
+	}
+	if asns, err := d.ASNs(ctx, netip.MustParseAddr("192.0.2.2")); err != nil || len(asns) != 0 {
+		t.Fatalf("no AS: %v %v", asns, err)
+	}
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no", 503) }))
+	defer down.Close()
+	if _, err := (&DoHResolver{URL: down.URL}).Lookup(ctx, "a.example", 1); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Errorf("an HTTP error: %v", err)
+	}
+}
+
+func TestCymruName(t *testing.T) {
+	for in, want := range map[string]string{
+		"192.0.2.1":        "1.2.0.192.origin.asn.cymru.com",
+		"::ffff:192.0.2.1": "1.2.0.192.origin.asn.cymru.com",
+		"2001:db8::1":      "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.origin6.asn.cymru.com",
+	} {
+		if got := cymruName(netip.MustParseAddr(in)); got != want {
+			t.Errorf("%s: got %s", in, got)
+		}
+	}
+}
+
+// Only suspects that could be rejected are checked over TLS: two or more
+// names, in no trusted answer.
+func TestProbeSuspects(t *testing.T) {
+	j := newProbeJudge(&fakeTrusted{})
+	for a, names := range map[string][]string{"203.0.113.1": {"a"}, "203.0.113.2": {"a", "b"}, "203.0.113.3": {"a", "b", "c", "d"}} {
+		j.poisoned[netip.MustParseAddr(a)] = map[string]bool{}
+		for _, n := range names {
+			j.poisoned[netip.MustParseAddr(a)][n] = true
+		}
+	}
+	j.inTrusted[netip.MustParseAddr("203.0.113.2")] = true
+	calls := map[string]int{}
+	got := j.suspects(context.Background(), &DNSProbeReport{}, func(_ context.Context, a netip.Addr, n string) bool {
+		calls[a.String()]++
+		return false
+	})
+	if len(got) != 3 || got[0].TLSValid != nil || got[1].TLSValid != nil || got[2].TLSValid == nil || *got[2].TLSValid {
+		t.Fatalf("%+v", got)
+	}
+	if len(calls) != 1 || calls["203.0.113.3"] != suspectTLSNames {
+		t.Fatalf("checked %v", calls)
+	}
+}
+
+// A response that doesn't pair with the query, such as another's, isn't
+// recorded.
+func TestProbeDNSIgnoresStrays(t *testing.T) {
+	f := newFakeResolver(t, "stray")
+	rep, err := ProbeDNS(context.Background(), DNSProbeConfig{
+		Resolvers: []netip.AddrPort{f.addr()}, Strategies: rawSpecs(t, ""), Names: []string{"a.example"},
+		Trusted: &fakeTrusted{names: map[string][]string{"a.example": {"192.0.2.1"}}}, Wait: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := rep.Results[0]; r.Verdict != "honest" || len(r.Responses) != 1 {
+		t.Fatalf("%+v", r)
+	}
+}

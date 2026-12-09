@@ -5,6 +5,7 @@
 //	glamour hash    <spec.json | builtin:NAME>   the bandit arm ID
 //	glamour list                                 built-in specs
 //	glamour vocab   [--level N]                  the rule grammar as a JSON Schema
+//	glamour dns probe|select ...                 measure DNS strategies in-country
 package main
 
 import (
@@ -22,6 +23,8 @@ func main() {
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	switch cmd {
+	case "dns":
+		dnsCmd(args)
 	case "list":
 		for _, n := range glamour.BuiltinNames() {
 			fmt.Println(n)
@@ -111,7 +114,7 @@ func load(arg string, strict bool) (*glamour.Program, error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: glamour explain|check|hash <spec.json | builtin:NAME> | glamour list | glamour vocab [--level N]")
+	fmt.Fprintln(os.Stderr, "usage: glamour explain|check|hash <spec.json | builtin:NAME> | glamour list | glamour vocab [--level N] | glamour dns probe|select ...")
 	os.Exit(2)
 }
 
