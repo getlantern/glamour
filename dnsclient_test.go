@@ -35,6 +35,7 @@ type fakeResolver struct {
 	lastID                                atomic.Uint32
 	dropNext                              atomic.Int32 // drops this many queries, as loss does
 	servfailMulti                         bool         // SERVFAIL to a query of more than one question
+	refuseLate                            atomic.Bool  // turns on injectrefused with late, warm
 	queries                               atomic.Int32
 }
 
@@ -123,11 +124,16 @@ func (f *fakeResolver) serve() {
 			}
 			continue
 		}
-		if f.injectrefused {
+		if f.injectrefused || f.refuseLate.Load() {
 			f.pc.WriteTo(reply(5, [4]byte{}, false), from)
-			if f.late {
-				r := reply(0, [4]byte{192, 0, 2, 1}, true)
-				go func() { time.Sleep(500 * time.Millisecond); f.pc.WriteTo(r, from) }()
+			if f.late || f.refuseLate.Load() {
+				// The real answer: 300 ms late cold, inside the first
+				// grace; 500 ms warm, past a loopback round trip's grace.
+				r, wait := reply(0, [4]byte{192, 0, 2, 1}, true), 300*time.Millisecond
+				if f.refuseLate.Load() {
+					wait = 500 * time.Millisecond
+				}
+				go func() { time.Sleep(wait); f.pc.WriteTo(r, from) }()
 				continue
 			}
 		}
@@ -240,7 +246,7 @@ func TestDNSClientLossDoesntDemote(t *testing.T) {
 	if _, err := ask(t, c, 2, "a.example"); err != nil {
 		t.Fatal(err)
 	}
-	if order := c.strategyOrder(0); order[0] != 0 {
+	if order, _ := c.strategyOrder(0); order[0] != 0 {
 		t.Fatalf("after one loss the order is %v", order)
 	}
 }
@@ -300,8 +306,9 @@ func TestDNSClientOutlastsInjection(t *testing.T) {
 	}
 }
 
-// A forged REFUSED ahead of a real answer that comes 500 ms later doesn't
-// win; nor does a stray ID.
+// A forged REFUSED ahead of a real answer that comes 300 ms later doesn't
+// win before the resolver has a round trip (the first grace is 500 ms);
+// nor does a stray ID.
 func TestDNSClientOutlastsForgedErrors(t *testing.T) {
 	f := newFakeResolver(t, "injectrefused", "late")
 	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Strategies: []*Program{strategy(t, caseQ)}})
@@ -356,11 +363,10 @@ func TestDNSClientServfail(t *testing.T) {
 	if _, err := ask(t, c, 2, "a.example"); err != nil {
 		t.Fatal(err)
 	}
-	// Errors don't count toward the two-attempt budget: two SERVFAILs,
-	// then the third strategy answers.
+	// A shape's SERVFAIL passes to the next strategy, which answers.
 	g := newFakeResolver(t, "servfailmulti")
 	c = client(t, DNSClientConfig{Resolvers: []netip.AddrPort{g.addr()}, Timeout: 300 * time.Millisecond,
-		Strategies: []*Program{strategy(t, multiQ), strategy(t, `{"insert":{"record":"question","copy":"labels"}}`), strategy(t, caseQ)}})
+		Strategies: []*Program{strategy(t, multiQ), strategy(t, caseQ)}})
 	if _, err := ask(t, c, 3, "a.example"); err != nil {
 		t.Fatalf("errors cut the strategies short: %v", err)
 	}
@@ -438,5 +444,112 @@ func TestDNSClientTruncatedAndConfig(t *testing.T) {
 	}
 	if _, err := NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{tc.addr()}, Strategies: []*Program{compileSpec(t, `{"shaping":1}`)}}); err == nil {
 		t.Fatal("a strategy without dns.query rules")
+	}
+}
+
+// One loss on a cold start can't pin the next strategy: the one that was
+// tried and lost goes behind it only until recentFor passes, then it is
+// probed again in the caller's order.
+func TestDNSClientColdLossReprobes(t *testing.T) {
+	f := newFakeResolver(t)
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Timeout: 150 * time.Millisecond,
+		Strategies: []*Program{strategy(t, caseQ), nil}})
+	f.dropNext.Store(1)
+	if _, err := ask(t, c, 1, "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	if order, _ := c.strategyOrder(0); order[0] != 1 {
+		t.Fatalf("after the lost try the order is %v", order)
+	}
+	c.mu.Lock()
+	c.res[0].tried[0] = time.Now().Add(-recentFor - time.Second)
+	c.mu.Unlock()
+	if order, _ := c.strategyOrder(0); order[0] != 0 {
+		t.Fatalf("after recentFor the preferred shape isn't probed first: %v", order)
+	}
+	if _, err := ask(t, c, 2, "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	if order, ok := c.strategyOrder(0); order[0] != 0 || !ok[0] {
+		t.Fatalf("the probe's answer didn't restore it: %v %v", order, ok)
+	}
+}
+
+// deadlineless is a routed conn that ignores deadlines.
+type deadlineless struct{ net.Conn }
+
+func (deadlineless) SetDeadline(time.Time) error     { return nil }
+func (deadlineless) SetReadDeadline(time.Time) error { return nil }
+
+// The timeout holds on a conn without deadlines.
+func TestDNSClientTimeoutWithoutDeadlines(t *testing.T) {
+	dead := newFakeResolver(t, "silent")
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{dead.addr()}, Timeout: 100 * time.Millisecond,
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			conn, err := d.DialContext(ctx, network, addr)
+			return deadlineless{conn}, err
+		}})
+	start := time.Now()
+	if _, err := ask(t, c, 1, "a.example"); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("got %v after %v", err, time.Since(start))
+	}
+}
+
+// Error rcodes have a budget: a name every resolver answers SERVFAIL
+// costs a few graces per resolver, not one per strategy.
+func TestDNSClientErrorBudget(t *testing.T) {
+	var rs []netip.AddrPort
+	for range 3 {
+		rs = append(rs, newFakeResolver(t, "servfail").addr())
+	}
+	var strats []*Program
+	for range 6 {
+		strats = append(strats, strategy(t, `{"pad":{"trail":2}}`))
+	}
+	c := client(t, DNSClientConfig{Resolvers: rs, Strategies: append(strats, nil)})
+	start := time.Now()
+	if _, err := ask(t, c, 1, "bad.example"); err == nil || !strings.Contains(err.Error(), "rcode 2") {
+		t.Fatalf("got %v", err)
+	}
+	if el := time.Since(start); el > 3500*time.Millisecond {
+		t.Fatalf("took %v", el)
+	}
+}
+
+// A truncated answer comes back with ErrDNSTruncated even when a strict
+// Accept would refuse its missing records.
+func TestDNSClientTruncatedBeforeAccept(t *testing.T) {
+	tc := newFakeResolver(t, "tc")
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{tc.addr()}, Accept: func(resp []byte) bool { return resp[2]&0x02 == 0 }})
+	if _, err := ask(t, c, 1, "a.example"); !errors.Is(err, ErrDNSTruncated) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Once the resolver has a round trip, the grace after an error rcode is
+// two of them and errorGrace, not the whole timeout, also on a conn
+// without deadlines.
+func TestDNSClientWarmGrace(t *testing.T) {
+	for _, plain := range []bool{true, false} {
+		f := newFakeResolver(t)
+		cfg := DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Strategies: []*Program{strategy(t, caseQ)}}
+		if !plain {
+			cfg.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				conn, err := d.DialContext(ctx, network, addr)
+				return deadlineless{conn}, err
+			}
+		}
+		c := client(t, cfg)
+		if _, err := ask(t, c, 1, "a.example"); err != nil {
+			t.Fatal(err)
+		}
+		f.refuseLate.Store(true) // REFUSED now, the answer only after 500 ms
+		start := time.Now()
+		_, err := ask(t, c, 2, "a.example")
+		if el := time.Since(start); err == nil || el < errorGrace || el > 480*time.Millisecond {
+			t.Fatalf("deadlines %v: got %v after %v", plain, err, el)
+		}
 	}
 }

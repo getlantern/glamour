@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 )
@@ -60,13 +61,14 @@ const (
 	recentFor = 10 * time.Minute
 	// silentRun is how many attempts in a row with no accepted answer and
 	// no error rcode (silence, or only answers Accept refused) pass to the
-	// next resolver.
-	silentRun = 2
+	// next resolver; errorSwitches how many error rcodes do.
+	silentRun     = 2
+	errorSwitches = 2
 	// After an error rcode, which an injector can forge ahead of the real
 	// answer, an attempt keeps listening for two of the resolver's round
 	// trips and errorGrace, or firstGrace before it has a round trip.
 	errorGrace = 300 * time.Millisecond
-	firstGrace = time.Second
+	firstGrace = 500 * time.Millisecond
 )
 
 // ErrDNSTruncated wraps an answer with the TC bit set: the resolver had
@@ -75,8 +77,10 @@ var ErrDNSTruncated = errors.New("glamour: dns client: answer truncated (TC), re
 
 type resolverState struct {
 	answered []time.Time   // per strategy: its last accepted answer here
+	tried    []time.Time   // per strategy: its last attempt here
 	shapers  []*DNSShaper  // per strategy: a shaper is one flow
 	last     time.Time     // the last accepted answer from this resolver
+	lastTry  time.Time     // the last attempt on this resolver
 	rtt      time.Duration // a smoothed answer time, 0 until one answers
 }
 
@@ -115,6 +119,7 @@ func (c *DNSClient) Reset() {
 	c.res = make([]resolverState, len(c.cfg.Resolvers))
 	for i := range c.res {
 		c.res[i].answered = make([]time.Time, len(c.strats))
+		c.res[i].tried = make([]time.Time, len(c.strats))
 		c.res[i].shapers = make([]*DNSShaper, len(c.strats))
 	}
 }
@@ -145,8 +150,9 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 	var errs []error
 	for _, ri := range resolvers {
 		addr := c.cfg.Resolvers[ri]
-		run := 0
-		for _, si := range c.strategyOrder(ri) {
+		run, switches := 0, 0
+		order, recentOK := c.strategyOrder(ri)
+		for _, si := range order {
 			if err := ended(ctx); err != nil {
 				return nil, err
 			}
@@ -156,6 +162,12 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 			if sh := c.shaper(ri, si); sh != nil {
 				shaped = sh.Shape(q)
 			}
+			c.mu.Lock()
+			if c.gen == gen {
+				now := time.Now()
+				c.res[ri].tried[si], c.res[ri].lastTry = now, now
+			}
+			c.mu.Unlock()
 			resp, out, rtt, err := c.attempt(ctx, ri, addr, shaped, q)
 			if err := ended(ctx); err != nil {
 				return nil, err // the caller's deadline or cancel, not the resolver's
@@ -183,7 +195,12 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 				}
 				return resp, nil
 			case outError:
-				run = 0
+				// From the unshaped query, or a shape that answered here
+				// lately, the error is the name's: no other shape mends it.
+				run, switches = 0, switches+1
+				if c.strats[si] == nil || recentOK[si] || switches >= errorSwitches {
+					run = silentRun
+				}
 			default:
 				run++
 			}
@@ -208,41 +225,45 @@ func ended(ctx context.Context) error {
 	return nil
 }
 
-// recent orders 0..n-1 with those whose time is within recentFor first,
-// each group in order.
-func recent(times []time.Time, now time.Time) []int {
-	out := make([]int, 0, len(times))
-	for i, t := range times {
-		if !t.IsZero() && now.Sub(t) < recentFor {
-			out = append(out, i)
+// rank orders 0..n-1 by the caller's order, less those tried within
+// recentFor that haven't answered within it, which go last: a strategy or
+// resolver that answered lately, or hasn't been tried lately, keeps its
+// place, so an answer from a later one can't pin it after one loss, and
+// one that failed is tried again once recentFor passes. ok reports which
+// answered lately.
+func rank(answered, tried []time.Time, now time.Time) (order []int, ok []bool) {
+	ok = make([]bool, len(answered))
+	var later []int
+	for i := range answered {
+		ok[i] = !answered[i].IsZero() && now.Sub(answered[i]) < recentFor
+		if !ok[i] && !tried[i].IsZero() && now.Sub(tried[i]) < recentFor {
+			later = append(later, i)
+		} else {
+			order = append(order, i)
 		}
 	}
-	for i, t := range times {
-		if t.IsZero() || now.Sub(t) >= recentFor {
-			out = append(out, i)
-		}
-	}
-	return out
+	return append(order, later...), ok
 }
 
-// resolverOrder is the resolvers that answered lately, then the rest, and
-// the generation the exchange runs in.
+// resolverOrder is the resolvers in rank order, and the generation the
+// exchange runs in.
 func (c *DNSClient) resolverOrder() ([]int, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	last := make([]time.Time, len(c.res))
+	last, tried := make([]time.Time, len(c.res)), make([]time.Time, len(c.res))
 	for i := range c.res {
-		last[i] = c.res[i].last
+		last[i], tried[i] = c.res[i].last, c.res[i].lastTry
 	}
-	return recent(last, time.Now()), c.gen
+	order, _ := rank(last, tried, time.Now())
+	return order, c.gen
 }
 
-// strategyOrder is resolver ri's strategies that answered there lately,
-// then the rest.
-func (c *DNSClient) strategyOrder(ri int) []int {
+// strategyOrder is resolver ri's strategies in rank order, and which
+// answered there lately.
+func (c *DNSClient) strategyOrder(ri int) ([]int, []bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return recent(c.res[ri].answered, time.Now())
+	return rank(c.res[ri].answered, c.res[ri].tried, time.Now())
 }
 
 // newID gives q a fresh random ID, from the client's seed in tests.
@@ -311,10 +332,16 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 	}
 	defer conn.Close()
 	conn.SetDeadline(deadline)
-	// A cancel, which no deadline expresses, closes the conn, also for a
-	// routed one without deadlines.
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	// The attempt's end, its timeout or the caller's cancel, closes the
+	// conn too, for a routed one without deadlines.
+	stop := context.AfterFunc(actx, func() { conn.Close() })
 	defer stop()
+	var grace *time.Timer // the same, for an error rcode's grace
+	defer func() {
+		if grace != nil {
+			grace.Stop()
+		}
+	}()
 	sent := time.Now()
 	if _, err := conn.Write(shaped); err != nil {
 		return nil, outSilent, 0, err
@@ -329,6 +356,9 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				err = os.ErrDeadlineExceeded // closed at the attempt's end
+			}
 			if why == nil {
 				why = err
 			}
@@ -341,6 +371,11 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 		switch rcode := resp[3] & 0x0f; rcode {
 		case 0, 3: // NOERROR, NXDOMAIN
 			own := append([]byte(nil), resp...)
+			if own[2]&0x02 != 0 {
+				// Truncated: its records may be missing, so the caller
+				// retries over TCP rather than Accept judging it.
+				return own, outAnswer, time.Since(sent), nil
+			}
 			if c.cfg.Accept != nil && !c.cfg.Accept(own) {
 				if out == outSilent {
 					out, why = outRejected, errors.New("only answers Accept refused")
@@ -350,12 +385,16 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 			return own, outAnswer, time.Since(sent), nil
 		default:
 			out, why = outError, fmt.Errorf("rcode %d", rcode)
-			grace := firstGrace
+			wait := firstGrace
 			if rtt > 0 {
-				grace = 2*rtt + errorGrace
+				wait = 2*rtt + errorGrace
 			}
-			if g := time.Now().Add(grace); g.Before(deadline) {
+			if g := time.Now().Add(wait); g.Before(deadline) {
 				conn.SetReadDeadline(g)
+				if grace != nil {
+					grace.Stop()
+				}
+				grace = time.AfterFunc(wait, func() { conn.Close() })
 			}
 		}
 	}
