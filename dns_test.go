@@ -317,6 +317,10 @@ func TestDNSCompileErrors(t *testing.T) {
 	if p := compileSpec(t, dnsSpec(`{"pad":{"trail":4}}`)); p.Level() != levelDNS || !p.HasDNSRules() {
 		t.Fatalf("level %d", p.Level())
 	}
+	e := compileSpec(t, dnsSpec(`{"pad":{"trail":4}},{"insert":{"record":"question","copy":"labels"}}`)).Explain()
+	if !strings.Contains(e, "adds at most 8 bytes and 1 copies of the name") || strings.Contains(e, "injected") {
+		t.Fatalf("explain:\n%s", e)
+	}
 	// quic.initial actions refuse dns.query's keys beside their own,
 	// which they would ignore while an older client's parser refuses them.
 	for step, want := range map[string]string{

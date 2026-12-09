@@ -123,7 +123,8 @@ type rule struct {
 	// Worst cases over every path through the tree.
 	maxInjected int
 	maxBlockMS  int64
-	growth      int // quic.initial: the bytes the tree adds, capInitialGrowth when it has fillers
+	growth      int // quic.initial: the bytes the tree adds, capInitialGrowth when it has fillers; dns.query: besides copies of the name
+	nameCopies  int // dns.query: spelled-out copies of the name the tree may add
 }
 
 // ruleState is a rule's per-flow trigger state.
@@ -325,6 +326,7 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 		if g.copies > capDNSNameCopies {
 			return nil, fmt.Errorf("do: up to %d spelled-out copies of the name, over the cap of %d", g.copies, capDNSNameCopies)
 		}
+		r.growth, r.nameCopies = g.growth, g.copies
 		return r, nil
 	}
 	if r.initial {
