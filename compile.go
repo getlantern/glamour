@@ -221,7 +221,7 @@ const (
 	lenPayload = iota
 	lenPadding
 	lenDatagram
-	lenRest // a template's: the bytes after the field
+	lenRest // the bytes after the field (a template or the outermost header)
 )
 
 // maxChoiceOptions is how many byte strings a choice field may hold.
@@ -252,7 +252,7 @@ type field struct {
 	lenOf  uint8
 	adjust int64
 
-	// Inject templates only (levelFormatTail).
+	// From levelFormatTail: templates, and the outermost header.
 	cmask  uint64   // const: the bits value fixes, or 0 for all
 	varint bool     // length: a QUIC variable-length integer
 	hex    []byte   // hex

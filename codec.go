@@ -629,10 +629,8 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 }
 
 // checkLayer verifies a layer's length fields against the datagram d that
-// starts with its header, and returns the bytes inside it with any padding
-// removed.
-// checkLayer checks a layer's length fields and returns its body, after
-// its header of hl bytes (the outermost one's prefix and tail).
+// starts with its header, hl bytes long (the outermost one's prefix and
+// tail), and returns the bytes inside it with any padding removed.
 func checkLayer(d []byte, l *layer, vals []uint64, control bool, hl int) ([]byte, bool) {
 	body := d[hl:]
 	pad := 0

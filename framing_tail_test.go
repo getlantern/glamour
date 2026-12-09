@@ -35,6 +35,9 @@ func TestFramingTailRoundTrip(t *testing.T) {
 	if p.Level() != levelFramingTail {
 		t.Fatalf("level %d, want %d", p.Level(), levelFramingTail)
 	}
+	if e := p.Explain(); !strings.Contains(e, "len of rest (varint)") || !strings.Contains(e, "one of 0xaa, 0xbbbb") || !strings.Contains(e, "in mask 0xf0") {
+		t.Fatalf("explain misses the tail's elements:\n%s", e)
+	}
 	if p.MaxOverhead() != quicLikePrefix+2+1 {
 		t.Fatalf("overhead %d, want the prefix and the longest tail, %d", p.MaxOverhead(), quicLikePrefix+3)
 	}

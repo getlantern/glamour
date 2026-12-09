@@ -14,6 +14,11 @@ func FuzzCompile(f *testing.F) {
 	}
 	f.Add([]byte(`{"shaping":1}`))
 	f.Add([]byte(quicLikeFraming))
+	// Tailed outermost headers: no prefix, a masked bit field and a rest
+	// length, a varint payload length beside hex, a one-option choice.
+	f.Add([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"f"},"framing":{"stages":[{"header":[{"name":"c","kind":"choice","options":["0x01","0x0203"]},{"name":"r","bytes":12,"kind":"random"}]}]}}`))
+	f.Add([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"f"},"framing":{"stages":[{"header":[{"name":"a","bits":3,"kind":"const","value":4,"mask":6},{"name":"b","bits":5,"kind":"random"},{"name":"l","bytes":2,"kind":"length","of":"rest"},{"name":"t","bytes":8,"kind":"tag"},{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]},{"name":"k","bytes":1,"kind":"const","value":16,"mask":240},{"name":"r","bytes":16,"kind":"random"}]}]}}`))
+	f.Add([]byte(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"f"},"framing":{"stages":[{"header":[{"name":"h","kind":"hex","hex":"0xcafe"},{"name":"l","bytes":2,"kind":"length","of":"payload","varint":true},{"name":"t","bytes":8,"kind":"tag"},{"name":"c","kind":"choice","options":["0x99"]}]}]}}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[1,3]},"p":50},"do":[{"inject":{"count":2,"size":100,"content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":2,"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":5}}]]}]}]}]},{"on":{"periodic_ms":1000,"while_active_ms":2000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"},"p":80},"do":[{"split":{"field":"crypto","pieces":{"uniform":[2,5]},"at":["tls.sni.middle"]}},{"choose":[{"weight":1,"do":[{"reorder":{"field":"frames","order":"shuffle"}},{"insert":{"frame":"ping","count":{"uniform":[0,3]}}}]},{"weight":1,"do":[{"pad":{"lead":{"uniform":[0,300]},"between":7}},{"encode":{"field":"crypto.length","width":{"uniform":[1,8]}}}]}]}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":3,"at":["tls.sni.middle"]}},{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}},{"insert":{"frame":"ping","count":4,"at":"end"}},{"reorder":{"field":"frames","order":"reverse"}}]}]}`))
@@ -120,6 +125,7 @@ func FuzzCompile(f *testing.F) {
 				t.Fatalf("rule bound over cap: %d injected, %d ms", r.maxInjected, r.maxBlockMS)
 			}
 		}
+		_ = p.Explain() // it must describe whatever compiles
 		key := testKey
 		if p.kdf == "raw" && p.cipher != nil && p.cipher.kind == cipherBlake2bXor {
 			key = []byte("salamander password")

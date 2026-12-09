@@ -93,9 +93,10 @@ type fieldKindDef struct {
 	// wholeBytes kinds are byte fields of minBytes to 8 bytes.
 	wholeBytes bool
 	minBytes   int
-	// tplParams are keys the kind takes only in a template, from
-	// levelFormatTail. templateOnly kinds, from level, sit only in a
-	// template. tail kinds may follow a choice field, where offsets vary.
+	// tplParams are keys the kind takes only in a template (or, from
+	// levelFramingTail, the outermost framing header), from
+	// levelFormatTail. templateOnly kinds, from level, sit only there too.
+	// tail kinds may follow a choice field, where offsets vary.
 	// runBytes, when set, is how long a template's field may be (random).
 	tplParams    []fieldParam
 	templateOnly bool
@@ -127,7 +128,7 @@ var fieldKindDefs = []fieldKindDef{
 	{name: "conn_id", kind: fConnID, wireOnly: true,
 		doc: "the per-peer connection ID, by the stage's conn_id rules"},
 	{name: "length", kind: fLength, params: []fieldParam{pOf, pAdjust}, required: []fieldParam{pOf}, template: true, templateOf: []string{"datagram", "rest"}, tplParams: []fieldParam{pVarint},
-		doc: "the length of of (payload, padding or datagram) plus adjust; a parse checks it", templateDoc: "the length of the datagram, or of the rest of it after this field, plus adjust; varint writes it as a QUIC variable-length integer of the field's width", preTailDoc: "the datagram's length plus adjust"},
+		doc: "the length of of (payload, padding, datagram or rest) plus adjust; a parse checks it", templateDoc: "the length of the datagram, or of the rest of it after this field, plus adjust; varint writes it as a QUIC variable-length integer of the field's width", preTailDoc: "the datagram's length plus adjust"},
 	{name: "fragment_index", kind: fFragIndex, fragOnly: true,
 		doc: "this fragment's index, set by the fragment stage"},
 	{name: "fragment_count", kind: fFragCount, fragOnly: true,

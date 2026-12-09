@@ -222,15 +222,17 @@ overhead per datagram from the stages. `expect.overhead` is an optional
 assertion that fails compilation if it is wrong. It costs nothing and catches
 mistakes in review.
 
-**Two size quantities, kept separate.** *Framing overhead* is the fixed number
-of bytes the stages add to every datagram (headers, tags); it is what the MTU
+**Two size quantities, kept separate.** *Framing overhead* is the number of
+bytes the stages add to every datagram (headers, tags), at most: an outermost
+header with a variable tail (§17.3) counts its longest. It is what the MTU
 rule in §6 constrains, and what `expect.overhead` and `MaxOverhead` mean.
 *Padding expansion* is variable: a padding stage may grow a small datagram up
 to its size ceiling (for example a 100-byte datagram padded to 1200). Padding
 is bounded by its ceiling, not by the framing overhead, and the ceiling itself
 must leave room for the framing overhead within the path budget. So the wire
 length of input x is at most max(len(x), padding ceiling) + framing overhead,
-and exactly len(x) + framing overhead for a spec with no padding.
+and exactly len(x) + framing overhead for a spec with no padding and no
+variable tail.
 
 ### Distributions
 
