@@ -2092,8 +2092,9 @@ That makes growth safe:
   - `choice`: one of up to 16 byte strings, drawn per datagram. The
     strings are prefix-free (none begins another), so a datagram reads
     one way, and the server, which checks the prefix, then the tag, then
-    the tail, matches one in time linear in the fields times the
-    datagram's length.
+    the tail, reads the tail with one cursor, in time linear in its
+    fields and options. A template without a `size` ends where its tail
+    does, so the server takes no longer datagram for it.
   A choice starts the template's variable tail: the fields after it move
   with what it drew, so only `hex`, `choice`, `random` and whole-byte
   `const` may follow, and tags, lengths and timestamps sit before it.

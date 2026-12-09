@@ -171,56 +171,47 @@ func (l *layer) prefixMatches(d []byte) bool {
 	return true
 }
 
-// tailMatches reports whether the tail can be read from byte at. It tracks
-// the set of offsets each field can end at rather than backtracking, so it
-// is never exponential in the choices. A choice's options are prefix-free
-// (compileFields), so only one can match at an offset and the set holds at
-// most one offset; scanning the set costs O(fields × len(d)).
-func (l *layer) tailMatches(d []byte, at int) bool {
-	if len(l.tail) == 0 {
-		return true
-	}
-	var a, b [capWire + 1]bool
-	cur, next := a[:], b[:]
-	if len(d) > capWire {
-		cur, next = make([]bool, len(d)+1), make([]bool, len(d)+1)
-	}
-	cur, next = cur[:len(d)+1], next[:len(d)+1]
-	cur[at] = true
+// tailEnd reads the tail from byte at and returns where it ends. A
+// choice's options are prefix-free (compileFields), so at most one reads at
+// an offset and a single cursor suffices: O(fields × options × option
+// length), never backtracking, on any input.
+func (l *layer) tailEnd(d []byte, at int) (int, bool) {
 	for i := range l.tail {
 		f := &l.tail[i]
-		clear(next)
-		hit := false
-		step := func(from int, b []byte) {
-			if to := from + len(b); to <= len(d) && bytes.Equal(d[from:to], b) {
-				next[to], hit = true, true
-			}
-		}
-		for from, ok := range cur {
-			if !ok {
-				continue
-			}
-			switch f.kind {
-			case fChoice:
-				for _, o := range f.opts {
-					step(from, o)
+		var b []byte
+		switch f.kind {
+		case fChoice:
+			for _, o := range f.opts {
+				if at+len(o) <= len(d) && bytes.Equal(d[at:at+len(o)], o) {
+					b = o
+					break
 				}
-			case fHex:
-				step(from, f.hex)
-			default:
-				n := f.bits / 8
-				if from+n > len(d) || f.kind == fConst && beUint(d[from:from+n])&f.fixedMask() != f.value {
-					continue
-				}
-				next[from+n], hit = true, true
 			}
+			if b == nil {
+				return 0, false
+			}
+		case fHex:
+			b = f.hex
+			if at+len(b) > len(d) || !bytes.Equal(d[at:at+len(b)], b) {
+				return 0, false
+			}
+		default:
+			n := f.bits / 8
+			if at+n > len(d) || f.kind == fConst && beUint(d[at:at+n])&f.fixedMask() != f.value {
+				return 0, false
+			}
+			at += n
+			continue
 		}
-		if !hit {
-			return false
-		}
-		cur, next = next, cur
+		at += len(b)
 	}
-	return true
+	return at, true
+}
+
+// tailMatches reports whether the tail reads from byte at.
+func (l *layer) tailMatches(d []byte, at int) bool {
+	_, ok := l.tailEnd(d, at)
+	return ok
 }
 
 // knownBits marks in ones and zeros, over their length, the bits every

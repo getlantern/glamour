@@ -225,8 +225,57 @@ func TestTemplateVarintWidth(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := CompileJSON([]byte(templateSpec(`"size":64,`, f)), CompileOptions{})
-	if err == nil || !strings.Contains(err.Error(), "too narrow") {
+	if err == nil || !strings.Contains(err.Error(), "can't hold") {
 		t.Fatalf("got %v", err)
+	}
+	// A length of the rest counts the bytes after it: a leading one-byte
+	// varint in 64 bytes holds 63.
+	rest := `{"name":"l","bytes":1,"kind":"length","of":"rest","varint":true}`
+	if _, err := CompileJSON([]byte(templateSpec(`"size":64,`, rest)), CompileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A negative adjust that would wrap on the shortest datagram.
+	neg := `{"name":"l","bytes":2,"kind":"length","of":"rest","adjust":-60}`
+	if _, err := CompileJSON([]byte(templateSpec(`"size":{"uniform":[40,100]},`, neg)), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "can't hold") {
+		t.Fatalf("negative rest: %v", err)
+	}
+}
+
+// A bit field's length of the rest counts from the next byte boundary, not
+// the byte the field sits in.
+func TestTemplateRestFromBitField(t *testing.T) {
+	spec := templateSpec(`"size":3,`, `{"name":"l","bits":4,"kind":"length","of":"rest"},{"name":"r","bits":4,"kind":"random"}`)
+	p := compileSpec(t, spec)
+	f := keyedFlow(t, spec, 1)
+	buf := make([]byte, capWire)
+	n := p.preludes[0].generate(buf, f, nil, 0)
+	if n != 3 || buf[0]>>4 != 2 {
+		t.Fatalf("%d bytes, length %d, want 2", n, buf[0]>>4)
+	}
+}
+
+// A template with no size ends where it does, so the server doesn't take a
+// longer datagram, such as another rule's that shares its prefix and tag,
+// for it; one with a size takes what follows the tail as padding.
+func TestTemplateNaturalEnd(t *testing.T) {
+	short := `{"name":"t","bytes":8,"kind":"tag"},{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]}`
+	long := `{"name":"t","bytes":8,"kind":"tag"},{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]},{"name":"h","kind":"hex","hex":"0xcc"}`
+	spec := `{"shaping":1,` + tailKey + `"prelude":[{"when":"flow_start","content":{"template":[` + short + `]}},{"when":"flow_start","content":{"template":[` + long + `]}}]}`
+	p := compileSpec(t, spec)
+	k, _ := p.deriveKeys(testKey)
+	f := keyedFlow(t, spec, 3)
+	buf := make([]byte, capWire)
+	n := p.preludes[1].generate(buf, f, nil, 0)
+	d := buf[:n]
+	if !p.preludes[1].matchTemplate(d, k) || p.preludes[0].matchTemplate(d, k) {
+		t.Fatalf("the long rule's %x: its own %v, the short one's %v", d, p.preludes[1].matchTemplate(d, k), p.preludes[0].matchTemplate(d, k))
+	}
+	padded := compileSpec(t, templateSpec(`"size":40,`, short)).preludes[0]
+	g := keyedFlow(t, templateSpec(`"size":40,`, short), 3)
+	m := padded.generate(buf, g, nil, 0)
+	kk, _ := compileSpec(t, templateSpec(`"size":40,`, short)).deriveKeys(testKey)
+	if m != 40 || !padded.matchTemplate(buf[:m], kk) {
+		t.Fatal("a sized template's padding broke its match")
 	}
 }
 

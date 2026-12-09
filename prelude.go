@@ -36,8 +36,10 @@ type edit struct {
 }
 
 type prelude struct {
-	// trim ends a template's datagram where its variable tail does.
-	trim bool
+	// trim ends a template's datagram where its variable tail does, and
+	// natural is whether a template sets no size, so its datagram ends
+	// where the template does.
+	trim, natural bool
 	// lay is a built-in content's layout when the spec's parameters
 	// shape it (dns_query, quic_invalid_initial); see layout.
 	lay *layer
@@ -279,6 +281,7 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 			n := int64(minSize)
 			pr.size = &dist{kind: distFixed, lo: n, hi: n}
 			pr.trim = l.tailMin != l.tailMax
+			pr.natural = true
 		}
 	case c.QUICInvalidInitial != nil:
 		pr.content = cInvalidInitial
@@ -407,13 +410,30 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 		if pr.size.kind != distMatchNext {
 			maxSize = pr.size.hi
 		}
+		minSize := int64(pr.tmpl.hdrLen + pr.tmpl.tailMin)
+		if pr.size.kind != distMatchNext && !pr.trim {
+			minSize = pr.size.lo
+		}
 		for _, f := range pr.tmpl.fields {
+			if f.kind != fLength {
+				continue
+			}
+			if f.lenOf == lenDatagram && !f.varint {
+				// As before glamour_v1.6.
+				if uint64(maxSize+f.adjust) > f.mask() {
+					return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
+				}
+				continue
+			}
+			// A length of the rest, or a varint: the value the writer gives
+			// at each end of the sizes must fit, and never be negative.
 			hold := f.mask()
 			if f.varint {
 				hold = 1<<(f.bits-2) - 1 // the top two bits give the width
 			}
-			if f.kind == fLength && uint64(maxSize+f.adjust) > hold {
-				return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
+			lo, hi := int64(lengthValue(&f, int(minSize))), int64(lengthValue(&f, int(maxSize)))
+			if lo < 0 || hi < 0 || uint64(hi) > hold {
+				return fmt.Errorf("content template: length field %q can't hold the lengths of %d–%d-byte datagrams", f.name, minSize, maxSize)
 			}
 		}
 	}
@@ -622,10 +642,15 @@ func (l *layer) writeTail(d []byte, at int, f *flow) int {
 func lengthValue(f *field, n int) uint64 {
 	v := int64(n)
 	if f.lenOf == lenRest {
-		v -= int64(f.byteOff() + f.bits/8)
+		v -= int64(f.restFrom())
 	}
 	return uint64(v + f.adjust)
 }
+
+// restFrom is where the rest a length of rest counts begins: the first
+// byte boundary at or after the field's end, so a bit field's own byte
+// isn't counted.
+func (f *field) restFrom() int { return (f.bitOff + f.bits + 7) / 8 }
 
 // encodeLen writes a length as the field holds it: plain, or as a QUIC
 // variable-length integer whose top two bits give the field's width.
@@ -659,7 +684,13 @@ func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 	// The prefix first, in O(fields), which rejects most junk; then the
 	// tag, which sits before any tail, so without the key a datagram never
 	// reaches the tail's scan.
-	return l.tagField >= 0 && l.prefixMatches(d) && checkTag(d, &l.fields[l.tagField], k) && l.tailMatches(d, l.hdrLen)
+	if l.tagField < 0 || !l.prefixMatches(d) || !checkTag(d, &l.fields[l.tagField], k) {
+		return false
+	}
+	end, ok := l.tailEnd(d, l.hdrLen)
+	// A naturally sized datagram ends where its template does, so one
+	// with more after that is another rule's.
+	return ok && (!pr.natural || end == len(d))
 }
 
 // checkInjectsRefused proves that a framed server never passes a prelude
