@@ -110,6 +110,10 @@ func TestDNSProfile(t *testing.T) {
 	if len(cfg.Strategies) != 2 || cfg.Strategies[0] == nil || cfg.Strategies[1] != nil {
 		t.Fatalf("strategies %v", cfg.Strategies)
 	}
+	wide, err := (&DNSProfile{Resolvers: []string{"192.0.2.53"}, Reject: []string{"::/64"}}).ClientConfig()
+	if err != nil || !wide.Accept(answer(0, "::ffff:192.0.2.1")) {
+		t.Fatalf("an IPv6 reject entry refused a v4-mapped answer: %v", err)
+	}
 	if cfg.Accept(answer(0, "203.0.113.7")) || cfg.Accept(answer(0, "198.51.100.4")) || !cfg.Accept(answer(0, "203.0.113.8")) ||
 		cfg.Accept(answer(0, "192.0.2.200")) || cfg.Accept(answer(0, "192.0.2.9")) {
 		t.Fatal("reject list not applied")

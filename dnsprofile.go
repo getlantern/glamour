@@ -105,14 +105,15 @@ const (
 
 // DNSAccept returns an Accept for DNSClientConfig that refuses an answer
 // carrying an address in reject or in DNSBogons, a v4-mapped one read as
-// IPv4. An answer with no addresses (NXDOMAIN, no data, a CNAME alone)
+// IPv4 (so reject holds IPv4 prefixes for IPv4, as ClientConfig folds
+// them). An answer with no addresses (NXDOMAIN, no data, a CNAME alone)
 // passes: an injector that forges one of those isn't caught here.
 func DNSAccept(reject []netip.Prefix) func(resp []byte) bool {
 	all := append(append([]netip.Prefix(nil), DNSBogons...), reject...)
 	return func(resp []byte) bool {
 		for _, a := range DNSAnswerAddrs(resp) {
 			for _, pf := range all {
-				if pf.Contains(a.Unmap()) || pf.Contains(a) {
+				if pf.Contains(a.Unmap()) {
 					return false
 				}
 			}
