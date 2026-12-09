@@ -175,7 +175,7 @@ func (l *layer) prefixMatches(d []byte) bool {
 // the set of offsets each field can end at rather than backtracking, so it
 // is never exponential in the choices. A choice's options are prefix-free
 // (compileFields), so only one can match at an offset and the set holds at
-// most the one offset, or a few after random runs: O(fields × options).
+// most one offset; scanning the set costs O(fields × len(d)).
 func (l *layer) tailMatches(d []byte, at int) bool {
 	if len(l.tail) == 0 {
 		return true

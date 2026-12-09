@@ -10,10 +10,12 @@ var builtinSpecs = map[string]string{
 	"dns one":        `"content":{"dns_query":{"names":["a.example"],"qtype":"AAAA"}}`,
 	"dns many":       `"content":{"dns_query":{"names":["a.example","bb.example"],"qtype":16}}`,
 	"dns same width": `"content":{"dns_query":{"names":["a.example","b.example"]}}`,
-	"invalid v1":     `"size":1200,"content":{"quic_invalid_initial":{"version":"0x00000001","dcid_len":8}}`,
-	"invalid v2":     `"size":{"uniform":[60,1300]},"content":{"quic_invalid_initial":{"version":"0x6b3343cf","dcid_len":20,"scid_len":20}}`,
-	"invalid res":    `"size":1200,"content":{"quic_invalid_initial":{"version":"reserved_random","scid_len":4}}`,
-	"invalid draft":  `"size":1252,"content":{"quic_invalid_initial":{"version":"draft_random","dcid_len":0,"scid_len":0}}`,
+	// A name given twice, or with a trailing dot, is one option.
+	"dns repeated":  `"content":{"dns_query":{"names":["a.example","a.example.","bb.example","a.example"]}}`,
+	"invalid v1":    `"size":1200,"content":{"quic_invalid_initial":{"version":"0x00000001","dcid_len":8}}`,
+	"invalid v2":    `"size":{"uniform":[60,1300]},"content":{"quic_invalid_initial":{"version":"0x6b3343cf","dcid_len":20,"scid_len":20}}`,
+	"invalid res":   `"size":1200,"content":{"quic_invalid_initial":{"version":"reserved_random","scid_len":4}}`,
+	"invalid draft": `"size":1252,"content":{"quic_invalid_initial":{"version":"draft_random","dcid_len":0,"scid_len":0}}`,
 }
 
 func builtinPrelude(t testing.TB, name string) string {
@@ -88,6 +90,7 @@ func TestBuiltinFixedBytes(t *testing.T) {
 		"utp_syn":        {{0, 2, 0xff}, {8, 20, 0xff}},
 		"dns one":        {{2, 12 + one + 4, 0xff}},
 		"dns many":       {{2, 12, 0xff}},
+		"dns repeated":   {{2, 12, 0xff}},
 		"dns same width": {{2, 12, 0xff}, {12 + one, 12 + one + 4, 0xff}},
 		// The type bits, the version, the DCID length, the SCID length and
 		// the token length, then the Length varint's two width bits.

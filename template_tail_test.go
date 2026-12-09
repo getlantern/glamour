@@ -251,14 +251,27 @@ func TestTemplateMatchBounded(t *testing.T) {
 	pr := p.preludes[0]
 	k, _ := p.deriveKeys(testKey)
 	d := bytes.Repeat([]byte{0xaa}, capWire)
-	start := time.Now()
-	for range 1000 {
+	for range 10 {
 		if pr.matchTemplate(d, k) || pr.tmpl.matches(d) {
 			t.Fatal("matched")
 		}
 	}
+	// The tail's scan itself, on a capWire datagram that parses up to its
+	// last field: what a replayed, validly tagged datagram costs.
+	near := make([]byte, 8, capWire)
+	for range 30 {
+		near = append(near, 0xaa, 0xaa, 0xaa, 0xaa, 0x04)
+	}
+	near[len(near)-1] = 0x05
+	near = near[:capWire]
+	start := time.Now()
+	for range 1000 {
+		if pr.tmpl.tailMatches(near, pr.tmpl.hdrLen) {
+			t.Fatal("matched")
+		}
+	}
 	if el := time.Since(start); el > time.Second {
-		t.Fatalf("1000 matches took %v", el)
+		t.Fatalf("1000 tail scans took %v", el)
 	}
 	// A real reading still parses.
 	var real []byte
@@ -299,38 +312,50 @@ func naiveTail(l *layer, d []byte, at, i int) bool {
 }
 
 // tailMatches agrees with backtracking on random tails over a two-letter
-// alphabet, where choices overlap and many readings compete.
+// alphabet, with prefix-free choices among random runs and masked consts.
 func TestTailMatchesAgreesWithBacktracking(t *testing.T) {
 	r := newPRNG([32]byte{7})
 	pick := func(n int) int { return int(r.Uint64() % uint64(n)) }
-	str := func() string {
+	str := func() []byte {
 		b := make([]byte, 1+pick(3))
 		for i := range b {
 			b[i] = []byte{0xaa, 0xbb}[pick(2)]
 		}
-		return fmt.Sprintf("0x%x", b)
+		return b
 	}
+	// options draws up to three prefix-free strings.
+	options := func() string {
+		var opts []string
+		var got [][]byte
+	draw:
+		for range 3 {
+			o := str()
+			for _, g := range got {
+				if bytes.HasPrefix(o, g) || bytes.HasPrefix(g, o) {
+					continue draw
+				}
+			}
+			got = append(got, o)
+			opts = append(opts, fmt.Sprintf(`"0x%x"`, o))
+		}
+		return strings.Join(opts, ",")
+	}
+	runs, accepted := 0, 0
 	for range 400 {
-		var fs []string
-		for i := range 1 + pick(5) {
+		fs := []string{`{"name":"c","kind":"choice","options":[` + options() + `]}`}
+		for i := range pick(5) {
 			switch pick(4) {
 			case 0:
-				fs = append(fs, fmt.Sprintf(`{"name":"c%d","kind":"choice","options":["%s","%s","%s"]}`, i, str(), str(), str()))
+				fs = append(fs, fmt.Sprintf(`{"name":"c%d","kind":"choice","options":[%s]}`, i, options()))
 			case 1:
-				fs = append(fs, fmt.Sprintf(`{"name":"h%d","kind":"hex","hex":"%s"}`, i, str()))
+				fs = append(fs, fmt.Sprintf(`{"name":"h%d","kind":"hex","hex":"0x%x"}`, i, str()))
 			case 2:
 				fs = append(fs, fmt.Sprintf(`{"name":"r%d","bytes":%d,"kind":"random"}`, i, 1+pick(2)))
 			default:
 				fs = append(fs, fmt.Sprintf(`{"name":"k%d","bytes":1,"kind":"const","value":%d,"mask":%d}`, i, 0xaa&0xf0, 0xf0))
 			}
 		}
-		if !strings.Contains(fs[0], "choice") {
-			fs = append([]string{`{"name":"c","kind":"choice","options":["0xaa","0xaaaa"]}`}, fs...)
-		}
 		p, err := CompileJSON([]byte(templateSpec(`"size":60,`, strings.Join(fs, ","))), CompileOptions{})
-		if err != nil && strings.Contains(err.Error(), "none may begin another") {
-			continue // drew overlapping options
-		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -340,9 +365,17 @@ func TestTailMatchesAgreesWithBacktracking(t *testing.T) {
 			for i := range d {
 				d[i] = []byte{0xaa, 0xbb}[pick(2)]
 			}
-			if got, want := l.tailMatches(d, 0), naiveTail(l, d, 0, 0); got != want {
+			got, want := l.tailMatches(d, 0), naiveTail(l, d, 0, 0)
+			if got != want {
 				t.Fatalf("%v on %x: %v, backtracking %v", fs, d, got, want)
 			}
+			runs++
+			if got {
+				accepted++
+			}
 		}
+	}
+	if accepted < runs/20 {
+		t.Fatalf("only %d of %d inputs parse, too few to test", accepted, runs)
 	}
 }
