@@ -1472,7 +1472,8 @@ thing for older quic-go. So the rule is that glamour conns never expose
    callbacks on the fd path. The new interface would be
    `ShapeSegments(dst, b []byte, seg int, addr) (out []byte, outSeg int)` plus
    an in-place `UnshapeBatch(ms []ipv4.Message)` after `ReadBatch`. Specs with
-   a fixed overhead and no padding (utpshape, Salamander) keep GSO, since the
+   a fixed overhead, no padding and no variable header tail (utpshape,
+   Salamander) keep GSO, since the
    segment size simply grows by O. Specs with variable size can't use GSO
    (every segment except the last must be the same size), so they fall back to
    `sendmmsg` through the existing `segmentWriter`. This needs either an
@@ -1589,7 +1590,7 @@ instead of `UTP{}`; nothing else in `transport/hy2` changes. P2P has its own nee
   - `Decode(Encode(x)) == x`.
   - Wire length ≤ max(len(x), padding ceiling) + `MaxOverhead` (framing
     overhead; see §3), and exactly len(x) + `MaxOverhead` for specs without
-    padding.
+    padding or a variable tail (§17.3), whose shorter draws make it less.
   - Replies ≤ 1 per received datagram and no longer than it.
   - `AllocsPerRun == 0`.
 - **Fuzzing:** `go test -fuzz` on `Parse` and `Compile` with arbitrary JSON:
@@ -2081,7 +2082,8 @@ That makes growth safe:
   may sit (any header, only the outermost, only a fragment header, an
   inject template, and for a template's `length` only `of: datagram` or
   `rest`). The compiler and the vocab's template schema both read it.
-  From `glamour_v1.6` a template, though never a framing header, also
+  From `glamour_v1.6` a template (and from `glamour_v1.7` the outermost
+  framing header, below) also
   takes:
   - a `const` with a `mask`: it fixes only the bits the mask sets, and the
     rest stay random (QUIC's type bits, a reserved version's nibbles);

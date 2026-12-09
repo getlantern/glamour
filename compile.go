@@ -808,6 +808,9 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int, tpl bool
 		if ok && j >= len(l.fields) {
 			return nil, fmt.Errorf("field %q: of names %q, which follows a choice", f.name, fs[i].Of)
 		}
+		if ok && (l.fields[j].kind == fHex || l.fields[j].bits > 64) {
+			return nil, fmt.Errorf("field %q: of names %q, which has no value to echo", f.name, fs[i].Of)
+		}
 		if !ok {
 			return nil, fmt.Errorf("field %q: of names %q, which is not a field of the same header", f.name, fs[i].Of)
 		}
@@ -1615,7 +1618,8 @@ func (p *Program) isSalamanderTail(layers []*layer) bool {
 		return false
 	}
 	l := layers[0]
-	return len(l.fields) == 1 && l.fields[0].kind == fRandom && l.fields[0].bits == 64 && l.pad == nil && p.cipher.saltOff == 0
+	// A stock inbound reads a fixed 8-byte salt and nothing after it.
+	return len(l.fields) == 1 && len(l.tail) == 0 && l.fields[0].kind == fRandom && l.fields[0].bits == 64 && l.pad == nil && p.cipher.saltOff == 0
 }
 
 func (p *Program) matchSalamander() bool {

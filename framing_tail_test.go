@@ -3,6 +3,7 @@ package glamour
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -179,6 +180,76 @@ func TestFramingTailPadded(t *testing.T) {
 				if len(got) != 1 || !bytes.Equal(got[0], pkt) {
 					t.Fatalf("after %s: round trip of %d bytes: %d payloads", after, len(pkt), len(got))
 				}
+			}
+		}
+	}
+}
+
+// A salamander- or gecko-shaped header with a tail is no stock framing: a
+// stock inbound reads a fixed 8-byte salt and would hand the tail to QUIC.
+func TestFramingTailNotStock(t *testing.T) {
+	plain := `{"shaping":1,"key":{"kdf":"raw"},"framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]},{"cipher":"blake2b256-xor","salt":"salt"}]}}`
+	if p := compileSpec(t, plain); p.Class() != StockCompatible {
+		t.Fatalf("plain salamander: %v", p.Class())
+	}
+	tailed := `{"shaping":1,"key":{"kdf":"raw"},"framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"},{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]}]},{"cipher":"blake2b256-xor","salt":"salt"}]}}`
+	if p := compileSpec(t, tailed); p.Class() == StockCompatible {
+		t.Fatalf("a tailed salamander header is %v", p.Class())
+	} else if _, ok := p.Stock(); ok {
+		t.Fatal("a tailed salamander header has a stock config")
+	}
+	g := mustParse(t, "gecko-compat")
+	g.Expect = nil // its overhead and class are the stock spec's
+	b, _ := json.Marshal(g)
+	gt := strings.Replace(string(b), `{"name":"salt","bytes":8,"kind":"random"}`, `{"name":"salt","bytes":8,"kind":"random"},{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]}`, 1)
+	if gt == string(b) {
+		t.Fatal("the gecko spec has no salt field to extend")
+	}
+	if p := compileSpec(t, gt); p.Class() == StockCompatible {
+		t.Fatal("a tailed gecko header is stock")
+	}
+}
+
+// An echo needs a value: a hex field or a random run past 8 bytes has none.
+func TestFramingTailEchoNeedsValue(t *testing.T) {
+	for _, f := range []string{`{"name":"h","kind":"hex","hex":"0x01020304"}`, `{"name":"h","bytes":16,"kind":"random"}`} {
+		spec := `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"e"},"framing":{"stages":[{"header":[` + f + `,{"name":"e","bytes":4,"kind":"echo","of":"h"},{"name":"t","bytes":8,"kind":"tag"}]}]}}`
+		if _, err := CompileJSON([]byte(spec), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "no value to echo") {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
+}
+
+// A tail beside the framing's other machinery: a fragment stage, an
+// AES-CTR IV over a long random run, conn_id, echo, a counter and replies,
+// round-tripping both ways and answering a handshake.
+func TestFramingTailFullStack(t *testing.T) {
+	spec := `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"full"},"framing":{"stages":[
+	  {"fragment":{"select":{"byte":0,"mask":128,"equals":128},"count":{"uniform":[2,3]},"reassembly":{"ttl_ms":1000,"max_per_peer":4,"max_total":64},
+	   "header":[{"name":"f","bytes":1,"kind":"const","value":128},{"name":"mid","bytes":2,"kind":"counter","advance":"per_message"},
+	             {"name":"fi","bits":4,"kind":"fragment_index"},{"name":"fc","bits":4,"kind":"fragment_count"}]}},
+	  {"header":[{"name":"type","bits":4,"kind":"message"},{"name":"ver","bits":4,"kind":"const","value":1},
+	             {"name":"cid","bytes":2,"kind":"conn_id"},{"name":"seq","bytes":2,"kind":"counter","start":"random"},
+	             {"name":"ack","bytes":2,"kind":"echo","of":"seq"},{"name":"iv","bytes":9,"kind":"random"},
+	             {"name":"tag","bytes":4,"kind":"tag"},{"name":"c","kind":"choice","options":["0xaa","0xbb"]},{"name":"r","bytes":1,"kind":"random"}],
+	   "messages":{"data":{"value":1,"payload":true},"syn":{"value":4,"payload":false,"conn_id":"recv"},"state":{"value":2,"payload":false}},
+	   "conn_id":{"initiator_recv":"random","send":"recv+1","responder_send":"peer_conn_id"},
+	   "handshake":{"initiator":[{"send":"syn","before":"first_data"}],"responder":[{"on":"syn","reply":"state"}],"adopt_on":"data"}},
+	  {"cipher":"aes-256-ctr","iv":{"header_bytes":[[7,16]],"block_counter":4}}]}}`
+	p := compileSpec(t, spec)
+	if p.Level() != levelFramingTail {
+		t.Fatalf("level %d", p.Level())
+	}
+	pr := newPair(t, p)
+	for round := 0; round < 5; round++ {
+		for _, pkt := range testPackets() {
+			pr.clk.advance(1e6)
+			got, _ := pr.send(t, pkt)
+			if !bytes.Equal(got[len(got)-1], pkt) {
+				t.Fatalf("round trip of %d bytes", len(pkt))
+			}
+			if back := pr.reverse(t, pkt); len(back) != 1 || !bytes.Equal(back[0], pkt) {
+				t.Fatalf("reverse round trip of %d bytes", len(pkt))
 			}
 		}
 	}

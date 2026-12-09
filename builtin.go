@@ -183,7 +183,11 @@ func (p *Program) Explain() string {
 	}
 	if c := p.cipher; c != nil {
 		name := []string{"aes-256-ctr", "blake2b256-xor", "chacha20"}[c.kind]
-		fmt.Fprintf(&b, "stage[%d]:    cipher %s over bytes after the %d-byte outer header", len(p.layers), name, p.wire().hdrLen)
+		if w := p.wire(); len(w.tail) > 0 {
+			fmt.Fprintf(&b, "stage[%d]:    cipher %s over bytes after the outer header's %d bytes and %d–%d-byte tail", len(p.layers), name, w.hdrLen, w.tailMin, w.tailMax)
+		} else {
+			fmt.Fprintf(&b, "stage[%d]:    cipher %s over bytes after the %d-byte outer header", len(p.layers), name, w.hdrLen)
+		}
 		switch c.kind {
 		case cipherAESCTR:
 			fmt.Fprintf(&b, "; iv header bytes %v, %d-byte block counter, key pad %v", c.ivRanges, c.blockCounter, c.ivPadKey)
@@ -204,7 +208,8 @@ func (p *Program) Explain() string {
 		}
 		b.WriteString("\n")
 		for on, rep := range p.hsReply {
-			fmt.Fprintf(&b, "reply:       %s → %s (%d ≤ %d bytes)\n", p.msgs[on].name, p.msgs[rep].name, p.wire().hdrLen, p.wire().hdrLen)
+			n := p.wire().hdrLen + p.wire().tailMax // a fixed-width tail with replies
+			fmt.Fprintf(&b, "reply:       %s → %s (%d ≤ %d bytes)\n", p.msgs[on].name, p.msgs[rep].name, n, n)
 		}
 	}
 	return b.String()
