@@ -2305,6 +2305,20 @@ the stack builds the content, a pluggable backend applies the rules.
   resolvers: in a censored country they must be assumed blocked, so G3b2
   sends to resolvers chosen per locale, ones the censor leaves reachable,
   and keeps a strategy only where it resolves through them.
+  `DNSClient` (G3b2) does that, standalone, with nothing outside glamour:
+  given resolvers and a list of strategies (specs with dns.query rules, a
+  nil one meaning unshaped), `Exchange` shapes a stub query, sends it over
+  UDP and returns the first answer that pairs with it and that the
+  caller's `Accept` takes, its test for a poisoned answer. A FORMERR,
+  NOTIMP or REFUSED to a shaped query, or an answer `Accept` refuses,
+  counts against that strategy on that resolver for 10 minutes, and the
+  next strategy is tried; a timeout or SERVFAIL counts against the
+  resolver, and the next resolver is tried. After an answer `Accept`
+  refuses it keeps listening, as an injected answer usually comes before
+  the real one. Each resolver starts from the strategy that last worked
+  there. The resolvers are the caller's: lantern-box's `dnspool` wraps a
+  client with its locale's list, and `interop`'s live test takes them from
+  `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
@@ -2356,7 +2370,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: a shaped UDP resolver in lantern-box's `dnspool`; G3b3: per-locale config. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: per-locale resolvers and strategies. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
