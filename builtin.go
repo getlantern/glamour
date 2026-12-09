@@ -157,7 +157,7 @@ func (p *Program) Explain() string {
 			continue
 		}
 		if r.dns {
-			fmt.Fprintf(&b, "rule[%d]:     %s; %s; adds at most %d bytes and %d copies of the name, and a query over 512 bytes goes unshaped\n", r.index, r.trigger(), stepsString(r.do), r.growth, r.nameCopies)
+			fmt.Fprintf(&b, "rule[%d]:     %s; %s; adds at most %d bytes and %d copies of the name, and one that would pass 512 bytes goes unshaped\n", r.index, r.trigger(), stepsString(r.do), r.growth, r.nameCopies)
 			continue
 		}
 		fmt.Fprintf(&b, "rule[%d]:     %s; %s; at most %d injected, %d ms blocking\n", r.index, r.trigger(), stepsString(r.do), r.maxInjected, r.maxBlockMS)
