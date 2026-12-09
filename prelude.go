@@ -406,34 +406,33 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 	if pr.content == cTemplate {
 		// A length field must hold every size the rule can produce, or the
 		// value written is truncated and the server can't match it.
-		maxSize := int64(p.lim.wire)
-		if pr.size.kind != distMatchNext {
-			maxSize = pr.size.hi
-		}
-		minSize := int64(pr.tmpl.hdrLen + pr.tmpl.tailMin)
-		if pr.size.kind != distMatchNext && !pr.trim {
-			minSize = pr.size.lo
+		// The sizes the rule's datagrams can have: match_next's floor is
+		// the longest tail (drawSize), a trimmed one ends at its shortest.
+		lo, hi := pr.size.lo, pr.size.hi
+		switch {
+		case pr.size.kind == distMatchNext:
+			lo, hi = int64(pr.tmpl.hdrLen+pr.tmpl.tailMax), int64(p.lim.wire)
+		case pr.trim:
+			lo = int64(pr.tmpl.hdrLen + pr.tmpl.tailMin)
 		}
 		for _, f := range pr.tmpl.fields {
 			if f.kind != fLength {
 				continue
 			}
-			if f.lenOf == lenDatagram && !f.varint {
+			if pr.tmpl.legacyLength(&f) {
 				// As before glamour_v1.6.
-				if uint64(maxSize+f.adjust) > f.mask() {
-					return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
+				if uint64(hi+f.adjust) > f.mask() {
+					return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, hi)
 				}
 				continue
 			}
-			// A length of the rest, or a varint: the value the writer gives
-			// at each end of the sizes must fit, and never be negative.
-			hold := f.mask()
-			if f.varint {
-				hold = 1<<(f.bits-2) - 1 // the top two bits give the width
+			// The value the writer gives at each end must fit, and never be
+			// negative; lengths grow with the size, so the ends suffice.
+			if _, ok := f.lengthAt(int(lo)); !ok {
+				return fmt.Errorf("content template: length field %q can't hold the lengths of %d–%d-byte datagrams", f.name, lo, hi)
 			}
-			lo, hi := int64(lengthValue(&f, int(minSize))), int64(lengthValue(&f, int(maxSize)))
-			if lo < 0 || hi < 0 || uint64(hi) > hold {
-				return fmt.Errorf("content template: length field %q can't hold the lengths of %d–%d-byte datagrams", f.name, minSize, maxSize)
+			if _, ok := f.lengthAt(int(hi)); !ok {
+				return fmt.Errorf("content template: length field %q can't hold the lengths of %d–%d-byte datagrams", f.name, lo, hi)
 			}
 		}
 	}
@@ -645,6 +644,33 @@ func lengthValue(f *field, n int) uint64 {
 		v -= int64(f.restFrom())
 	}
 	return uint64(v + f.adjust)
+}
+
+// lengthAt is what a length field holds in a datagram of n bytes, as the
+// writer computes it, and whether that is a value the field can hold: not
+// negative, and within its width less a varint's two width bits. Unsigned,
+// so no adjust overflows it.
+func (f *field) lengthAt(n int) (uint64, bool) {
+	base := int64(n)
+	if f.lenOf == lenRest {
+		base -= int64(f.restFrom())
+	}
+	if base < 0 || f.adjust < 0 && base < -f.adjust {
+		return 0, false
+	}
+	v := uint64(base) + uint64(f.adjust)
+	hold := f.mask()
+	if f.varint {
+		hold = 1<<(f.bits-2) - 1 // the top two bits give the width
+	}
+	return v, v <= hold
+}
+
+// legacyLength is whether a length field keeps its checks from before
+// glamour_v1.6: a plain length of the datagram in a template that uses
+// none of levelFormatTail's elements, which truncates to its width.
+func (l *layer) legacyLength(f *field) bool {
+	return f.lenOf == lenDatagram && !f.varint && l.level < levelFormatTail
 }
 
 // restFrom is where the rest a length of rest counts begins: the first

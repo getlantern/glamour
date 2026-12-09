@@ -163,7 +163,15 @@ func (l *layer) prefixMatches(d []byte) bool {
 				return false
 			}
 		case fLength:
-			if getField(d, f) != f.encodeLen(lengthValue(f, len(d)))&f.mask() {
+			if l.legacyLength(f) {
+				if getField(d, f) != lengthValue(f, len(d))&f.mask() {
+					return false
+				}
+				continue
+			}
+			// A length this field can't hold never matches its truncation.
+			v, ok := f.lengthAt(len(d))
+			if !ok || getField(d, f) != f.encodeLen(v) {
 				return false
 			}
 		}

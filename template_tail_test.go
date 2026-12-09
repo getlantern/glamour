@@ -428,3 +428,36 @@ func TestTailMatchesAgreesWithBacktracking(t *testing.T) {
 		t.Fatalf("only %d of %d inputs parse, too few to test", accepted, runs)
 	}
 }
+
+// Length fields' edge cases from review: each bound is the writer's, and a
+// length the field can't hold never matches its truncation.
+func TestTemplateLengthBounds(t *testing.T) {
+	for spec, want := range map[string]string{
+		// A trimmed tail's shortest datagram would make this negative.
+		templateSpec("", `{"name":"l","bytes":1,"kind":"length","of":"datagram","adjust":-3},{"name":"c","kind":"choice","options":["0x01","0x0203"]}`): "can't hold",
+		// match_next's floor is the longest tail, so 3−3 = 0 is the least.
+		templateSpec(`"size":"match_next","size_fallback":40,`, `{"name":"l","bytes":2,"kind":"length","of":"rest","adjust":-3},{"name":"c","kind":"choice","options":["0x01","0x020304"]}`): "",
+		// 1 + (2^63 − 1) = 2^63 fits eight bytes, unsigned.
+		templateSpec(`"size":9,`, `{"name":"l","bytes":8,"kind":"length","of":"rest","adjust":9223372036854775807}`): "",
+		// A legacy template keeps its old check and message.
+		templateSpec(`"size":40,`, `{"name":"l","bytes":1,"kind":"length","of":"datagram","adjust":-10}`):  "",
+		templateSpec(`"size":40,`, `{"name":"l","bytes":1,"kind":"length","of":"datagram","adjust":-100}`): "too narrow for 40-byte",
+	} {
+		_, err := CompileJSON([]byte(spec), CompileOptions{})
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: got %v, want %q", spec, err, want)
+		}
+	}
+	// A one-byte varint of the rest holds 0–63. A 65-byte datagram's 64
+	// would truncate to the byte 0x00, which must not match.
+	p := compileSpec(t, templateSpec(`"size":64,`, `{"name":"l","bytes":1,"kind":"length","of":"rest","varint":true}`))
+	l := p.preludes[0].tmpl
+	if d := make([]byte, 65); l.matches(d) {
+		t.Fatal("a length the field can't hold matched its truncation")
+	}
+	d := make([]byte, 64)
+	d[0] = 63
+	if !l.matches(d) {
+		t.Fatal("a 64-byte datagram's length of 63 didn't match")
+	}
+}
