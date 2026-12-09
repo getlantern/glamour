@@ -49,7 +49,8 @@ type DNSClientConfig struct {
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Accept, if set, judges an answer (NOERROR or NXDOMAIN) that pairs
 	// with the query, such as a test for a poisoned one; it gets its own
-	// copy. After one it refuses the client keeps listening, as an
+	// copy, as it came off the wire, with the wire's random ID rather than
+	// the caller's. After one it refuses the client keeps listening, as an
 	// injected answer usually comes before the real one.
 	Accept func(resp []byte) bool
 	// Seed makes shaping and query IDs deterministic, for tests.
@@ -472,27 +473,26 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 		}
 		switch rcode := dnsRcode(resp); rcode {
 		case 0, 3: // NOERROR, NXDOMAIN
-			own := append([]byte(nil), resp...)
-			if own[2]&0x02 != 0 {
+			if resp[2]&0x02 != 0 {
 				// Truncated: its records may be missing, so Accept can't
 				// judge it, and an injector can forge one to push the
 				// lookup to TCP; keep it, and listen on as for an error,
 				// for an untruncated answer.
 				if truncated == nil {
-					truncated = own
+					truncated = append([]byte(nil), resp...)
 				}
 				graceFrom()
 				continue
 			}
-			// Accept's copy is its own: the one returned is rewritten
-			// with the caller's ID and handed on.
-			if c.cfg.Accept != nil && !c.cfg.Accept(append([]byte(nil), own...)) {
+			// Accept's copy is its own: the one returned, copied once it
+			// is taken, is rewritten with the caller's ID and handed on.
+			if c.cfg.Accept != nil && !c.cfg.Accept(append([]byte(nil), resp...)) {
 				if out == outSilent {
 					out, why = outRejected, errors.New("only answers Accept refused")
 				}
 				continue // the real answer may follow an injected one
 			}
-			return own, outAnswer, time.Since(sent), nil
+			return append([]byte(nil), resp...), outAnswer, time.Since(sent), nil
 		default:
 			out, why = outError, fmt.Errorf("rcode %d", rcode)
 			graceFrom()

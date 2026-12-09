@@ -759,6 +759,9 @@ func TestDNSClientAcceptOwnsItsCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got, wire := binary.BigEndian.Uint16(kept), uint16(f.lastID.Load()); got != wire {
+		t.Fatalf("Accept's copy has ID %d, the wire's was %d", got, wire)
+	}
 	was := append([]byte(nil), kept...)
 	resp[3] ^= 0xff
 	if string(kept) != string(was) {
