@@ -57,8 +57,8 @@ type DNSClientConfig struct {
 }
 
 const (
-	// recentFor is how long an answer keeps a strategy, or a resolver,
-	// ahead of the caller's order.
+	// recentFor is how long an answer keeps a strategy, or a resolver, in
+	// its place, and how long one that failed without answering goes last.
 	recentFor = 10 * time.Minute
 	// silentRun is how many attempts in a row with no accepted answer and
 	// no error rcode (silence, or only answers Accept refused) pass to the
