@@ -2299,9 +2299,9 @@ the stack builds the content, a pluggable backend applies the rules.
   pairs, so a caller reads the rcode. Asked live (`interop`, `-tags live`),
   8.8.8.8 and 1.1.1.1 answer 0x20 case, pointer chains (direct and via an
   answer), EDNS0, odd flags and trailing bytes, and refuse with FORMERR
-  every query of more than one question and any count that disagrees: a
-  third of the evolved programs, whose China successes don't carry over to
-  these resolvers.
+  every query of more than one question and any count that disagrees:
+  almost half the evolved programs (51 of 110 add a question), whose China
+  successes don't carry over to these resolvers.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
