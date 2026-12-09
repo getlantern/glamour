@@ -2385,19 +2385,20 @@ the stack builds the content, a pluggable backend applies the rules.
   injected answer came first, only if the reject list refuses it, as the
   client takes the first it doesn't; after an error rcode or a truncated
   answer, only within the client's grace, two of the resolver's round trips
-  and 300 ms but at most 500 ms; and not past two picks that drew an error
-  rcode there, after which the client gives up on the resolver), strategies
-  picked greedily to cover the most (resolver, name) pairs, then every other
-  shape that answered honestly somewhere as fallbacks, should the censor
-  learn one (the client tries them all within its budget), unshaped last if
-  it works anywhere, and as the reject list the addresses all three kinds of
-  evidence hold against: poisoned for two or more names, never in any
-  trusted answer, and a completed TLS check showing no valid certificate for
-  any of those names. One differing answer isn't enough, as CDNs and in-ISP
-  caches answer in-country with addresses in other ASes, and an address on
-  the list is refused for every name. G3b4 delivers it: lantern-cloud's
-  per-country DNS section carries the profile, and a lantern-box DNS server
-  type wraps a `DNSClient` as a `dnspool` member.
+  and 300 ms but at most 500 ms), strategies picked greedily to cover the
+  most (resolver, name) pairs (none credited at a resolver for a name past
+  two earlier picks that drew an error rcode there, after which the client
+  gives up on it), then every other shape that answered honestly somewhere
+  as fallbacks, should the censor learn one (the client tries them all
+  within its budget), unshaped last if it works anywhere, and as the reject
+  list the addresses all three kinds of evidence hold against: poisoned for
+  two or more names, never in any trusted answer, and a completed TLS check
+  showing no valid certificate for any of those names. One differing answer
+  isn't enough, as CDNs and in-ISP caches answer in-country with addresses
+  in other ASes, and an address on the list is refused for every name. G3b4
+  delivers it: lantern-cloud's per-country DNS section carries the profile,
+  and a lantern-box DNS server type wraps a `DNSClient` as a `dnspool`
+  member.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
