@@ -2301,7 +2301,10 @@ the stack builds the content, a pluggable backend applies the rules.
   answer), EDNS0, odd flags and trailing bytes, and refuse with FORMERR
   every query of more than one question and any count that disagrees:
   almost half the evolved programs (51 of 110 add a question), whose China
-  successes don't carry over to these resolvers.
+  successes don't carry over to these resolvers. Those two are test
+  resolvers: in a censored country they must be assumed blocked, so G3b2
+  sends to resolvers chosen per locale, ones the censor leaves reachable,
+  and keeps a strategy only where it resolves through them.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
