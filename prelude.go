@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 )
@@ -35,6 +36,14 @@ type edit struct {
 }
 
 type prelude struct {
+	// trim ends a template's datagram where its variable tail does, and
+	// natural is whether a template sets no size, so its datagram ends
+	// where the template does.
+	trim, natural bool
+	// lay is a built-in content's layout when the spec's parameters
+	// shape it (dns_query, quic_invalid_initial); see layout.
+	lay *layer
+
 	trig          uint8
 	every         *dist
 	idle          *dist
@@ -64,14 +73,9 @@ func (pr *prelude) maxSize(wire int) int {
 	switch pr.content {
 	case cHex:
 		return len(pr.hex)
-	case cDNS:
-		n := 0
-		for _, q := range pr.dnsNames {
-			n = max(n, 12+len(q)+4)
-		}
-		return n
-	case cSTUN, cUTPSyn:
-		return builtinLayouts[pr.content].hdrLen
+	case cDNS, cSTUN, cUTPSyn:
+		l := pr.layout()
+		return l.hdrLen + l.tailMax
 	}
 	if pr.size.kind == distMatchNext {
 		return wire
@@ -90,16 +94,10 @@ func (pr *prelude) longHeaderAtLeast1200(wire int) bool {
 	// Which values can the first byte's top bit take before the edits?
 	var can [2]bool
 	switch pr.content {
-	case cInvalidInitial:
-		can[1] = true
 	case cHex:
 		can[pr.hex[0]>>7] = true
-	case cTemplate, cSTUN, cUTPSyn, cDNS:
-		if v, ok := constBit(pr.layout(), 0); ok {
-			can[map[bool]int{false: 0, true: 1}[v]] = true
-		} else {
-			can = [2]bool{true, true} // a DNS transaction ID
-		}
+	case cTemplate, cSTUN, cUTPSyn, cDNS, cInvalidInitial:
+		can = pr.layout().firstBit()
 	default: // random content
 		can = [2]bool{true, true}
 	}
@@ -263,18 +261,23 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 				return fmt.Errorf("content template: a %s field must be of %s", d.name, strings.Join(d.templateOf, " or "))
 			}
 		}
-		l, err := compileFields(c.Template, map[string]bool{}, nfields)
+		l, err := compileFields(c.Template, map[string]bool{}, nfields, true)
 		if err != nil {
 			return fmt.Errorf("content template: %w", err)
 		}
 		if l.tagField >= 0 {
 			p.needsKey = true
 		}
+		p.level = max(p.level, l.level)
 		pr.tmpl = l
-		minSize = l.hdrLen
+		// A size must hold the longest tail; without one, the datagram
+		// ends where the tail does.
+		minSize = l.hdrLen + l.tailMax
 		if pr.size == nil {
-			n := int64(l.hdrLen)
+			n := int64(minSize)
 			pr.size = &dist{kind: distFixed, lo: n, hi: n}
+			pr.trim = l.tailMin != l.tailMax
+			pr.natural = true
 		}
 	case c.QUICInvalidInitial != nil:
 		pr.content = cInvalidInitial
@@ -296,6 +299,11 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 		}
 		pr.dcid, pr.scid = q.DCIDLen, q.SCIDLen
 		minSize = invalidInitialHeaderLen(pr.dcid, pr.scid) + 1
+		l, err := compileLayout(invalidInitialLayout(pr.invVer, pr.invFixed, pr.dcid, pr.scid))
+		if err != nil {
+			return fmt.Errorf("content quic_invalid_initial: layout: %w", err)
+		}
+		pr.lay = l
 		if pr.size == nil {
 			return errors.New("content quic_invalid_initial: needs a size")
 		}
@@ -328,6 +336,11 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 				return errors.New("content dns_query: qtype must be a name or a number")
 			}
 		}
+		l, err := compileLayout(dnsLayout(pr.dnsNames, pr.qtype))
+		if err != nil {
+			return fmt.Errorf("content dns_query: layout: %w", err)
+		}
+		pr.lay = l
 	case c.STUNBindingRequest != nil:
 		pr.content = cSTUN
 		natural = true
@@ -389,13 +402,33 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 	if pr.content == cTemplate {
 		// A length field must hold every size the rule can produce, or the
 		// value written is truncated and the server can't match it.
-		maxSize := int64(p.lim.wire)
-		if pr.size.kind != distMatchNext {
-			maxSize = pr.size.hi
+		// The sizes the rule's datagrams can have: match_next's floor is
+		// the longest tail (drawSize), a trimmed one ends at its shortest.
+		lo, hi := pr.size.lo, pr.size.hi
+		switch {
+		case pr.size.kind == distMatchNext:
+			lo, hi = int64(pr.tmpl.hdrLen+pr.tmpl.tailMax), int64(p.lim.wire)
+		case pr.trim:
+			lo = int64(pr.tmpl.hdrLen + pr.tmpl.tailMin)
 		}
 		for _, f := range pr.tmpl.fields {
-			if f.kind == fLength && uint64(maxSize+f.adjust) > f.mask() {
-				return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
+			if f.kind != fLength {
+				continue
+			}
+			if pr.tmpl.legacyLength(&f) {
+				// As before glamour_v1.6.
+				if uint64(hi+f.adjust) > f.mask() {
+					return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, hi)
+				}
+				continue
+			}
+			// The value the writer gives at each end must fit, and never be
+			// negative; lengths grow with the size, so the ends suffice.
+			if _, ok := f.lengthAt(int(lo)); !ok {
+				return fmt.Errorf("content template: length field %q can't hold the lengths of %d–%d-byte datagrams", f.name, lo, hi)
+			}
+			if _, ok := f.lengthAt(int(hi)); !ok {
+				return fmt.Errorf("content template: length field %q can't hold the lengths of %d–%d-byte datagrams", f.name, lo, hi)
 			}
 		}
 	}
@@ -508,7 +541,7 @@ func (pr *prelude) build(buf []byte, f *flow, n int, now int64) int {
 			}
 			writeInvalidInitial(buf[:n], v, pr.dcid, pr.scid)
 		case cTemplate:
-			pr.tmpl.writeTemplate(buf[:n], f, now)
+			n = pr.tmpl.writeTemplate(buf[:n], f, now, pr.trim)
 		}
 	}
 	for _, e := range pr.edits {
@@ -527,7 +560,7 @@ func (pr *prelude) drawSize(f *flow, next []byte) int {
 		case cInvalidInitial:
 			lo = invalidInitialHeaderLen(pr.dcid, pr.scid) + 1
 		case cTemplate:
-			lo = pr.tmpl.hdrLen
+			lo = pr.tmpl.hdrLen + pr.tmpl.tailMax // room for the longest tail
 		}
 		if n < lo || n > f.p.lim.wire {
 			n = pr.sizeFallback
@@ -538,20 +571,131 @@ func (pr *prelude) drawSize(f *flow, next []byte) int {
 }
 
 // writeTemplate fills the template's fields into an already random datagram.
-func (l *layer) writeTemplate(d []byte, f *flow, now int64) {
+// writeTemplate writes the template's fields into d, which holds random
+// bytes, and returns the datagram's length: len(d), or with trim where the
+// tail ends. The tail is drawn first, since lengths and the tag cover it.
+func (l *layer) writeTemplate(d []byte, f *flow, now int64, trim bool) int {
+	if len(l.tail) > 0 {
+		end := l.writeTail(d, l.hdrLen, f)
+		if trim {
+			d = d[:end]
+		}
+	}
 	for i := range l.fields {
 		fl := &l.fields[i]
 		switch fl.kind {
 		case fConst:
-			putField(d, fl, fl.value)
+			if fl.cmask != 0 {
+				putField(d, fl, getField(d, fl)&^fl.cmask|fl.value)
+			} else {
+				putField(d, fl, fl.value)
+			}
+		case fHex:
+			copy(d[fl.byteOff():], fl.hex)
 		case fTimestamp:
 			putField(d, fl, f.clk.stamp(fl, now))
 		case fLength:
-			putField(d, fl, uint64(int64(len(d))+fl.adjust))
+			putField(d, fl, fl.encodeLen(lengthValue(fl, len(d))))
 		}
 	}
 	if l.tagField >= 0 {
 		writeTag(d, &l.fields[l.tagField], f.k)
+	}
+	return len(d)
+}
+
+// writeTail lays out the tail from byte at, drawing each choice, and
+// returns where it ends. Random fields keep d's random bytes.
+func (l *layer) writeTail(d []byte, at int, f *flow) int {
+	for i := range l.tail {
+		fl := &l.tail[i]
+		switch fl.kind {
+		case fChoice:
+			o := fl.opts[0]
+			if len(fl.opts) > 1 {
+				o = fl.opts[f.rng.Uint64()%uint64(len(fl.opts))]
+			}
+			at += copy(d[at:], o)
+		case fHex:
+			at += copy(d[at:], fl.hex)
+		case fConst:
+			n := fl.bits / 8
+			v := fl.value
+			if fl.cmask != 0 {
+				v = beUint(d[at:at+n])&^fl.cmask | fl.value
+			}
+			putBE(d[at:at+n], v)
+			at += n
+		default: // random
+			at += fl.bits / 8
+		}
+	}
+	return at
+}
+
+// lengthValue is what a length field holds in a datagram of n bytes.
+func lengthValue(f *field, n int) uint64 {
+	v := int64(n)
+	if f.lenOf == lenRest {
+		v -= int64(f.restFrom())
+	}
+	return uint64(v + f.adjust)
+}
+
+// lengthAt is what a length field holds in a datagram of n bytes, as the
+// writer computes it, and whether that is a value the field can hold: not
+// negative, and within its width less a varint's two width bits. Unsigned,
+// so no adjust overflows it.
+func (f *field) lengthAt(n int) (uint64, bool) {
+	base := int64(n)
+	if f.lenOf == lenRest {
+		base -= int64(f.restFrom())
+	}
+	if base < 0 || f.adjust < -base { // never -adjust, which overflows at its minimum
+		return 0, false
+	}
+	v := uint64(base) + uint64(f.adjust)
+	hold := f.mask()
+	if f.varint {
+		hold = 1<<(f.bits-2) - 1 // the top two bits give the width
+	}
+	return v, v <= hold
+}
+
+// legacyLength is whether a length field keeps its checks from before
+// glamour_v1.6: a plain length of the datagram in a template that uses
+// none of levelFormatTail's elements, which truncates to its width.
+func (l *layer) legacyLength(f *field) bool {
+	return f.lenOf == lenDatagram && !f.varint && l.level < levelFormatTail
+}
+
+// restFrom is where the rest a length of rest counts begins: the first
+// byte boundary at or after the field's end, so a bit field's own byte
+// isn't counted.
+func (f *field) restFrom() int { return (f.bitOff + f.bits + 7) / 8 }
+
+// encodeLen writes a length as the field holds it: plain, or as a QUIC
+// variable-length integer whose top two bits give the field's width.
+func (f *field) encodeLen(v uint64) uint64 {
+	if !f.varint {
+		return v
+	}
+	code := uint64(bits.TrailingZeros(uint(f.bits / 8)))
+	return code<<(f.bits-2) | v&(1<<(f.bits-2)-1)
+}
+
+func beUint(b []byte) uint64 {
+	var v uint64
+	for _, c := range b {
+		v = v<<8 | uint64(c)
+	}
+	return v
+}
+
+func putBE(b []byte, v uint64) {
+	for i := len(b) - 1; i >= 0; i-- {
+		b[i] = byte(v)
+		v >>= 8
 	}
 }
 
@@ -559,23 +703,16 @@ func (l *layer) writeTemplate(d []byte, f *flow, now int64) {
 // produced: the server's test for a prelude it should drop, not forward.
 func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 	l := pr.tmpl
-	if len(d) < l.hdrLen {
+	// The prefix first, in O(fields), which rejects most junk; then the
+	// tag, which sits before any tail, so without the key a datagram never
+	// reaches the tail's scan.
+	if l.tagField < 0 || !l.prefixMatches(d) || !checkTag(d, &l.fields[l.tagField], k) {
 		return false
 	}
-	for i := range l.fields {
-		fl := &l.fields[i]
-		switch fl.kind {
-		case fConst:
-			if getField(d, fl) != fl.value {
-				return false
-			}
-		case fLength:
-			if getField(d, fl) != uint64(int64(len(d))+fl.adjust)&fl.mask() {
-				return false
-			}
-		}
-	}
-	return l.tagField >= 0 && checkTag(d, &l.fields[l.tagField], k)
+	end, ok := l.tailEnd(d, l.hdrLen)
+	// A naturally sized datagram ends where its template does, so one
+	// with more after that is another rule's.
+	return ok && (!pr.natural || end == len(d))
 }
 
 // checkInjectsRefused proves that a framed server never passes a prelude
@@ -653,68 +790,15 @@ func sameTag(pr *prelude, w *layer) bool {
 // or set from the clock, the datagram's size or the key, is in neither.
 func (pr *prelude) fixedBits(n int) (ones, zeros []byte) {
 	ones, zeros = make([]byte, n), make([]byte, n)
-	set := func(at int, b []byte) {
-		for i, v := range b {
-			if at+i < n {
-				ones[at+i], zeros[at+i] = v, ^v
-			}
-		}
-	}
-	var be [4]byte
-	u16 := func(v uint16) []byte { binary.BigEndian.PutUint16(be[:], v); return be[:2] }
-	u32 := func(v uint32) []byte { binary.BigEndian.PutUint32(be[:], v); return be[:4] }
 	switch pr.content {
 	case cHex:
-		set(0, pr.hex)
-	case cTemplate, cSTUN, cUTPSyn, cDNS:
-		l := pr.layout()
-		for b := 0; b < min(l.hdrLen, n)*8; b++ {
-			if v, ok := constBit(l, b); ok {
-				m := byte(0x80) >> (b % 8)
-				if v {
-					ones[b/8] |= m
-				} else {
-					zeros[b/8] |= m
-				}
-			}
+		for i, v := range pr.hex[:min(len(pr.hex), n)] {
+			ones[i], zeros[i] = v, ^v
 		}
-		// DNS's question, a variable tail its layout leaves out, is fixed
-		// when there is one name.
-		if pr.content == cDNS && len(pr.dnsNames) == 1 {
-			name := pr.dnsNames[0]
-			set(12, name)
-			set(12+len(name), u16(pr.qtype))
-			set(14+len(name), u16(1))
-		}
-	case cInvalidInitial:
-		// The long-header type bits; the low four are random.
-		hi := byte(0xc0)
-		if pr.invVer == versionFixed && pr.invFixed == quicVersion2 {
-			hi = 0xd0
-		}
-		if n > 0 {
-			ones[0], zeros[0] = hi, 0xf0&^hi
-		}
-		switch pr.invVer {
-		case versionFixed:
-			set(1, u32(pr.invFixed))
-		case versionReservedRandom:
-			// v&0xf0f0f0f0 | 0x0a0a0a0a: each byte's low nibble is 0xa.
-			for i := 1; i < 5 && i < n; i++ {
-				ones[i], zeros[i] = 0x0a, 0x05
-			}
-		case versionDraftRandom:
-			set(1, []byte{0xff, 0, 0}) // the last byte is the draft number
-		}
-		set(5, []byte{byte(pr.dcid)})
-		o := 6 + pr.dcid
-		set(o, []byte{byte(pr.scid)})
-		o += 1 + pr.scid
-		set(o, []byte{0}) // token length
-		// The Length field's two top bits say it is two bytes; its value
-		// is the datagram's size.
-		if o+1 < n {
-			ones[o+1], zeros[o+1] = 0x40, 0x80
+	default:
+		// Every other content but random has a declared layout.
+		if l := pr.layout(); l != nil {
+			l.knownBits(ones, zeros)
 		}
 	}
 	// set edits: and clears where its bit is 0, or sets where its bit is

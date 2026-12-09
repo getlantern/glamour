@@ -12,6 +12,15 @@ import (
 var fieldParamValues = map[fieldParam]string{
 	pValue: `"value":1`, pStart: `"start":"zero"`, pStep: `"step":1`, pAdvance: `"advance":"on_send"`,
 	pUnit: `"unit":"ms"`, pEpoch: `"epoch":"unix"`, pOf: `"of":"datagram"`, pAdjust: `"adjust":1`,
+	pMask: `"mask":1`, pVarint: `"varint":true`, pHex: `"hex":"0x01"`, pOptions: `"options":["0x01"]`,
+}
+
+// fieldWidth is a width each kind compiles with: hex and choice take none.
+func fieldWidth(d *fieldKindDef) string {
+	if d.kind == fHex || d.kind == fChoice {
+		return ""
+	}
+	return `"bytes":8,`
 }
 
 // The registry's keys are FieldSpec's: the ones every field has, and one
@@ -47,24 +56,48 @@ func TestFieldRegistryMatchesSpec(t *testing.T) {
 }
 
 // Every kind refuses every key it doesn't take, with the error that names
-// the key's group.
+// the key's group, in a template and in a header; a key it takes only in a
+// template, a header refuses as such.
 func TestFieldKindsRefuseOtherKeys(t *testing.T) {
 	for _, d := range fieldKindDefs {
 		for p := range fieldParamNames {
-			if d.takes(fieldParam(p)) {
-				continue
+			fp := fieldParam(p)
+			for _, tpl := range []bool{true, false} {
+				if d.takesIn(fp, tpl) || !tpl && d.templateOnly {
+					continue
+				}
+				js := fmt.Sprintf(`[{"name":"f",%s"kind":%q,%s}]`, fieldWidth(&d), d.name, fieldParamValues[fp])
+				var fs []FieldSpec
+				if err := json.Unmarshal([]byte(js), &fs); err != nil {
+					t.Fatal(err)
+				}
+				var n int
+				_, err := compileFields(fs, map[string]bool{}, &n, tpl)
+				want := fieldParamGroups[p] + " does not apply to kind " + d.name
+				if !tpl && d.takesIn(fp, true) {
+					want = fieldParamGroups[p] + " applies to kind " + d.name + " only in an inject template"
+				}
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%s with %s (template %v): got %v, want %q", d.name, fieldParamNames[p], tpl, err, want)
+				}
 			}
-			js := fmt.Sprintf(`[{"name":"f","bytes":8,"kind":%q,%s}]`, d.name, fieldParamValues[fieldParam(p)])
-			var fs []FieldSpec
-			if err := json.Unmarshal([]byte(js), &fs); err != nil {
-				t.Fatal(err)
-			}
-			var n int
-			_, err := compileFields(fs, map[string]bool{}, &n)
-			want := fieldParamGroups[p] + " does not apply to kind " + d.name
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Errorf("%s with %s: got %v, want %q", d.name, fieldParamNames[p], err, want)
-			}
+		}
+	}
+}
+
+// A header refuses the template-only kinds.
+func TestHeaderRefusesTemplateKinds(t *testing.T) {
+	for _, d := range fieldKindDefs {
+		js := fmt.Sprintf(`[{"name":"f",%s"kind":%q}]`, fieldWidth(&d), d.name)
+		var fs []FieldSpec
+		if err := json.Unmarshal([]byte(js), &fs); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		_, err := compileFields(fs, map[string]bool{}, &n, false)
+		only := err != nil && strings.Contains(err.Error(), "is only for inject templates")
+		if only != d.templateOnly {
+			t.Errorf("%s in a header: got %v", d.name, err)
 		}
 	}
 }
@@ -81,7 +114,7 @@ func TestTemplateFieldKinds(t *testing.T) {
 		if len(keys) > 0 {
 			extra = "," + strings.Join(keys, ",")
 		}
-		spec := fmt.Sprintf(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"t"},"prelude":[{"when":"flow_start","size":40,"content":{"template":[{"name":"f","bytes":8,"kind":%q%s}]}}]}`, d.name, extra)
+		spec := fmt.Sprintf(`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"t"},"prelude":[{"when":"flow_start","size":40,"content":{"template":[{"name":"f",%s"kind":%q%s}]}}]}`, fieldWidth(&d), d.name, extra)
 		_, err := CompileJSON([]byte(spec), CompileOptions{})
 		if d.template && err != nil {
 			t.Errorf("%s: a template refused it: %v", d.name, err)
@@ -91,12 +124,12 @@ func TestTemplateFieldKinds(t *testing.T) {
 		}
 	}
 	// Pinned here: a template has no payload or padding to measure.
-	if got := fieldKindByID[fLength].templateOf; !slices.Equal(got, []string{"datagram"}) {
-		t.Fatalf("a template's length may be of %v, want only datagram", got)
+	if got := fieldKindByID[fLength].templateOf; !slices.Equal(got, []string{"datagram", "rest"}) {
+		t.Fatalf("a template's length may be of %v, want datagram or rest", got)
 	}
 	for _, of := range []string{"payload", "padding"} {
 		spec := `{"shaping":1,"prelude":[{"when":"flow_start","size":40,"content":{"template":[{"name":"l","bytes":2,"kind":"length","of":"` + of + `"}]}}]}`
-		if _, err := CompileJSON([]byte(spec), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "a length field must be of datagram") {
+		if _, err := CompileJSON([]byte(spec), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "a length field must be of datagram or rest") {
 			t.Errorf("length of %s: got %v", of, err)
 		}
 	}

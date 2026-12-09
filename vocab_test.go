@@ -172,12 +172,14 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	sameSet(t, "quic_invalid_initial", propNames(kinds["quic_invalid_initial"]), jsonFields(InvalidInitialSpec{}))
 	sameSet(t, "dns_query", propNames(kinds["dns_query"]), jsonFields(DNSQuerySpec{}))
 	// A template's field is one branch per kind templates take, each with
-	// the keys every field has and that kind's own; together they are
-	// framing's keys less those of kinds templates don't take (counter's).
+	// the keys every field has (hex and choice have no width) and that
+	// kind's own; together they are framing's keys less those of kinds
+	// templates don't take (counter's).
 	var field []string
 	want := map[string][]string{
-		"const": {"value"}, "random": nil, "timestamp": {"unit", "epoch"},
-		"length": {"of", "adjust"}, "tag": nil,
+		"const": {"value", "mask"}, "random": nil, "timestamp": {"unit", "epoch"},
+		"length": {"of", "adjust", "varint"}, "tag": nil,
+		"hex": {"hex"}, "choice": {"options"},
 	}
 	for _, alt := range node(t, kinds["template"], "items")["oneOf"].([]any) {
 		br := alt.(map[string]any)
@@ -187,7 +189,11 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 			t.Fatalf("template field kind %q isn't one templates take", kind)
 		}
 		delete(want, kind)
-		sameSet(t, "template field "+kind, propNames(br), append([]string{"name", "bytes", "bits", "le", "kind"}, extra...))
+		common := []string{"name", "bytes", "bits", "le", "kind"}
+		if kind == "hex" || kind == "choice" {
+			common = []string{"name", "kind"}
+		}
+		sameSet(t, "template field "+kind, propNames(br), append(common, extra...))
 		field = append(field, propNames(br)...)
 	}
 	if len(want) > 0 {
@@ -246,7 +252,8 @@ var rangeProbes = []struct {
 	{"and", 0, 255, `{"on":{` + dgOut + `},"do":[{"inject":{"size":30,"content":{"random":{}},"set":[{"byte":0,"and":%d}]}}]}`, false, nil},
 	{"xor", 0, 255, `{"on":{` + dgOut + `},"do":[{"inject":{"size":30,"content":{"random":{}},"set":[{"byte":0,"xor":%d}]}}]}`, false, nil},
 	{"weight", 1, 1000, `{"on":{` + dgOut + `},"do":[{"choose":[{"weight":%d,"do":[]},{"weight":1,"do":[]}]}]}`, false, nil},
-	{"bytes", 1, 8, `{"on":{` + dgOut + `},"do":[{"inject":{"size":40,"content":{"template":[{"name":"a","bytes":%d,"kind":"random"}]}}}]}`, false, nil},
+	{"bytes", 1, 8, `{"on":{` + dgOut + `},"do":[{"inject":{"size":40,"content":{"template":[{"name":"a","bytes":%d,"kind":"const","value":0}]}}}]}`, false, nil},
+	{"bytes", 1, maxTemplateRun, `{"on":{` + dgOut + `},"do":[{"inject":{"size":300,"content":{"template":[{"name":"a","bytes":%d,"kind":"random"}]}}}]}`, false, nil},
 	{"bytes", 4, 8, `{"on":{` + dgOut + `},"do":[{"inject":{"size":40,"content":{"template":[{"name":"t","bytes":%d,"kind":"tag"}]}}}]}`, false, nil},
 	{"bits", 1, 64, "", false, func(v int64) string {
 		// A template's fields fill whole bytes, so another field rounds up.
@@ -443,6 +450,26 @@ func TestVocabEntriesCompile(t *testing.T) {
 	for name := range vocabExamples {
 		if !slices.ContainsFunc(vocabEntries, func(e VocabEntry) bool { return e.Name == name }) {
 			t.Errorf("example for %s, which has no entry", name)
+		}
+	}
+}
+
+// Below levelFormatTail the template schema has none of its elements, so a
+// client that predates them is never sent one.
+func TestVocabTemplateTailLevel(t *testing.T) {
+	five, err := Vocab(levelLowDecoys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`"options"`, `"mask"`, `"varint"`, `"rest"`} {
+		if strings.Contains(string(five), w) {
+			t.Errorf("level 5's vocab has %s", w)
+		}
+	}
+	six, _ := Vocab(levelFormatTail)
+	for _, w := range []string{`"options"`, `"mask"`, `"varint"`, `"rest"`} {
+		if !strings.Contains(string(six), w) {
+			t.Errorf("level 6's vocab lacks %s", w)
 		}
 	}
 }

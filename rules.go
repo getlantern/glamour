@@ -23,6 +23,10 @@ const (
 	// levelLowDecoys lets decoy CRYPTO offsets fall below 8192, with a
 	// keyed tag only a server from this level checks (§17.5).
 	levelLowDecoys = 5
+	// levelFormatTail adds the template elements of §17.3's format
+	// language: masked consts, hex and choice fields, varint lengths, a
+	// length of the rest, and random runs past 8 bytes.
+	levelFormatTail = 6
 )
 
 const (

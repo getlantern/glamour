@@ -72,6 +72,14 @@ var vocabSeeds = []string{
 	// vocab checks.
 	`{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"low"},"initial":{"decoy":[{"offset":0,"size":8}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":2}},"do":[{"drop":{}}]}]}`,
+	// A prelude template of level 6, beside level-2 rules: the vocab
+	// covers rules, so its level comes from them.
+	`{"shaping":1,"prelude":[{"when":"flow_start","content":{"template":[{"name":"c","kind":"choice","options":["0x01","0x0203"]}]}}],
+	  "rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":2}},"do":[{"drop":{}}]}]}`,
+	// A rule's inject template of level 6.
+	`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":2}},"do":[{"inject":{"content":{"template":[
+	  {"name":"f","bytes":1,"kind":"const","value":192,"mask":240},{"name":"l","bytes":2,"kind":"length","of":"rest","varint":true},
+	  {"name":"r","bytes":20,"kind":"random"},{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]},{"name":"h","kind":"hex","hex":"0x00"}]}}}]}]}`,
 	`{"shaping":1,"name":"with-framing","framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,
 }
@@ -91,14 +99,17 @@ func checkSound(t *testing.T, b []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rulesLevel := 0
-	if bare := *s; s.Initial != nil {
-		bare.Initial = nil
+	// The level the rules and defs need: the vocab leaves initial and
+	// prelude unchecked, so a level only they need (a low decoy, a tail in
+	// a prelude template) doesn't count.
+	rulesLevel := p.Level()
+	if s.Initial != nil || s.Prelude != nil {
+		bare := *s
+		bare.Initial, bare.Prelude = nil, nil
+		rulesLevel = 0
 		if q, err := glamour.Compile(&bare, glamour.CompileOptions{}); err == nil {
 			rulesLevel = q.Level()
 		}
-	} else {
-		rulesLevel = p.Level()
 	}
 	written, err := json.Marshal(s)
 	if err != nil {
