@@ -284,7 +284,7 @@ Content kinds:
 |---|---|
 | `random` | random bytes of length `size` |
 | `hex` | fixed bytes; `size` must be absent or equal to their length |
-| `template` | §3.2's fields, of the kinds a template takes: `const`, `random`, `timestamp`, `tag` and `length` of the datagram (§17.3); bytes after the fields are random |
+| `template` | §3.2's fields, of the kinds a template takes: `const`, `random`, `timestamp`, `tag` and `length` of the datagram, and from `glamour_v1.6` masked consts, `hex`, `choice`, random runs up to 255 bytes and varint lengths of the rest (§17.3); bytes after the fields are random |
 | `quic_invalid_initial` | `{version: "reserved_random"\|"draft_random"\|"0x6b3343cf", dcid_len, scid_len}`; port of `invalidInitial` |
 | `dns_query` | `{names: [...], qtype}`; natural size, so `size` must be absent |
 | `stun_binding_request` | RFC 5389 header, magic cookie, random transaction ID |
@@ -2079,17 +2079,32 @@ That makes growth safe:
   The language's field kinds are themselves a registry (`fields.go`): each
   kind (§3.2's table) declares its keys, which it requires, and where it
   may sit (any header, only the outermost, only a fragment header, an
-  inject template, and for a template's `length` only `of: datagram`).
-  The compiler and the vocab's template schema both read it. The built-in
-  contents (`stun_binding_request`, `utp_syn`, `dns_query`'s header) are
-  declared in it too (`layouts.go`). Their builders still write the bytes,
-  so each spec keeps sending the same bytes per seed, but the inject check
-  (§17.4) proves what a content's bits are from its layout, and a test
-  parses every builder's output under its layout so the two can't drift.
-  Today a layout is a fixed prefix of fields up to 8 bytes each. G3a2 adds a
-  variable tail after it, holding length-prefixed bytes, counted lists,
-  varints and fixed byte strings, where DNS's question section and
-  `quic_invalid_initial` go.
+  inject template, and for a template's `length` only `of: datagram` or
+  `rest`). The compiler and the vocab's template schema both read it.
+  From `glamour_v1.6` a template, though never a framing header, also
+  takes:
+  - a `const` with a `mask`: it fixes only the bits the mask sets, and the
+    rest stay random (QUIC's type bits, a reserved version's nibbles);
+  - `hex`: fixed bytes, 1–255 of them;
+  - `random` runs of up to 255 bytes (a connection ID);
+  - a `length` of the `rest` (the bytes after it), written as a QUIC
+    variable-length integer with `varint`;
+  - `choice`: one of up to 16 byte strings, drawn per datagram.
+  A choice starts the template's variable tail: the fields after it move
+  with what it drew, so only `hex`, `choice`, `random` and whole-byte
+  `const` may follow, and tags, lengths and timestamps sit before it.
+  Without a `size` the datagram ends where the tail does. The built-in
+  contents are declared in the same language (`layouts.go`):
+  `stun_binding_request` and `utp_syn` once, and `dns_query` and
+  `quic_invalid_initial` per rule from its names, qtype, version and
+  connection ID lengths. Their builders still write the bytes, so each
+  spec keeps sending the same bytes per seed, but the inject check
+  (§17.4) proves every content's bits from its layout, with no
+  hand-written bit patterns left, and tests parse every builder's output
+  under its layout so the two can't drift. A fuzz target does the same for
+  any template that compiles. Framing headers keep fixed fields: parsing a
+  variable tail on the server, with IV ranges and the tag before it, is
+  G3a3.
 - **Reuse.** A spec's `defs` name step lists, and `{ "use": "name", "with":
   { ... } }` expands one, with parameters, at compile time. A def declares
   its parameters with defaults, `"params": { "pieces": { "uniform": [2, 4]
@@ -2292,7 +2307,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: a variable tail after a layout's fixed fields. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, varint lengths of the rest) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: variable tails in framing headers, parsed by the server. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't

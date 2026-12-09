@@ -20,7 +20,7 @@ func decoyFloor(level int) int64 {
 }
 
 // LevelMax is the highest client level this build compiles to.
-const LevelMax = levelLowDecoys
+const LevelMax = levelFormatTail
 
 // VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
 // a timer event, a trigger predicate, an action, a frame insert adds, a
@@ -490,31 +490,49 @@ func (b *vocabBuilder) build(def bool) {
 // templateFieldSchema is an inject template's field: one branch per kind
 // the field-kind registry lets a template use, each with that kind's own
 // keys (fields.go).
-func templateFieldSchema() obj {
+func templateFieldSchema(level int) obj {
+	tail := level >= levelFormatTail
 	param := map[fieldParam]func(d *fieldKindDef) obj{
 		pValue: func(*fieldKindDef) obj { return obj{"type": "integer", "minimum": 0} },
 		pUnit:  func(*fieldKindDef) obj { return obj{"enum": []string{"us", "ms", "s"}} },
 		pEpoch: func(*fieldKindDef) obj { return obj{"enum": []string{"engine_start", "unix"}} },
 		pOf: func(d *fieldKindDef) obj {
-			if len(d.templateOf) == 1 {
-				return obj{"const": d.templateOf[0]}
+			var of []string
+			for _, o := range d.templateOf {
+				if templateOfLevel[o] <= level {
+					of = append(of, o)
+				}
 			}
-			return obj{"enum": d.templateOf}
+			if len(of) == 1 {
+				return obj{"const": of[0]}
+			}
+			return obj{"enum": of}
 		},
 		pAdjust: func(*fieldKindDef) obj { return obj{"type": "integer"} },
+		pMask:   func(*fieldKindDef) obj { return obj{"type": "integer", "minimum": 1} },
+		pVarint: func(*fieldKindDef) obj { return obj{"type": "boolean"} },
+		pHex:    func(*fieldKindDef) obj { return hexString(maxTemplateRun) },
+		pOptions: func(*fieldKindDef) obj {
+			return obj{"type": "array", "minItems": 1, "maxItems": maxChoiceOptions, "items": hexString(maxTemplateRun)}
+		},
 	}
 	var kinds []any
 	for i := range fieldKindDefs {
 		d := &fieldKindDefs[i]
-		if !d.template {
+		if !d.template || d.level > level {
 			continue
 		}
 		p := obj{
-			"name":  obj{"type": "string"},
-			"bytes": ranged(1, 8),
-			"bits":  ranged(1, 64),
-			"le":    obj{"type": "boolean"},
-			"kind":  obj{"const": d.name},
+			"name": obj{"type": "string"},
+			"kind": obj{"const": d.name},
+		}
+		if d.kind != fHex && d.kind != fChoice {
+			p["bytes"] = ranged(1, 8)
+			p["bits"] = ranged(1, 64)
+			p["le"] = obj{"type": "boolean"}
+		}
+		if tail && d.runBytes > 0 {
+			p["bytes"] = ranged(1, int64(d.runBytes))
 		}
 		if d.wholeBytes {
 			// bits may name the same widths, in bits.
@@ -526,7 +544,11 @@ func templateFieldSchema() obj {
 			p["bits"] = obj{"enum": bits}
 		}
 		req := []string{"kind"}
-		for _, k := range d.params {
+		keys := d.params
+		if tail {
+			keys = append(slices.Clone(keys), d.tplParams...)
+		}
+		for _, k := range keys {
 			p[fieldParamNames[k]] = param[k](d)
 		}
 		for _, k := range d.required {
@@ -534,7 +556,10 @@ func templateFieldSchema() obj {
 		}
 		br := props(req, p)
 		br["description"] = d.doc
-		if d.templateDoc != "" {
+		switch {
+		case !tail && d.preTailDoc != "":
+			br["description"] = d.preTailDoc
+		case d.templateDoc != "":
 			br["description"] = d.templateDoc
 		}
 		kinds = append(kinds, br)
@@ -542,8 +567,13 @@ func templateFieldSchema() obj {
 	return obj{"oneOf": kinds}
 }
 
+// hexString is a byte string written in hex, of 1 to n bytes.
+func hexString(n int) obj {
+	return obj{"type": "string", "pattern": fmt.Sprintf("^(0x)?([0-9a-fA-F]{2}){1,%d}$", n)}
+}
+
 func (b *vocabBuilder) content() {
-	field := templateFieldSchema()
+	field := templateFieldSchema(b.level)
 	empty := obj{"type": "object", "maxProperties": 0}
 	kinds := obj{
 		"random":   empty,

@@ -400,8 +400,14 @@ type FieldSpec struct {
 	Advance string          `json:"advance,omitempty"` // counter: on_send, per_message
 	Unit    string          `json:"unit,omitempty"`    // timestamp: us, ms, s
 	Epoch   string          `json:"epoch,omitempty"`   // timestamp: engine_start, unix
-	Of      string          `json:"of,omitempty"`      // echo, echo_delta: field; length: payload, padding, datagram
+	Of      string          `json:"of,omitempty"`      // echo, echo_delta: field; length: payload, padding, datagram, rest
 	Adjust  int64           `json:"adjust,omitempty"`  // length
+
+	// Inject templates only (§17.3's format language, glamour_v1.6).
+	Mask    *uint64  `json:"mask,omitempty"`    // const: the bits value fixes; the rest stay random
+	Varint  bool     `json:"varint,omitempty"`  // length: a QUIC variable-length integer of the field's width
+	Hex     string   `json:"hex,omitempty"`     // hex: the bytes
+	Options []string `json:"options,omitempty"` // choice: byte strings, one drawn per datagram
 }
 
 // MessageSpec is one message type carried in the header's message field.

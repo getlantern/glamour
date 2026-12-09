@@ -6,8 +6,15 @@ package glamour
 // writes holds, and the compiler reads that, not the builder, to prove
 // what the content's bits are (checkInjectsRefused). TestBuiltinLayouts
 // parses each builder's output under its layout, so the two can't drift.
-// A layout covers the fixed prefix only: DNS's question section is a
-// variable tail.
+// STUN's and uTP's layouts are fixed; dns_query's and
+// quic_invalid_initial's are built per rule from its parameters, and a
+// dns_query with several names ends in a variable tail (a choice).
+
+import (
+	"bytes"
+	"encoding/hex"
+	"slices"
+)
 
 func u64(v uint64) *uint64 { return &v }
 
@@ -32,22 +39,13 @@ var builtinLayoutSpecs = map[uint8][]FieldSpec{
 		{Name: "seq_nr", Bytes: 2, Kind: "const", Value: u64(1)},
 		{Name: "ack_nr", Bytes: 2, Kind: "const", Value: u64(0)},
 	},
-	// RFC 1035 §4.1.1: a standard query, recursion desired, one question.
-	cDNS: {
-		{Name: "id", Bytes: 2, Kind: "random"},
-		{Name: "flags", Bytes: 2, Kind: "const", Value: u64(0x0100)},
-		{Name: "qdcount", Bytes: 2, Kind: "const", Value: u64(1)},
-		{Name: "ancount", Bytes: 2, Kind: "const", Value: u64(0)},
-		{Name: "nscount", Bytes: 2, Kind: "const", Value: u64(0)},
-		{Name: "arcount", Bytes: 2, Kind: "const", Value: u64(0)},
-	},
 }
 
 var builtinLayouts = func() map[uint8]*layer {
 	m := map[uint8]*layer{}
 	for c, fs := range builtinLayoutSpecs {
 		var n int
-		l, err := compileFields(fs, map[string]bool{}, &n)
+		l, err := compileFields(fs, map[string]bool{}, &n, true)
 		if err != nil {
 			panic("glamour: builtin layout " + contentNames[c] + ": " + err.Error())
 		}
@@ -56,11 +54,200 @@ var builtinLayouts = func() map[uint8]*layer {
 	return m
 }()
 
-// layout is the declared layout of the content's fixed prefix: a
-// template's own fields, or a built-in content's, or nil.
+// dnsHeader is RFC 1035 §4.1.1's header of a standard query, recursion
+// desired, with one question.
+var dnsHeader = []FieldSpec{
+	{Name: "id", Bytes: 2, Kind: "random"},
+	{Name: "flags", Bytes: 2, Kind: "const", Value: u64(0x0100)},
+	{Name: "qdcount", Bytes: 2, Kind: "const", Value: u64(1)},
+	{Name: "ancount", Bytes: 2, Kind: "const", Value: u64(0)},
+	{Name: "nscount", Bytes: 2, Kind: "const", Value: u64(0)},
+	{Name: "arcount", Bytes: 2, Kind: "const", Value: u64(0)},
+}
+
+// dnsLayout is a dns_query's: the header, then the question, whose name is
+// one of names (already encoded) and whose class is IN.
+func dnsLayout(names [][]byte, qtype uint16) []FieldSpec {
+	fs := slices.Clone(dnsHeader)
+	if len(names) == 1 {
+		fs = append(fs, FieldSpec{Name: "qname", Kind: "hex", Hex: hex.EncodeToString(names[0])})
+	} else {
+		var opts []string
+		for _, n := range names {
+			opts = append(opts, hex.EncodeToString(n))
+		}
+		fs = append(fs, FieldSpec{Name: "qname", Kind: "choice", Options: opts})
+	}
+	return append(fs,
+		FieldSpec{Name: "qtype", Bytes: 2, Kind: "const", Value: u64(uint64(qtype))},
+		FieldSpec{Name: "qclass", Bytes: 2, Kind: "const", Value: u64(1)})
+}
+
+// invalidInitialLayout is a quic_invalid_initial's: RFC 9000 §17.2's long
+// header with the type bits of an Initial, a version no server speaks,
+// random connection IDs, no token and a Length of the rest; the payload
+// after it is random.
+func invalidInitialLayout(ver uint8, fixed uint32, dcid, scid int) []FieldSpec {
+	first := uint64(0xc0)
+	if ver == versionFixed && fixed == quicVersion2 {
+		first = 0xd0
+	}
+	fs := []FieldSpec{{Name: "first", Bytes: 1, Kind: "const", Value: u64(first), Mask: u64(0xf0)}}
+	switch ver {
+	case versionFixed:
+		fs = append(fs, FieldSpec{Name: "version", Bytes: 4, Kind: "const", Value: u64(uint64(fixed))})
+	case versionReservedRandom:
+		// RFC 9000 §15's reserved versions: each byte's low nibble is 0xa.
+		fs = append(fs, FieldSpec{Name: "version", Bytes: 4, Kind: "const", Value: u64(0x0a0a0a0a), Mask: u64(0x0f0f0f0f)})
+	case versionDraftRandom:
+		fs = append(fs, FieldSpec{Name: "draft_prefix", Bytes: 3, Kind: "const", Value: u64(0xff0000)},
+			FieldSpec{Name: "draft", Bytes: 1, Kind: "random"})
+	}
+	fs = append(fs, FieldSpec{Name: "dcid_len", Bytes: 1, Kind: "const", Value: u64(uint64(dcid))})
+	if dcid > 0 {
+		fs = append(fs, FieldSpec{Name: "dcid", Bytes: dcid, Kind: "random"})
+	}
+	fs = append(fs, FieldSpec{Name: "scid_len", Bytes: 1, Kind: "const", Value: u64(uint64(scid))})
+	if scid > 0 {
+		fs = append(fs, FieldSpec{Name: "scid", Bytes: scid, Kind: "random"})
+	}
+	return append(fs,
+		FieldSpec{Name: "token_len", Bytes: 1, Kind: "const", Value: u64(0)},
+		FieldSpec{Name: "length", Bytes: 2, Kind: "length", Of: "rest", Varint: true})
+}
+
+// compileLayout compiles a built-in content's layout.
+func compileLayout(fs []FieldSpec) (*layer, error) {
+	var n int
+	return compileFields(fs, map[string]bool{}, &n, true)
+}
+
+// layout is the declared layout of the content: a template's own fields,
+// or a built-in content's, or nil for random and hex content.
 func (pr *prelude) layout() *layer {
-	if pr.content == cTemplate {
+	switch {
+	case pr.content == cTemplate:
 		return pr.tmpl
+	case pr.lay != nil:
+		return pr.lay
 	}
 	return builtinLayouts[pr.content]
+}
+
+// matches reports whether d parses under the layout: each const holds its
+// value in the bits its mask fixes, each hex its bytes, each length its
+// value, and the tail one of each choice's options. Random, timestamp and
+// tag fields aren't checked.
+func (l *layer) matches(d []byte) bool {
+	if len(d) < l.hdrLen {
+		return false
+	}
+	for i := range l.fields {
+		f := &l.fields[i]
+		switch f.kind {
+		case fConst:
+			if getField(d, f)&f.fixedMask() != f.value {
+				return false
+			}
+		case fHex:
+			if !bytes.Equal(d[f.byteOff():f.byteOff()+len(f.hex)], f.hex) {
+				return false
+			}
+		case fLength:
+			if getField(d, f) != f.encodeLen(lengthValue(f, len(d)))&f.mask() {
+				return false
+			}
+		}
+	}
+	return l.tailMatches(d, l.hdrLen, 0)
+}
+
+// tailMatches matches the tail from field i at byte at, trying each of a
+// choice's options.
+func (l *layer) tailMatches(d []byte, at, i int) bool {
+	if i == len(l.tail) {
+		return true
+	}
+	f := &l.tail[i]
+	match := func(b []byte) bool {
+		return at+len(b) <= len(d) && bytes.Equal(d[at:at+len(b)], b) && l.tailMatches(d, at+len(b), i+1)
+	}
+	switch f.kind {
+	case fChoice:
+		for _, o := range f.opts {
+			if match(o) {
+				return true
+			}
+		}
+		return false
+	case fHex:
+		return match(f.hex)
+	}
+	n := f.bits / 8
+	if at+n > len(d) {
+		return false
+	}
+	if f.kind == fConst && beUint(d[at:at+n])&f.fixedMask() != f.value {
+		return false
+	}
+	return l.tailMatches(d, at+n, i+1)
+}
+
+// knownBits marks in ones and zeros, over their length, the bits every
+// datagram under the layout has: its prefix's, and its tail's as far as the
+// tail's offsets are fixed, which a choice of options of different lengths
+// ends.
+func (l *layer) knownBits(ones, zeros []byte) {
+	n := len(ones)
+	for b := 0; b < min(l.hdrLen, n)*8; b++ {
+		if v, ok := constBit(l, b); ok {
+			m := byte(0x80) >> (b % 8)
+			if v {
+				ones[b/8] |= m
+			} else {
+				zeros[b/8] |= m
+			}
+		}
+	}
+	setBytes := func(at int, b []byte, mask []byte) {
+		for i, v := range b {
+			if at+i >= n {
+				return
+			}
+			m := byte(0xff)
+			if mask != nil {
+				m = mask[i]
+			}
+			ones[at+i] |= v & m
+			zeros[at+i] |= ^v & m
+		}
+	}
+	at := l.hdrLen
+	for i := range l.tail {
+		f := &l.tail[i]
+		switch f.kind {
+		case fChoice:
+			if len(f.opts) == 1 {
+				setBytes(at, f.opts[0], nil)
+			}
+			for _, o := range f.opts[1:] {
+				if len(o) != len(f.opts[0]) {
+					return
+				}
+			}
+			at += len(f.opts[0])
+		case fHex:
+			setBytes(at, f.hex, nil)
+			at += len(f.hex)
+		case fConst:
+			k := f.bits / 8
+			v, m := make([]byte, k), make([]byte, k)
+			putBE(v, f.value)
+			putBE(m, f.fixedMask())
+			setBytes(at, v, m)
+			at += k
+		default:
+			at += f.bits / 8
+		}
+	}
 }

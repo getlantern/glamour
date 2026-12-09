@@ -213,13 +213,19 @@ const (
 	fFragIndex
 	fFragCount
 	fTag
+	fHex
+	fChoice
 )
 
 const (
 	lenPayload = iota
 	lenPadding
 	lenDatagram
+	lenRest // a template's: the bytes after the field
 )
+
+// maxChoiceOptions is how many byte strings a choice field may hold.
+const maxChoiceOptions = 16
 
 // field is one compiled header field: an op the encoder and decoder walk.
 type field struct {
@@ -245,6 +251,20 @@ type field struct {
 
 	lenOf  uint8
 	adjust int64
+
+	// Inject templates only (levelFormatTail).
+	cmask  uint64   // const: the bits value fixes, or 0 for all
+	varint bool     // length: a QUIC variable-length integer
+	hex    []byte   // hex
+	opts   [][]byte // choice
+}
+
+// fixedMask is the bits of a const field that hold value.
+func (f *field) fixedMask() uint64 {
+	if f.cmask != 0 {
+		return f.cmask
+	}
+	return f.mask()
 }
 
 func (f *field) byteOff() int  { return f.bitOff / 8 }
@@ -259,15 +279,21 @@ func (f *field) mask() uint64 {
 // layer is a header-bearing stage: a header, a pad stage with its length
 // header, or the fragment stage.
 type layer struct {
-	fields   []field
-	hdrLen   int
-	pad      *padCfg
-	padField int // index of the length-of-padding field, or -1
-	frag     bool
-	msgField int // -1 if none
-	tagField int
-	connF    int
-	unixTS   int // a unix-epoch timestamp field (s or ms), or -1
+	fields []field
+	hdrLen int
+	// tail holds a template's fields from its first choice on, whose
+	// offsets vary with what the choice draws; tailMin and tailMax bound
+	// their length. level is the highest level a field needs.
+	tail             []field
+	tailMin, tailMax int
+	level            int
+	pad              *padCfg
+	padField         int // index of the length-of-padding field, or -1
+	frag             bool
+	msgField         int // -1 if none
+	tagField         int
+	connF            int
+	unixTS           int // a unix-epoch timestamp field (s or ms), or -1
 }
 
 type padCfg struct {
@@ -512,26 +538,52 @@ func (p *Program) compileLimits(l *LimitsSpec) error {
 func (p *Program) wire() *layer { return p.layers[len(p.layers)-1] }
 
 // compileFields compiles a header field list into a layer.
-func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer, error) {
+// compileFields compiles a header's fields, or with tpl an inject template's
+// (or a built-in content's layout), which may use the template-only kinds
+// and keys and end in a variable tail.
+func compileFields(fs []FieldSpec, names map[string]bool, nfields *int, tpl bool) (*layer, error) {
 	l := &layer{padField: -1, msgField: -1, tagField: -1, connF: -1, unixTS: -1}
 	if len(fs) == 0 {
 		return nil, errors.New("header has no fields")
 	}
 	*nfields += len(fs)
 	bit := 0
+	tail := false // past a choice
 	local := map[string]int{}
 	for i, fsp := range fs {
 		k, ok := fieldKinds[fsp.Kind]
 		if !ok {
 			return nil, fmt.Errorf("field %d: unknown kind %q", i, fsp.Kind)
 		}
+		def := fieldKindByID[k]
+		if def.templateOnly && !tpl {
+			return nil, fmt.Errorf("field %q: kind %s is only for inject templates", fsp.Name, fsp.Kind)
+		}
+		if tail && !def.tail {
+			return nil, fmt.Errorf("field %q: a %s field can't follow a choice, whose length varies; only hex, choice, random and whole-byte const can", fsp.Name, fsp.Kind)
+		}
+		l.level = max(l.level, def.level)
 		f := field{name: fsp.Name, kind: k, bitOff: bit, le: fsp.LE, of: -1, recvSlot: -1, ctrSlot: -1}
+		run := 8 // the longest byte field
+		if tpl && def.runBytes > 0 {
+			run = def.runBytes
+		}
 		switch {
+		case k == fHex || k == fChoice:
+			if fsp.Bytes != 0 || fsp.Bits != 0 {
+				return nil, fmt.Errorf("field %q: a %s field's width is its bytes', so it takes no bytes or bits", fsp.Name, fsp.Kind)
+			}
+			if bit%8 != 0 {
+				return nil, fmt.Errorf("field %q: byte field does not start on a byte boundary", fsp.Name)
+			}
 		case fsp.Bytes != 0 && fsp.Bits != 0:
 			return nil, fmt.Errorf("field %q: set bytes or bits, not both", fsp.Name)
 		case fsp.Bytes != 0:
-			if fsp.Bytes < 1 || fsp.Bytes > 8 {
-				return nil, fmt.Errorf("field %q: bytes must be 1–8", fsp.Name)
+			if fsp.Bytes < 1 || fsp.Bytes > run {
+				return nil, fmt.Errorf("field %q: bytes must be 1–%d", fsp.Name, run)
+			}
+			if fsp.Bytes > 8 {
+				l.level = max(l.level, levelFormatTail)
 			}
 			if bit%8 != 0 {
 				return nil, fmt.Errorf("field %q: byte field does not start on a byte boundary", fsp.Name)
@@ -555,14 +607,21 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 			names[fsp.Name] = true
 			local[fsp.Name] = i
 		}
-		def := fieldKindByID[k]
 		if def.wholeBytes && (!f.aligned() || f.bits < 8*def.minBytes) {
 			return nil, fmt.Errorf("field %q: %s must be %d–8 whole bytes", fsp.Name, def.name, def.minBytes)
 		}
 		for p := range fieldParamNames {
-			if fsp.set(fieldParam(p)) && !def.takes(fieldParam(p)) {
-				return nil, fmt.Errorf("field %q: %s does not apply to kind %s", fsp.Name, fieldParamGroups[p], fsp.Kind)
+			fp := fieldParam(p)
+			if !fsp.set(fp) || def.takesIn(fp, tpl) {
+				continue
 			}
+			if def.takesIn(fp, true) {
+				return nil, fmt.Errorf("field %q: %s applies to kind %s only in an inject template", fsp.Name, fieldParamGroups[p], fsp.Kind)
+			}
+			return nil, fmt.Errorf("field %q: %s does not apply to kind %s", fsp.Name, fieldParamGroups[p], fsp.Kind)
+		}
+		if fsp.Mask != nil || fsp.Varint {
+			l.level = max(l.level, levelFormatTail)
 		}
 		switch k {
 		case fConst:
@@ -572,6 +631,32 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 			f.value = *fsp.Value
 			if f.value&^f.mask() != 0 {
 				return nil, fmt.Errorf("field %q: value %d does not fit %d bits", fsp.Name, f.value, f.bits)
+			}
+			if fsp.Mask != nil {
+				f.cmask = *fsp.Mask
+				if f.cmask == 0 || f.cmask&^f.mask() != 0 || f.value&^f.cmask != 0 {
+					return nil, fmt.Errorf("field %q: mask must be nonzero, fit %d bits and cover value", fsp.Name, f.bits)
+				}
+				if f.le {
+					return nil, fmt.Errorf("field %q: a masked const is big-endian", fsp.Name)
+				}
+			}
+		case fHex:
+			b, err := decodeHex(fsp.Hex)
+			if err != nil || len(b) == 0 || len(b) > maxTemplateRun {
+				return nil, fmt.Errorf("field %q: hex must be 1–%d bytes of hex", fsp.Name, maxTemplateRun)
+			}
+			f.hex, f.bits = b, 8*len(b)
+		case fChoice:
+			if len(fsp.Options) < 1 || len(fsp.Options) > maxChoiceOptions {
+				return nil, fmt.Errorf("field %q: choice takes 1–%d options", fsp.Name, maxChoiceOptions)
+			}
+			for _, o := range fsp.Options {
+				b, err := decodeHex(o)
+				if err != nil || len(b) == 0 || len(b) > maxTemplateRun {
+					return nil, fmt.Errorf("field %q: each option must be 1–%d bytes of hex", fsp.Name, maxTemplateRun)
+				}
+				f.opts = append(f.opts, b)
 			}
 		case fCounter:
 			f.step = 1
@@ -634,10 +719,22 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 				f.lenOf = lenPadding
 			case "datagram":
 				f.lenOf = lenDatagram
+			case "rest":
+				if !tpl {
+					return nil, fmt.Errorf("field %q: length of rest applies only in an inject template", fsp.Name)
+				}
+				f.lenOf = lenRest
+				l.level = max(l.level, templateOfLevel["rest"])
 			default:
 				return nil, fmt.Errorf("field %q: length of must be payload, padding or datagram", fsp.Name)
 			}
 			f.adjust = fsp.Adjust
+			if fsp.Varint {
+				if !f.aligned() || f.le || (f.bits != 8 && f.bits != 16 && f.bits != 32 && f.bits != 64) {
+					return nil, fmt.Errorf("field %q: a varint length is 1, 2, 4 or 8 big-endian bytes", fsp.Name)
+				}
+				f.varint = true
+			}
 		case fTag:
 			if l.tagField >= 0 {
 				return nil, errors.New("only one tag per header")
@@ -653,6 +750,31 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int) (*layer,
 				return nil, errors.New("only one conn_id field per header")
 			}
 			l.connF = i
+		}
+		if k == fChoice {
+			tail = true
+		}
+		if tail {
+			// From a choice on, a field's offset depends on what the
+			// choice before it drew, so it is laid out per datagram.
+			if f.kind == fConst && (f.bits%8 != 0 || f.le) {
+				return nil, fmt.Errorf("field %q: a const after a choice is whole big-endian bytes", fsp.Name)
+			}
+			if f.kind == fRandom && f.bits%8 != 0 {
+				return nil, fmt.Errorf("field %q: random after a choice is whole bytes", fsp.Name)
+			}
+			f.bitOff = -1
+			lo, hi := f.bits/8, f.bits/8
+			if k == fChoice {
+				lo, hi = maxTemplateRun, 0
+				for _, o := range f.opts {
+					lo, hi = min(lo, len(o)), max(hi, len(o))
+				}
+			}
+			l.tailMin += lo
+			l.tailMax += hi
+			l.tail = append(l.tail, f)
+			continue
 		}
 		bit += f.bits
 		l.fields = append(l.fields, f)
@@ -732,7 +854,7 @@ func (p *Program) compileFraming(fr *FramingSpec, nfields *int, names map[string
 			if s.Header == nil {
 				return fmt.Errorf("framing.stages[%d]: empty stage", i)
 			}
-			l, err := compileFields(s.Header, names, nfields)
+			l, err := compileFields(s.Header, names, nfields, false)
 			if err != nil {
 				return fmt.Errorf("framing.stages[%d]: %w", i, err)
 			}
@@ -872,7 +994,7 @@ func compilePad(l *layer, ps *PadSpec, nextID func() int) error {
 }
 
 func (p *Program) compileFragment(fs *FragmentSpec, nfields *int, names map[string]bool, nextID func() int) (*layer, *fragCfg, error) {
-	l, err := compileFields(fs.Header, names, nfields)
+	l, err := compileFields(fs.Header, names, nfields, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fragment: %w", err)
 	}
@@ -942,10 +1064,20 @@ func constBit(l *layer, pos int) (bool, bool) {
 		if pos < f.bitOff || pos >= f.bitOff+f.bits {
 			continue
 		}
-		if f.kind != fConst || f.le {
+		at := pos - f.bitOff // the bit's index in the field, from the top
+		switch {
+		case f.kind == fHex:
+			return f.hex[at/8]>>(7-at%8)&1 == 1, true
+		case f.kind == fLength && f.varint && at < 2:
+			// A varint's top two bits give its width.
+			return f.encodeLen(0)>>(f.bits-1-at)&1 == 1, true
+		case f.kind != fConst || f.le:
 			return false, false
 		}
-		shift := f.bitOff + f.bits - 1 - pos
+		shift := f.bits - 1 - at
+		if f.fixedMask()>>shift&1 == 0 {
+			return false, false // a masked const's random bit
+		}
 		return (f.value>>shift)&1 == 1, true
 	}
 	return false, false
