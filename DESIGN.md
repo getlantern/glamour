@@ -2308,48 +2308,76 @@ the stack builds the content, a pluggable backend applies the rules.
   `DNSClient` (G3b2) does that, standalone, with nothing outside glamour:
   given resolvers and a list of strategies (specs with dns.query rules, a
   nil one meaning unshaped), `Exchange` shapes a stub query, sends it over
-  UDP and returns the first answer that pairs with it and that the
-  caller's `Accept` takes, its test for a poisoned answer, with the
-  caller's ID; on the wire each query has a fresh random ID (sing-box's
-  own lookups use 0). It learns from answers only. On each resolver the
-  strategies keep the caller's order, less those tried in the last 10
-  minutes that haven't answered in them, which go last (an attempt counts
-  as tried once it has failed, so one in flight demotes nothing for a
-  concurrent exchange); resolvers are ranked the same way. So one loss on a cold start sends a preferred
-  strategy behind the next for at most 10 minutes, after which it is
-  probed again, and a strategy that answered lately keeps its place
+  UDP and returns the first answer that pairs with it and that the caller's
+  `Accept` takes, its test for a poisoned answer, with the caller's ID; on
+  the wire each query has a fresh random ID (sing-box's own lookups use 0).
+  It learns from answers only. On each resolver the strategies keep the
+  caller's order, less those tried in the last 10 minutes that haven't
+  answered in them, which go last (an attempt counts as tried once it has
+  failed, so one in flight demotes nothing for a concurrent exchange);
+  resolvers are ranked the same way. So one loss on a cold start sends a
+  preferred strategy behind the next for at most 10 minutes, after which it
+  is probed again, and a strategy that answered lately keeps its place
   through a loss. It never refuses a strategy or marks a resolver down: a
-  refusal, a rejected answer or silence can each be forged on path, or
-  faked by loss, so none of them can keep it from what works for longer
-  than that. Every strategy stays in play, within a budget: an error
-  rcode passes to the next strategy, at most twice per resolver (more while
-  a strategy that answered there lately is still to come), and an
-  error to the unshaped query or to a strategy that answered there lately
-  is the name's, ending that resolver; two attempts in a row that get only
-  silence or answers `Accept` refuses pass to the next resolver, unless a
-  strategy that answered there lately is still to come, and the client
-  works through the resolvers again from where each stopped, so every
-  strategy is reached unless the caller's deadline comes first. With every
-  resolver silent that costs each strategy on each resolver its timeout,
-  so callers bound an exchange with their context's deadline. An attempt keeps listening after an answer `Accept` refuses, and
-  after the first error rcode (an extended one in OPT included, such as
-  BADVERS) for two of the resolver's round trips and 300 ms (500 ms
-  before it has one), since an injector can forge either ahead of the
-  real answer, and later ones don't extend it; a timer enforces these on a conn without deadlines. A
-  truncated answer, which `Accept` can't judge and an injector can forge
-  to push the lookup to TCP, is held the same way: an untruncated answer
-  `Accept` takes in the grace wins. One from a strategy that answered
-  there lately returns with `ErrDNSTruncated`, wrapped with the resolver
-  to retry over TCP; any other counts as a
-  failed try while the remaining strategies go first, and returns only if
-  none answers. Nothing is learned from one. A caller's deadline or cancel ends the exchange with its error.
-  Each resolver has its own shapers, as a shaper is one flow. `Reset`
-  forgets what was learned on a network change, an exchange in flight
-  across it recording nothing, and a truncated answer returns with
-  `ErrDNSTruncated`, for the caller to retry over TCP.
-  The resolvers are the caller's: lantern-box's `dnspool` wraps a
-  client with its locale's list, and `interop`'s live test takes them from
-  `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged.
+  refusal, a rejected answer or silence can each be forged on path, or faked
+  by loss, so none of them can keep it from what works for longer than that.
+  Every strategy stays in play, within a budget: an error rcode passes to
+  the next strategy, at most twice per resolver (more while a strategy that
+  answered there lately is still to come), and an error to the unshaped
+  query or to a strategy that answered there lately is the name's, ending
+  that resolver; two attempts in a row that get only silence or answers
+  `Accept` refuses pass to the next resolver, unless a strategy that
+  answered there lately is still to come, and the client works through the
+  resolvers again from where each stopped, so every strategy is reached
+  unless the caller's deadline comes first. With every resolver silent that
+  costs each strategy on each resolver its timeout, so callers bound an
+  exchange with their context's deadline. An attempt keeps listening after
+  an answer `Accept` refuses, and after the first error rcode (an extended
+  one in OPT included, such as BADVERS) for two of the resolver's round
+  trips and 300 ms (500 ms before it has one), since an injector can forge
+  either ahead of the real answer, and later ones don't extend it; a timer
+  enforces these on a conn without deadlines. A truncated answer, which
+  `Accept` can't judge and an injector can forge to push the lookup to TCP,
+  is held the same way: an untruncated answer `Accept` takes in the grace
+  wins. One from a strategy that answered there lately returns with
+  `ErrDNSTruncated`, wrapped with the resolver to retry over TCP; any other
+  counts as a failed try while the remaining strategies go first, and
+  returns only if none answers. Nothing is learned from one. A caller's
+  deadline or cancel ends the exchange with its error. Each resolver has its
+  own shapers, as a shaper is one flow. `Reset` forgets what was learned on
+  a network change, an exchange in flight across it recording nothing. The
+  resolvers are the caller's: lantern-box's `dnspool` wraps a client with
+  its locale's list, and `interop`'s live test takes them from
+  `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged. G3b3 supplies
+  those lists. A `DNSProfile` is the data for one country: resolvers,
+  strategies (specs, null meaning unshaped) and addresses to reject.
+  `ClientConfig` compiles it into a `DNSClientConfig` whose `Accept` refuses
+  an answer carrying an address in the reject list, so the client keeps
+  listening for the real one. There is no global list: every range an
+  injector answers with is some public name's answer somewhere (loopback for
+  localtest.me and blocklists, 0.0.0.0 and private ranges for nip.io,
+  multicast for IANA's MCAST.NET), so even Iran's 10.10.34.0/24 is in Iran's
+  measured list, and no entry may span more than a /8 of IPv4 or a /32 of
+  IPv6. An injector that forges NXDOMAIN or an empty answer isn't caught
+  this way: an answer without addresses passes. Profiles are measured, not
+  written by hand: `glamour dns probe`, run in-country, sends every test
+  name under every strategy, and unshaped, to every candidate resolver
+  (Soar's per-country lists, passed in as data), and records every response
+  that pairs, not only the first, and when it came. Each is judged against a
+  trusted path, DoH through a proxy out of the country: honest if an address
+  matches the trusted answer's or lies in the same AS (looked up over the
+  same path, from Team Cymru's DNS), poisoned if none does. `glamour dns
+  select` turns a report into a profile: the resolvers that answered
+  honestly, strategies picked greedily to cover the most (resolver, name)
+  pairs, unshaped last if it works anywhere, and as the reject list the
+  addresses all three kinds of evidence hold against: poisoned for two or
+  more unrelated names, never in any trusted answer, and, from in-country,
+  completing no TLS handshake with a valid certificate for any of those
+  names. One differing answer isn't enough, as CDNs and in-ISP caches answer
+  in-country with addresses in other ASes, and an address on the list is
+  refused for every name. G3b4 delivers it: lantern-cloud's per-country DNS
+  section carries the profile, and a lantern-box DNS server type wraps a
+  `DNSClient` as a `dnspool` member.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
@@ -2401,7 +2429,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: per-locale resolvers and strategies. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't

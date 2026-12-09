@@ -503,33 +503,11 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 // DNSAnswerA returns the A records of a response's answers, a helper for
 // callers and tests.
 func DNSAnswerA(resp []byte) []netip.Addr {
-	if len(resp) < dnsHeaderLen {
-		return nil
-	}
-	qd, an := int(binary.BigEndian.Uint16(resp[4:])), int(binary.BigEndian.Uint16(resp[6:]))
-	off := dnsHeaderLen
-	for range qd {
-		_, next, ok := readDNSName(resp, off)
-		if !ok || next+4 > len(resp) {
-			return nil
-		}
-		off = next + 4
-	}
 	var out []netip.Addr
-	for range an {
-		_, next, ok := readDNSName(resp, off)
-		if !ok || next+10 > len(resp) {
-			return out
+	for _, a := range DNSAnswerAddrs(resp) {
+		if a.Is4() {
+			out = append(out, a)
 		}
-		typ := binary.BigEndian.Uint16(resp[next:])
-		n := int(binary.BigEndian.Uint16(resp[next+8:]))
-		if next+10+n > len(resp) {
-			return out
-		}
-		if typ == 1 && n == 4 {
-			out = append(out, netip.AddrFrom4([4]byte(resp[next+10:next+14])))
-		}
-		off = next + 10 + n
 	}
 	return out
 }
