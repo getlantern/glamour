@@ -60,16 +60,17 @@ func TestDNSAccept(t *testing.T) {
 		want bool
 	}{
 		{answer(0, "192.0.2.1"), true},
-		{answer(0, "192.0.2.1", "239.1.2.3"), false},
-		{answer(0, "255.255.255.255"), false},
+		{answer(0, "192.0.2.1", "203.0.113.4"), false},
 		{answer(0, "203.0.113.9"), false},
 		{answer(0, "::ffff:203.0.113.9"), false}, // a v4-mapped AAAA, by the IPv4 reject
 		{answer(0, "::ffff:192.0.2.1"), true},
-		{answer(0, "ff02::1"), false},
 		{answer(0, "2001:db8:bad::1"), false},
 		{answer(0, "2001:db8::1"), true},
-		// Public names do resolve into loopback, 0.0.0.0 and private and
-		// shared ranges, Iran's injector's among them.
+		// Public names resolve into every range: loopback, 0.0.0.0,
+		// private and shared ones, Iran's injector's, multicast
+		// (all-systems.mcast.net), so none is refused unless rejected.
+		{answer(0, "224.0.0.1"), true},
+		{answer(0, "ff02::1"), true},
 		{answer(0, "127.0.0.1"), true},
 		{answer(0, "0.0.0.0"), true},
 		{answer(0, "10.10.34.34"), true},

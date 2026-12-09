@@ -39,7 +39,7 @@ func ParseDNSProfile(b []byte) (*DNSProfile, error) {
 }
 
 // ClientConfig compiles the profile into a DNSClientConfig, with an Accept
-// that refuses answers carrying a rejected or bogon address (DNSAccept).
+// that refuses answers carrying a rejected address (DNSAccept).
 // The caller may set the rest: Timeout, Dial, Seed.
 func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 	var cfg DNSClientConfig
@@ -86,16 +86,6 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 	return cfg, nil
 }
 
-// DNSBogons are the ranges no honest answer carries: multicast and the
-// reserved space above it. Every other range an injector answers with is
-// some public name's somewhere (loopback for localtest.me and blocklists,
-// 0.0.0.0 and private ranges for nip.io, Iran's 10.10.34.0/24 inside
-// some network), so it goes in that country's measured reject list.
-var DNSBogons = []netip.Prefix{
-	netip.MustParsePrefix("224.0.0.0/3"),
-	netip.MustParsePrefix("ff00::/8"),
-}
-
 // Reject entries are refused for every name, so a profile may not reject
 // more than a /8 of IPv4 or a /32 of IPv6 at once.
 const (
@@ -104,15 +94,18 @@ const (
 )
 
 // DNSAccept returns an Accept for DNSClientConfig that refuses an answer
-// carrying an address in reject or in DNSBogons, a v4-mapped one read as
-// IPv4 (so reject holds IPv4 prefixes for IPv4, as ClientConfig folds
-// them). An answer with no addresses (NXDOMAIN, no data, a CNAME alone)
-// passes: an injector that forges one of those isn't caught here.
+// carrying an address in reject, a v4-mapped one read as IPv4 (so reject
+// holds IPv4 prefixes for IPv4, as ClientConfig folds them). There is no
+// global list: every range an injector answers with, loopback, private,
+// even multicast (IANA's MCAST.NET), is some public name's answer, so
+// what to refuse is measured per country. An answer with no addresses
+// (NXDOMAIN, no data, a CNAME alone) passes: an injector that forges one
+// of those isn't caught here.
 func DNSAccept(reject []netip.Prefix) func(resp []byte) bool {
-	all := append(append([]netip.Prefix(nil), DNSBogons...), reject...)
+	reject = append([]netip.Prefix(nil), reject...)
 	return func(resp []byte) bool {
 		for _, a := range DNSAnswerAddrs(resp) {
-			for _, pf := range all {
+			for _, pf := range reject {
 				if pf.Contains(a.Unmap()) {
 					return false
 				}
