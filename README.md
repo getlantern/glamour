@@ -70,7 +70,9 @@ checks before stripping it (§3.4). A template using §17.3's newer elements
 framing whose outermost header uses them `glamour_v1.7`. A `dns.query`
 rule, which reshapes a client's own plaintext DNS queries through a
 `DNSShaper`, needs `glamour_v1.8`. `DNSClient` sends such queries over UDP
-to resolvers you choose and learns which strategies each one answers.
+to resolvers you choose and learns which strategies each one answers. A
+`DNSProfile` holds one country's resolvers, strategies and poisoned
+addresses, and builds a `DNSClientConfig` whose `Accept` refuses them.
 `defs` names step lists for rules to reuse (§17.3). A def declares its
 `params`, each with a default distribution, and writes `{"param": "n"}`
 wherever a distribution goes; a rule's step

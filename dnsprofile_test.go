@@ -1,0 +1,124 @@
+package glamour
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+// answer builds a response to stubQuery(1, "a.example", 1, false) with an
+// answer record for each address, A or AAAA by its family, and rcode.
+func answer(rcode byte, addrs ...string) []byte {
+	r := stubQuery(1, "a.example", 1, false)
+	r[2], r[3] = 0x81, 0x80|rcode
+	binary.BigEndian.PutUint16(r[6:], uint16(len(addrs)))
+	for _, s := range addrs {
+		a := netip.MustParseAddr(s)
+		typ, b := uint16(1), a.AsSlice()
+		if a.Is6() {
+			typ = 28
+		}
+		r = append(r, 0xc0, 12)
+		r = binary.BigEndian.AppendUint16(r, typ)
+		r = append(r, 0, 1, 0, 0, 0, 60)
+		r = binary.BigEndian.AppendUint16(r, uint16(len(b)))
+		r = append(r, b...)
+	}
+	return r
+}
+
+func TestDNSAnswerAddrs(t *testing.T) {
+	got := DNSAnswerAddrs(answer(0, "192.0.2.1", "2001:db8::1"))
+	if len(got) != 2 || got[0] != netip.MustParseAddr("192.0.2.1") || got[1] != netip.MustParseAddr("2001:db8::1") {
+		t.Fatalf("got %v", got)
+	}
+	if a := DNSAnswerA(answer(0, "192.0.2.1", "2001:db8::1")); len(a) != 1 || !a[0].Is4() {
+		t.Fatalf("A: %v", a)
+	}
+	for _, short := range [][]byte{nil, answer(0, "192.0.2.1")[:30]} {
+		if got := DNSAnswerAddrs(short); len(got) != 0 {
+			t.Fatalf("%x: %v", short, got)
+		}
+	}
+}
+
+func TestDNSAccept(t *testing.T) {
+	accept := DNSAccept([]netip.Prefix{netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("2001:db8:bad::/48")})
+	for _, c := range []struct {
+		resp []byte
+		want bool
+	}{
+		{answer(0, "192.0.2.1"), true},
+		{answer(0, "10.10.34.34"), false}, // Iran's injector
+		{answer(0, "192.0.2.1", "127.0.0.1"), false},
+		{answer(0, "203.0.113.9"), false},
+		{answer(0, "fe80::1"), false},
+		{answer(0, "2001:db8:bad::1"), false},
+		{answer(0, "::ffff:10.0.0.1"), false},
+		{answer(0, "2001:db8::1"), true},
+		{answer(3), true}, // NXDOMAIN
+	} {
+		if got := accept(c.resp); got != c.want {
+			t.Errorf("%v: got %v", DNSAnswerAddrs(c.resp), got)
+		}
+	}
+}
+
+func TestDNSProfile(t *testing.T) {
+	p, err := ParseDNSProfile([]byte(`{"country":"IR","resolvers":["192.0.2.53","[2001:db8::53]:5353"],
+		"strategies":[` + dnsSpec(caseQ) + `,null],"reject":["203.0.113.7","198.51.100.0/24"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := p.ClientConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53"), netip.MustParseAddrPort("[2001:db8::53]:5353")}; len(cfg.Resolvers) != 2 || cfg.Resolvers[0] != want[0] || cfg.Resolvers[1] != want[1] {
+		t.Fatalf("resolvers %v", cfg.Resolvers)
+	}
+	if len(cfg.Strategies) != 2 || cfg.Strategies[0] == nil || cfg.Strategies[1] != nil {
+		t.Fatalf("strategies %v", cfg.Strategies)
+	}
+	if cfg.Accept(answer(0, "203.0.113.7")) || cfg.Accept(answer(0, "198.51.100.4")) || !cfg.Accept(answer(0, "203.0.113.8")) {
+		t.Fatal("reject list not applied")
+	}
+	for in, want := range map[string]string{
+		`{"resolvers":[]}`:                                           "no resolvers",
+		`{"resolvers":["dns.example"]}`:                              "resolver",
+		`{"resolvers":["192.0.2.53"],"reject":["nope"]}`:             "reject",
+		`{"resolvers":["192.0.2.53"],"strategies":[{"shaping":1}]}`:  "no dns.query rules",
+		`{"resolvers":["192.0.2.53"],"strategies":[{"shaping":99}]}`: "strategy 0",
+		`{"resolvers":"192.0.2.53"}`:                                 "dns profile",
+	} {
+		if _, err := ParseDNSProfile([]byte(in)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v, want %q", in, err, want)
+		}
+	}
+}
+
+// A profile's client outlasts injection by its Accept alone: the bogon
+// an injector answers with is refused, and the real answer that follows
+// is taken.
+func TestDNSProfileOutlastsInjection(t *testing.T) {
+	f := newFakeResolver(t, "inject") // injects 10.0.0.1 ahead of the real answer
+	p, err := ParseDNSProfile([]byte(`{"resolvers":["` + f.addr().String() + `"],"strategies":[null]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := p.ClientConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Timeout = time.Second
+	c := client(t, cfg)
+	resp, err := ask(t, c, 1, "a.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := DNSAnswerA(resp); len(a) != 1 || a[0] != real192 {
+		t.Fatalf("took %v", a)
+	}
+}
