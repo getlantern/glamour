@@ -2322,19 +2322,25 @@ the stack builds the content, a pluggable backend applies the rules.
   refusal, a rejected answer or silence can each be forged on path, or
   faked by loss, so none of them can keep it from what works for longer
   than that. Every strategy stays in play, within a budget: an error
-  rcode passes to the next strategy, at most twice per resolver, and an
+  rcode passes to the next strategy, at most twice per resolver (more while
+  a strategy that answered there lately is still to come), and an
   error to the unshaped query or to a strategy that answered there lately
   is the name's, ending that resolver; two attempts in a row that get only
   silence or answers `Accept` refuses pass to the next resolver, unless a
   strategy that answered there lately is still to come, and the client
   works through the resolvers again from where each stopped, so every
-  strategy is reached unless the caller's deadline comes first. An attempt keeps listening after an answer `Accept` refuses, and
+  strategy is reached unless the caller's deadline comes first. With every
+  resolver silent that costs each strategy on each resolver its timeout,
+  so callers bound an exchange with their context's deadline. An attempt keeps listening after an answer `Accept` refuses, and
   after an error rcode for two of the resolver's round trips and 300 ms
   (500 ms before it has one), since an injector can forge either ahead of
   the real answer; a timer enforces these on a conn without deadlines. A
   truncated answer, which `Accept` can't judge and an injector can forge
   to push the lookup to TCP, is held the same way: an untruncated answer
-  `Accept` takes in the grace wins, and nothing is learned from it. A caller's deadline or cancel ends the exchange with its error.
+  `Accept` takes in the grace wins. One from a strategy that answered
+  there lately returns with `ErrDNSTruncated`; any other counts as a
+  failed try while the remaining strategies go first, and returns only if
+  none answers. Nothing is learned from one. A caller's deadline or cancel ends the exchange with its error.
   Each resolver has its own shapers, as a shaper is one flow. `Reset`
   forgets what was learned on a network change, an exchange in flight
   across it recording nothing, and a truncated answer returns with

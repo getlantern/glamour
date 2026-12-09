@@ -146,9 +146,12 @@ const (
 // later passes resume where each resolver stopped, so every strategy is
 // reached unless ctx ends. An
 // accepted answer marks its strategy and resolver as answered; a failed
-// attempt marks them tried. If ctx ends, it returns ctx's error. If only a
-// truncated answer came, it returns that with ErrDNSTruncated, and learns
-// nothing from it.
+// attempt marks them tried. If ctx ends, it returns ctx's error. A
+// truncated answer from a strategy that answered there lately returns at
+// once with ErrDNSTruncated; any other is held while the rest are tried,
+// and returned so if nothing better comes. Nothing is learned from one.
+// When every resolver is silent, an exchange costs every strategy on every
+// resolver, each up to Timeout: callers bound it with ctx's deadline.
 func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 	if len(query) < dnsHeaderLen {
 		return nil, errors.New("glamour: dns client: not a DNS query")
@@ -178,6 +181,7 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 		}
 	}
 	var errs []error
+	var held []byte // a truncated answer, for when nothing better comes
 	for progress := true; progress; {
 		progress = false
 		for k, ri := range resolvers {
@@ -224,9 +228,18 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 					binary.BigEndian.PutUint16(resp, binary.BigEndian.Uint16(query))
 					return resp, nil
 				case outTruncated:
-					// Possibly forged, so nothing is learned from it.
-					binary.BigEndian.PutUint16(resp, binary.BigEndian.Uint16(query))
-					return resp, ErrDNSTruncated
+					// Possibly forged to push the lookup to TCP, so nothing
+					// is learned from it; from a strategy that answered here
+					// lately it is taken as real, otherwise other strategies
+					// are tried first and it is the fallback.
+					if cu.recentOK[si] {
+						binary.BigEndian.PutUint16(resp, binary.BigEndian.Uint16(query))
+						return resp, ErrDNSTruncated
+					}
+					if held == nil {
+						held = resp
+					}
+					errs = append(errs, fmt.Errorf("%s, strategy %d: %w", addr, si, ErrDNSTruncated))
 				}
 				// Failed: tried, stamped after the attempt so one in
 				// flight doesn't demote it for concurrent exchanges.
@@ -242,7 +255,9 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 					// here lately, the error is the name's: no other shape
 					// mends it.
 					run, cu.switches = 0, cu.switches+1
-					if c.strats[si] == nil || cu.recentOK[si] || cu.switches >= errorSwitches {
+					// The cap waits for any strategy that answered here
+					// lately: it is what a re-probe must still reach.
+					if c.strats[si] == nil || cu.recentOK[si] || (cu.switches >= errorSwitches && cu.ahead == 0) {
 						cu.done = true
 					}
 				default:
@@ -252,6 +267,10 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 				}
 			}
 		}
+	}
+	if held != nil {
+		binary.BigEndian.PutUint16(held, binary.BigEndian.Uint16(query))
+		return held, ErrDNSTruncated
 	}
 	if len(errs) == 0 {
 		errs = append(errs, errors.New("no strategy to try"))

@@ -37,6 +37,7 @@ type fakeResolver struct {
 	servfailMulti                         bool         // SERVFAIL to a query of more than one question
 	refuseLate                            atomic.Bool  // turns on injectrefused with late, warm
 	injectTC                              bool         // a truncated forged answer ahead of the real one
+	tcMulti                               bool         // only a forged truncated answer to a query of more than one question
 	queries                               atomic.Int32
 }
 
@@ -63,6 +64,7 @@ func newFakeResolver(t *testing.T, mode ...string) *fakeResolver {
 		f.late = f.late || m == "late"
 		f.servfailMulti = f.servfailMulti || m == "servfailmulti"
 		f.injectTC = f.injectTC || m == "injecttc"
+		f.tcMulti = f.tcMulti || m == "tcmulti"
 	}
 	t.Cleanup(func() { pc.Close() })
 	go f.serve()
@@ -115,6 +117,12 @@ func (f *fakeResolver) serve() {
 		}
 		if f.slow {
 			time.Sleep(200 * time.Millisecond)
+		}
+		if f.tcMulti && binary.BigEndian.Uint16(q[4:]) != 1 {
+			r := reply(0, [4]byte{10, 0, 0, 9}, true)
+			r[2] |= 0x02
+			f.pc.WriteTo(r, from)
+			continue
 		}
 		if f.servfailMulti && binary.BigEndian.Uint16(q[4:]) != 1 {
 			f.pc.WriteTo(reply(2, [4]byte{}, false), from)
@@ -630,5 +638,50 @@ func TestDNSClientBurstStaysPreferred(t *testing.T) {
 	wg.Wait()
 	if n := other.queries.Load(); n != 0 {
 		t.Fatalf("the less-preferred resolver got %d queries", n)
+	}
+}
+
+// ageTried makes every failed try older than recentFor, as ten minutes on.
+func ageTried(c *DNSClient) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ri := range c.res {
+		for si := range c.res[ri].tried {
+			if !c.res[ri].tried[si].IsZero() {
+				c.res[ri].tried[si] = time.Now().Add(-recentFor - time.Second)
+			}
+		}
+	}
+}
+
+// The error budget doesn't end a resolver before a re-probe reaches the
+// strategy that answered there lately.
+func TestDNSClientReprobeOutlastsErrors(t *testing.T) {
+	f := newFakeResolver(t, "servfailmulti")
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Timeout: 300 * time.Millisecond,
+		Strategies: []*Program{strategy(t, multiQ), strategy(t, `{"insert":{"record":"question","copy":"labels"}}`), strategy(t, caseQ)}})
+	ask(t, c, 1, "a.example") // cold: the cap may end it before caseQ
+	if _, err := ask(t, c, 2, "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	ageTried(c)
+	if _, err := ask(t, c, 3, "a.example"); err != nil {
+		t.Fatalf("the re-probe's errors ended the resolver: %v", err)
+	}
+}
+
+// A forged truncated answer to one shape doesn't stop the others being
+// tried, nor pin the lookups to it.
+func TestDNSClientForgedTCPassesOn(t *testing.T) {
+	f := newFakeResolver(t, "tcmulti")
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Timeout: 300 * time.Millisecond,
+		Strategies: []*Program{strategy(t, multiQ), strategy(t, caseQ)}})
+	for i := range 3 {
+		if _, err := ask(t, c, uint16(i), "a.example"); err != nil {
+			t.Fatalf("query %d: %v", i, err)
+		}
+	}
+	if order, _ := c.strategyOrder(0); order[0] != 1 {
+		t.Fatalf("the forged TC's shape still goes first: %v", order)
 	}
 }
