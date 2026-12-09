@@ -51,12 +51,41 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		reject = append(reject, netip.PrefixFrom(a, a.BitLen()).String())
 	}
 	type key struct{ ri, si, ni int }
-	honest := map[key]bool{}
+	inRange := func(res DNSProbeResult) bool {
+		return res.Resolver >= 0 && res.Resolver < len(r.Resolvers) &&
+			res.Strategy >= 0 && res.Strategy < len(r.Strategies) && res.Name >= 0 && res.Name < len(r.Names)
+	}
+	// Each resolver's round trip, as a warm client sees it: its fastest
+	// clean honest answer.
+	rtt := map[int]int64{}
 	for _, res := range r.Results {
-		if res.Verdict == probeVerdictHonest && res.Resolver >= 0 && res.Resolver < len(r.Resolvers) &&
-			res.Strategy >= 0 && res.Strategy < len(r.Strategies) && res.Name >= 0 && res.Name < len(r.Names) &&
-			refusedFirst(res, rejected) {
-			honest[key{res.Resolver, res.Strategy, res.Name}] = true
+		if inRange(res) && res.Verdict == probeVerdictHonest && !res.Injected && len(res.Responses) > 0 {
+			ms := res.Responses[len(res.Responses)-1].AfterMS
+			if old, ok := rtt[res.Resolver]; !ok || ms < old {
+				rtt[res.Resolver] = ms
+			}
+		}
+	}
+	honest, errored := map[key]bool{}, map[key]bool{}
+	for _, res := range r.Results {
+		if !inRange(res) {
+			continue
+		}
+		k := key{res.Resolver, res.Strategy, res.Name}
+		switch {
+		case res.Verdict == probeVerdictError:
+			errored[k] = true
+		case res.Verdict == probeVerdictHonest:
+			// The client's grace after an error or a truncated answer:
+			// firstGrace cold, two round trips and errorGrace warm, so
+			// the shorter; errorGrace if the round trip isn't known.
+			grace := errorGrace.Milliseconds()
+			if ms, ok := rtt[res.Resolver]; ok {
+				grace = min(firstGrace.Milliseconds(), 2*ms+errorGrace.Milliseconds())
+			}
+			if refusedFirst(res, rejected, grace) {
+				honest[k] = true
+			}
 		}
 	}
 	// Resolvers: by names answered honestly, then honest cells, then order.
@@ -100,6 +129,13 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	// pairs, shaped first.
 	covered := map[[2]int]bool{}
 	used := map[int]bool{}
+	// errs counts, per (resolver, name), the picks that drew an error
+	// rcode there: after errorSwitches of them the client gives up on the
+	// resolver for that name, so later picks don't cover it.
+	errs := map[[2]int]int{}
+	reached := func(ri, si, ni int) bool {
+		return honest[key{ri, si, ni}] && errs[[2]int{ri, ni}] < errorSwitches
+	}
 	unshapedAt := map[int]bool{}
 	for si, raw := range r.Strategies {
 		if string(raw) == "null" {
@@ -115,7 +151,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 			g := 0
 			for _, s := range rs {
 				for ni := range r.Names {
-					if !covered[[2]int{s.ri, ni}] && honest[key{s.ri, si, ni}] {
+					if !covered[[2]int{s.ri, ni}] && reached(s.ri, si, ni) {
 						g++
 					}
 				}
@@ -131,8 +167,11 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		p.Strategies = append(p.Strategies, r.Strategies[best])
 		for _, s := range rs {
 			for ni := range r.Names {
-				if honest[key{s.ri, best, ni}] {
+				if reached(s.ri, best, ni) {
 					covered[[2]int{s.ri, ni}] = true
+				}
+				if errored[key{s.ri, best, ni}] {
+					errs[[2]int{s.ri, ni}]++
 				}
 			}
 		}
@@ -185,18 +224,17 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 // refusedFirst reports whether a client with the profile's reject list
 // reaches res's honest answer: everything before it carried addresses,
 // all of them rejected, or was an error rcode or a truncated answer, after
-// the first of which the client listens only for its grace (firstGrace,
-// as a cold client has no round trip yet). An injected NXDOMAIN, empty
+// the first of which the client listens only for its grace. An injected NXDOMAIN, empty
 // answer or unrejected address ahead of it is the answer the client would
 // take.
-func refusedFirst(res DNSProbeResult, rejected map[netip.Addr]bool) bool {
+func refusedFirst(res DNSProbeResult, rejected map[netip.Addr]bool, grace int64) bool {
 	if !res.Injected {
 		return true
 	}
 	graceFrom := int64(-1)
 	for _, pr := range res.Responses {
 		if pr.Verdict == probeVerdictHonest {
-			return graceFrom < 0 || pr.AfterMS <= graceFrom+firstGrace.Milliseconds()
+			return graceFrom < 0 || pr.AfterMS <= graceFrom+grace
 		}
 		if pr.TC || pr.Rcode != 0 && pr.Rcode != 3 {
 			if graceFrom < 0 {

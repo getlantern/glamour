@@ -641,25 +641,77 @@ func TestDNSTLSCheckOtherTransport(t *testing.T) {
 }
 
 // After an error rcode or a truncated answer the client listens only for
-// its grace, so an honest answer later than that isn't reached.
+// its grace: firstGrace cold, two round trips and errorGrace warm, the
+// shorter, or errorGrace with no round trip measured.
 func TestSelectGrace(t *testing.T) {
 	r := &DNSProbeReport{
-		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53", "192.0.2.12:53"},
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53", "192.0.2.12:53", "192.0.2.13:53"},
 		Strategies: rawSpecs(t, ""),
-		Names:      []DNSProbeName{{Name: "a"}},
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
 	}
 	cell := func(ri int, first DNSProbeResponse, at int64) DNSProbeResult {
 		return DNSProbeResult{Resolver: ri, Verdict: "honest", Injected: true,
 			Responses: []DNSProbeResponse{first, {Verdict: "honest", AfterMS: at}}}
 	}
+	clean := func(ri int, at int64) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Name: 1, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", AfterMS: at}}}
+	}
 	refused := DNSProbeResponse{Verdict: "error", Rcode: 5, AfterMS: 10}
 	tc := DNSProbeResponse{Verdict: "unjudged", TC: true, Addrs: []string{"203.0.113.9"}, AfterMS: 10}
-	r.Results = []DNSProbeResult{cell(0, refused, 400), cell(1, refused, 700), cell(2, tc, 300)}
+	r.Results = []DNSProbeResult{
+		clean(0, 50), cell(0, refused, 400), // rtt 50: grace 400, reached
+		cell(1, refused, 400),               // no rtt: grace 300, not reached
+		cell(2, tc, 300),                    // within 300
+		clean(3, 10), cell(3, refused, 400), // rtt 10: grace 320, not reached
+	}
 	p, err := SelectDNSProfile(r, DNSSelectOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(p.Resolvers, " ") != "192.0.2.10:53 192.0.2.12:53" {
+	if strings.Join(p.Resolvers, " ") != "192.0.2.10:53 192.0.2.12:53 192.0.2.13:53" {
 		t.Errorf("resolvers %v", p.Resolvers)
+	}
+	// Name a: reached at .10 and .12 only; .13 has b alone.
+	if p, _ := SelectDNSProfile(r, DNSSelectOptions{MaxResolvers: 1}); p.Resolvers[0] != "192.0.2.10:53" {
+		t.Errorf("first %v", p.Resolvers)
+	}
+}
+
+// After two picks draw an error rcode at a resolver for a name, the client
+// gives up on it, so a later pick's honest answer there covers nothing.
+func TestSelectErrorSwitches(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
+		Strategies: rawSpecs(t, caseQ, multiQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
+	}
+	h := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest"}
+	}
+	e := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "error"}
+	}
+	r.Results = []DNSProbeResult{
+		// case: honest at 1 for a, b, c (picked first, 3); error at 0 for a.
+		h(1, 0, 0), h(1, 0, 1), h(1, 0, 2), e(0, 0, 0),
+		// multiQ: honest at 0 for b, c (picked second, 2); error at 0 for a.
+		h(0, 1, 1), h(0, 1, 2), e(0, 1, 0),
+		// pad 2: honest at 0 for a, but two errors there came first.
+		h(0, 2, 0),
+		// pad 8: honest only where case already covers, twice.
+		h(1, 3, 0), h(1, 3, 1),
+	}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pad 2 covers nothing, so it is only a fallback, after pad 8 (two
+	// honest cells to its one); without the cap it would be picked third.
+	var got []string
+	for _, s := range p.Strategies {
+		got = append(got, string(s))
+	}
+	if want := []string{dnsSpec(caseQ), dnsSpec(multiQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got %v", got)
 	}
 }

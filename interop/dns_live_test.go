@@ -152,11 +152,17 @@ func TestDNSProbeLive(t *testing.T) {
 		strategies = append(strategies, json.RawMessage(`{"shaping":1,"rules":[{"on":{"unit":"dns.query","dir":"out"},"do":[`+s.steps+`]}]}`))
 	}
 	strategies = append(strategies, json.RawMessage("null"))
+	// TLS checks only through the proxy: in-country, a direct one can't
+	// tell a blocked server from a forged address.
+	var tlsCheck func(context.Context, netip.Addr, string) glamour.DNSTLSResult
+	if os.Getenv("GLAMOUR_DOH_PROXY") != "" {
+		tlsCheck = glamour.DNSTLSCheck(client, 10*time.Second)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	rep, err := glamour.ProbeDNS(ctx, glamour.DNSProbeConfig{
 		Resolvers: liveResolvers(t), Strategies: strategies, Names: names,
-		Trusted: &glamour.DoHResolver{URL: doh, Client: client}, TLSCheck: glamour.DNSTLSCheck(client, 10*time.Second),
+		Trusted: &glamour.DoHResolver{URL: doh, Client: client}, TLSCheck: tlsCheck,
 	})
 	if err != nil {
 		t.Fatal(err)
