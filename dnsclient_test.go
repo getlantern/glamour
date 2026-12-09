@@ -38,6 +38,8 @@ type fakeResolver struct {
 	refuseLate                            atomic.Bool  // turns on injectrefused with late, warm
 	injectTC                              bool         // a truncated forged answer ahead of the real one
 	tcMulti                               bool         // only a forged truncated answer to a query of more than one question
+	badvers                               bool         // BADVERS, in OPT's extended rcode, to a query with an additional record
+	refuseStream                          atomic.Bool  // only REFUSED, five of them 150 ms apart
 	queries                               atomic.Int32
 }
 
@@ -65,6 +67,7 @@ func newFakeResolver(t *testing.T, mode ...string) *fakeResolver {
 		f.servfailMulti = f.servfailMulti || m == "servfailmulti"
 		f.injectTC = f.injectTC || m == "injecttc"
 		f.tcMulti = f.tcMulti || m == "tcmulti"
+		f.badvers = f.badvers || m == "badvers"
 	}
 	t.Cleanup(func() { pc.Close() })
 	go f.serve()
@@ -117,6 +120,23 @@ func (f *fakeResolver) serve() {
 		}
 		if f.slow {
 			time.Sleep(200 * time.Millisecond)
+		}
+		if f.badvers && binary.BigEndian.Uint16(q[10:]) != 0 {
+			r := reply(0, [4]byte{}, false)
+			r[11] = 1
+			r = append(r, 0, 0, dnsTypeOPT, 0x04, 0xd0, 1, 0, 0, 0, 0, 0)
+			f.pc.WriteTo(r, from)
+			continue
+		}
+		if f.refuseStream.Load() {
+			r := reply(5, [4]byte{}, false)
+			go func() {
+				for range 5 {
+					f.pc.WriteTo(r, from)
+					time.Sleep(150 * time.Millisecond)
+				}
+			}()
+			continue
 		}
 		if f.tcMulti && binary.BigEndian.Uint16(q[4:]) != 1 {
 			r := reply(0, [4]byte{10, 0, 0, 9}, true)
@@ -683,5 +703,35 @@ func TestDNSClientForgedTCPassesOn(t *testing.T) {
 	}
 	if order, _ := c.strategyOrder(0); order[0] != 1 {
 		t.Fatalf("the forged TC's shape still goes first: %v", order)
+	}
+}
+
+// An extended rcode in OPT is an error, not NOERROR: BADVERS to a shape
+// passes to the next strategy, which isn't learned in its place.
+func TestDNSClientExtendedRcode(t *testing.T) {
+	f := newFakeResolver(t, "badvers")
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Timeout: 300 * time.Millisecond,
+		Strategies: []*Program{strategy(t, `{"insert":{"record":"opt","version":1}}`), strategy(t, caseQ)}})
+	resp, err := ask(t, c, 1, "a.example")
+	if err != nil || len(DNSAnswerA(resp)) != 1 {
+		t.Fatalf("got %v, %v", DNSAnswerA(resp), err)
+	}
+	if _, ok := c.strategyOrder(0); ok[0] || !ok[1] {
+		t.Fatalf("learned %v", ok)
+	}
+}
+
+// A stream of forged errors doesn't stretch the grace past the first's.
+func TestDNSClientGraceNotExtended(t *testing.T) {
+	f := newFakeResolver(t)
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Strategies: []*Program{strategy(t, caseQ)}})
+	if _, err := ask(t, c, 1, "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	f.refuseStream.Store(true)
+	start := time.Now()
+	_, err := ask(t, c, 2, "a.example")
+	if el := time.Since(start); err == nil || el > 550*time.Millisecond {
+		t.Fatalf("got %v after %v", err, el)
 	}
 }

@@ -422,16 +422,18 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 	var truncated []byte
 	// graceFrom ends the attempt two of the resolver's round trips and
 	// errorGrace from now (firstGrace before it has one), unless sooner.
+	// Only the first error or truncated answer starts it: later ones,
+	// which an injector can send in a stream, don't extend it.
 	graceFrom := func() {
+		if grace != nil {
+			return
+		}
 		wait := firstGrace
 		if rtt > 0 {
 			wait = 2*rtt + errorGrace
 		}
 		if g := time.Now().Add(wait); g.Before(deadline) {
 			conn.SetReadDeadline(g)
-			if grace != nil {
-				grace.Stop()
-			}
 			grace = time.AfterFunc(wait, func() { conn.Close() })
 		}
 	}
@@ -453,7 +455,7 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 		if !DNSResponseMatches(query, resp) {
 			continue // a stray, or another query's
 		}
-		switch rcode := resp[3] & 0x0f; rcode {
+		switch rcode := dnsRcode(resp); rcode {
 		case 0, 3: // NOERROR, NXDOMAIN
 			own := append([]byte(nil), resp...)
 			if own[2]&0x02 != 0 {
@@ -513,4 +515,32 @@ func DNSAnswerA(resp []byte) []netip.Addr {
 		off = next + 10 + n
 	}
 	return out
+}
+
+// dnsRcode is resp's full rcode: the header's four bits, and the eight
+// above them in an OPT record's TTL (RFC 6891), so an extended error such
+// as BADVERS (16) isn't read as NOERROR. A response it can't walk gives
+// the header's bits alone.
+func dnsRcode(resp []byte) int {
+	rcode := int(resp[3] & 0x0f)
+	off := dnsHeaderLen
+	for i := 0; i < int(binary.BigEndian.Uint16(resp[4:])); i++ {
+		_, next, ok := readDNSName(resp, off)
+		if !ok {
+			return rcode
+		}
+		off = next + 4
+	}
+	rrs := int(binary.BigEndian.Uint16(resp[6:])) + int(binary.BigEndian.Uint16(resp[8:])) + int(binary.BigEndian.Uint16(resp[10:]))
+	for i := 0; i < rrs; i++ {
+		_, next, ok := readDNSName(resp, off)
+		if !ok || next+10 > len(resp) {
+			return rcode
+		}
+		if binary.BigEndian.Uint16(resp[next:]) == dnsTypeOPT {
+			return int(resp[next+4])<<4 | rcode
+		}
+		off = next + 10 + int(binary.BigEndian.Uint16(resp[next+8:]))
+	}
+	return rcode
 }

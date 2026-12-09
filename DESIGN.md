@@ -2332,9 +2332,10 @@ the stack builds the content, a pluggable backend applies the rules.
   strategy is reached unless the caller's deadline comes first. With every
   resolver silent that costs each strategy on each resolver its timeout,
   so callers bound an exchange with their context's deadline. An attempt keeps listening after an answer `Accept` refuses, and
-  after an error rcode for two of the resolver's round trips and 300 ms
-  (500 ms before it has one), since an injector can forge either ahead of
-  the real answer; a timer enforces these on a conn without deadlines. A
+  after the first error rcode (an extended one in OPT included, such as
+  BADVERS) for two of the resolver's round trips and 300 ms (500 ms
+  before it has one), since an injector can forge either ahead of the
+  real answer, and later ones don't extend it; a timer enforces these on a conn without deadlines. A
   truncated answer, which `Accept` can't judge and an injector can forge
   to push the lookup to TCP, is held the same way: an untruncated answer
   `Accept` takes in the grace wins. One from a strategy that answered
