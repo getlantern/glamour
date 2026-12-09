@@ -3,9 +3,11 @@ package glamour
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,11 +19,16 @@ import (
 // 10.0.0.1 answer first, then the real one, as an on-path injector races
 // the resolver.
 type fakeResolver struct {
-	pc      net.PacketConn
-	inject  bool
-	silent  bool
-	stray   bool // first a reply with another ID, from 10.0.0.2
-	queries atomic.Int32
+	pc     net.PacketConn
+	inject bool
+	silent bool
+	stray  bool // first a reply with another ID, from 10.0.0.2
+	// dropmulti drops a query of more than one question unanswered;
+	// injectrefused sends REFUSED ahead of the real answer; tc sets TC;
+	// formerr answers every query FORMERR.
+	dropmulti, injectrefused, tc, formerr bool
+	lastID                                atomic.Uint32
+	queries                               atomic.Int32
 }
 
 // newFakeResolver starts one; mode is "", "inject" or "silent", set
@@ -37,6 +44,10 @@ func newFakeResolver(t *testing.T, mode ...string) *fakeResolver {
 		f.inject = f.inject || m == "inject"
 		f.silent = f.silent || m == "silent"
 		f.stray = f.stray || m == "stray"
+		f.dropmulti = f.dropmulti || m == "dropmulti"
+		f.injectrefused = f.injectrefused || m == "injectrefused"
+		f.tc = f.tc || m == "tc"
+		f.formerr = f.formerr || m == "formerr"
 	}
 	t.Cleanup(func() { pc.Close() })
 	go f.serve()
@@ -59,6 +70,7 @@ func (f *fakeResolver) serve() {
 		if f.silent || n < dnsHeaderLen {
 			continue
 		}
+		f.lastID.Store(uint32(binary.BigEndian.Uint16(q)))
 		name, next, ok := readDNSName(q, dnsHeaderLen)
 		if !ok || next+4 > n {
 			continue
@@ -75,8 +87,19 @@ func (f *fakeResolver) serve() {
 			}
 			return r
 		}
-		if binary.BigEndian.Uint16(q[4:]) != 1 {
-			f.pc.WriteTo(reply(1, [4]byte{}, false), from)
+		if binary.BigEndian.Uint16(q[4:]) != 1 || f.formerr {
+			if !f.dropmulti || f.formerr {
+				f.pc.WriteTo(reply(1, [4]byte{}, false), from)
+			}
+			continue
+		}
+		if f.injectrefused {
+			f.pc.WriteTo(reply(5, [4]byte{}, false), from)
+		}
+		if f.tc {
+			r := reply(0, [4]byte{192, 0, 2, 1}, true)
+			r[2] |= 0x02
+			f.pc.WriteTo(r, from)
 			continue
 		}
 		if f.inject {
@@ -207,10 +230,17 @@ func TestDNSClientFallsThroughResolvers(t *testing.T) {
 	if el := time.Since(start); el > time.Second {
 		t.Fatalf("took %v", el)
 	}
-	// A timeout is the resolver's, not the shape's: one try there, not one
-	// per strategy.
-	if n := dead.queries.Load(); n != 1 {
+	// A shaped strategy that times out passes to the next strategy there,
+	// here unshaped, whose timeout is the resolver's: two tries, then the
+	// resolver is skipped for a while.
+	if n := dead.queries.Load(); n != 2 {
 		t.Fatalf("the dead resolver got %d queries", n)
+	}
+	if _, err := c.Exchange(context.Background(), stubQuery(16, "a.example", 1, false)); err != nil {
+		t.Fatal(err)
+	}
+	if n := dead.queries.Load(); n != 2 {
+		t.Fatalf("a resolver down lately was tried again: %d queries", n)
 	}
 	// Every strategy refused: an error, not a hang.
 	only := newFakeResolver(t)
@@ -232,5 +262,136 @@ func TestDNSClientConfigErrors(t *testing.T) {
 	f := newFakeResolver(t)
 	if _, err := NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Strategies: []*Program{compileSpec(t, `{"shaping":1}`)}}); err == nil {
 		t.Fatal("a strategy without dns.query rules")
+	}
+}
+
+// A resolver that drops a shaped query unanswered gets the next strategy,
+// and once another answers, the dropped one counts as refused there: the
+// next query pays no timeout.
+func TestDNSClientDroppedStrategy(t *testing.T) {
+	f := newFakeResolver(t, "dropmulti")
+	var seed [32]byte
+	c, err := NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Timeout: 150 * time.Millisecond, Seed: &seed,
+		Strategies: []*Program{strategy(t, `{"insert":{"record":"question","copy":"pointer"}}`), nil}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		start := time.Now()
+		if _, err := c.Exchange(context.Background(), stubQuery(uint16(i), "a.example", 1, false)); err != nil {
+			t.Fatalf("query %d: %v", i, err)
+		}
+		c.mu.Lock()
+		refused := time.Now().Before(c.res[0].refused[0])
+		c.mu.Unlock()
+		if !refused {
+			t.Fatalf("query %d: the dropped strategy isn't refused", i)
+		}
+		if el := time.Since(start); i > 0 && el > 100*time.Millisecond {
+			t.Fatalf("query %d waited %v on a strategy known to be dropped", i, el)
+		}
+	}
+}
+
+// A forged REFUSED ahead of the real answer doesn't win: the client keeps
+// listening, takes the answer, and refuses nothing.
+func TestDNSClientOutlastsForgedRefusal(t *testing.T) {
+	f := newFakeResolver(t, "injectrefused")
+	var seed [32]byte
+	c, err := NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Seed: &seed,
+		Strategies: []*Program{strategy(t, `{"encode":{"field":"question.name","case":"random"}}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, err := c.Exchange(context.Background(), stubQuery(uint16(i), "a.example", 1, false)); err != nil {
+			t.Fatalf("query %d: %v", i, err)
+		}
+	}
+}
+
+// The query goes out with a fresh ID, not the caller's (sing-box's own
+// lookups use 0), and the answer comes back with the caller's.
+func TestDNSClientRandomizesID(t *testing.T) {
+	f := newFakeResolver(t)
+	c, err := NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[uint32]bool{}
+	for range 4 {
+		resp, err := c.Exchange(context.Background(), stubQuery(0, "a.example", 1, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.BigEndian.Uint16(resp) != 0 {
+			t.Fatal("the answer lost the caller's ID")
+		}
+		seen[f.lastID.Load()] = true
+	}
+	if len(seen) < 3 || seen[0] && len(seen) < 4 {
+		t.Fatalf("IDs on the wire: %v", seen)
+	}
+}
+
+// Reset forgets refusals; a truncated answer comes back with
+// ErrDNSTruncated; a strategy whose p changed nothing isn't refused.
+func TestDNSClientResetTruncatedAndUnchanged(t *testing.T) {
+	f := newFakeResolver(t)
+	var seed [32]byte
+	c, _ := NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Seed: &seed,
+		Strategies: []*Program{strategy(t, `{"insert":{"record":"question","copy":"pointer"}}`)}})
+	c.Exchange(context.Background(), stubQuery(1, "a.example", 1, false))
+	if _, err := c.Exchange(context.Background(), stubQuery(2, "a.example", 1, false)); err == nil || !strings.Contains(err.Error(), "refused lately") {
+		t.Fatalf("got %v", err)
+	}
+	c.Reset()
+	if _, err := c.Exchange(context.Background(), stubQuery(3, "a.example", 1, false)); err == nil || !strings.Contains(err.Error(), "rcode 1") {
+		t.Fatalf("after Reset the strategy wasn't tried: %v", err)
+	}
+
+	tc := newFakeResolver(t, "tc")
+	c, _ = NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{tc.addr()}})
+	if resp, err := c.Exchange(context.Background(), stubQuery(4, "a.example", 1, false)); !errors.Is(err, ErrDNSTruncated) || resp == nil {
+		t.Fatalf("truncated: %v", err)
+	}
+
+	fe := newFakeResolver(t, "formerr")
+	never := compileSpec(t, `{"shaping":1,"rules":[{"on":{`+dnsOut+`,"p":0},"do":[{"pad":{"trail":4}}]}]}`)
+	c, _ = NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{fe.addr()}, Seed: &seed, Strategies: []*Program{never}})
+	for range 2 {
+		if _, err := c.Exchange(context.Background(), stubQuery(5, "a.example", 1, false)); err == nil || !strings.Contains(err.Error(), "rcode 1") {
+			t.Fatalf("an unchanged query's FORMERR refused the strategy: %v", err)
+		}
+	}
+}
+
+// Concurrent exchanges share the client; a cancelled context ends one at
+// once, with the context's error.
+func TestDNSClientConcurrentAndCancel(t *testing.T) {
+	f := newFakeResolver(t)
+	var seed [32]byte
+	c, _ := NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}, Seed: &seed, Strategies: []*Program{
+		strategy(t, `{"insert":{"record":"question","copy":"pointer"}}`), strategy(t, `{"encode":{"field":"question.name","case":"random"}}`)}})
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.Exchange(context.Background(), stubQuery(uint16(i), "a.example", 1, false)); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	dead := newFakeResolver(t, "silent")
+	c, _ = NewDNSClient(DNSClientConfig{Resolvers: []netip.AddrPort{dead.addr()}, Timeout: 5 * time.Second})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.Exchange(ctx, stubQuery(6, "a.example", 1, false))
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+		t.Fatalf("got %v after %v", err, time.Since(start))
 	}
 }

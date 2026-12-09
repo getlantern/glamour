@@ -75,7 +75,7 @@ func TestDNSStrategiesLive(t *testing.T) {
 // resolvers in GLAMOUR_DNS_RESOLVERS (comma-separated host:port), or
 // 8.8.8.8 and 1.1.1.1, which are for tests only: in a censored country
 // they must be assumed blocked, so run it there with that locale's
-// resolvers. It reports which strategy each resolver ended up on.
+// resolvers. It reports each resolver's answer.
 func TestDNSClientLive(t *testing.T) {
 	list := os.Getenv("GLAMOUR_DNS_RESOLVERS")
 	if list == "" {

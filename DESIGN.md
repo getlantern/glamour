@@ -2309,14 +2309,21 @@ the stack builds the content, a pluggable backend applies the rules.
   given resolvers and a list of strategies (specs with dns.query rules, a
   nil one meaning unshaped), `Exchange` shapes a stub query, sends it over
   UDP and returns the first answer that pairs with it and that the
-  caller's `Accept` takes, its test for a poisoned answer. A FORMERR,
-  NOTIMP or REFUSED to a shaped query, or an answer `Accept` refuses,
-  counts against that strategy on that resolver for 10 minutes, and the
-  next strategy is tried; a timeout or SERVFAIL counts against the
-  resolver, and the next resolver is tried. After an answer `Accept`
-  refuses it keeps listening, as an injected answer usually comes before
-  the real one. Each resolver starts from the strategy that last worked
-  there. The resolvers are the caller's: lantern-box's `dnspool` wraps a
+  caller's `Accept` takes, its test for a poisoned answer, with the
+  caller's ID; on the wire each query has a fresh random ID (sing-box's
+  own lookups use 0). A FORMERR, NOTIMP or REFUSED to a shaped query, or
+  an answer `Accept` refuses, counts against that strategy on that
+  resolver for 10 minutes, and the next strategy is tried there. A shaped
+  query that goes unanswered passes to the next strategy too, and counts
+  as refused once another strategy answers there; a resolver that sends
+  nothing back at all is skipped for 30 s. As an injector can forge an
+  answer or an error ahead of the real one, an attempt keeps listening
+  after an answer `Accept` refuses, and for 300 ms after an error rcode,
+  and only a query the strategy actually changed counts against it. Each
+  resolver starts from the strategy that last worked there, and has its
+  own shapers, drawn afresh when a refusal lapses. `Reset` forgets it all
+  on a network change, and a truncated answer returns with
+  `ErrDNSTruncated`, for the caller to retry over TCP. The resolvers are the caller's: lantern-box's `dnspool` wraps a
   client with its locale's list, and `interop`'s live test takes them from
   `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged.
 - **HTTP.** A request template with mutations: line endings, whitespace,
