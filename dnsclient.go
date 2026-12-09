@@ -76,6 +76,19 @@ const (
 // more than fits in UDP, so retry the query over TCP for the rest.
 var ErrDNSTruncated = errors.New("glamour: dns client: answer truncated (TC), retry over TCP")
 
+// DNSTruncatedError is the error Exchange returns with a truncated answer:
+// it names the resolver that gave it, for the retry over TCP, and unwraps
+// to ErrDNSTruncated.
+type DNSTruncatedError struct {
+	Resolver netip.AddrPort
+}
+
+func (e *DNSTruncatedError) Error() string {
+	return fmt.Sprintf("%v, from %s", ErrDNSTruncated, e.Resolver)
+}
+
+func (e *DNSTruncatedError) Unwrap() error { return ErrDNSTruncated }
+
 type resolverState struct {
 	answered []time.Time   // per strategy: its last accepted answer here
 	tried    []time.Time   // per strategy: its last attempt here
@@ -148,7 +161,8 @@ const (
 // accepted answer marks its strategy and resolver as answered; a failed
 // attempt marks them tried. If ctx ends, it returns ctx's error. A
 // truncated answer from a strategy that answered there lately returns at
-// once with ErrDNSTruncated; any other is held while the rest are tried,
+// once with a *DNSTruncatedError naming the resolver, which unwraps to
+// ErrDNSTruncated; any other is held while the rest are tried,
 // and returned so if nothing better comes. Nothing is learned from one.
 // When every resolver is silent, an exchange costs every strategy on every
 // resolver, each up to Timeout: callers bound it with ctx's deadline.
@@ -182,6 +196,7 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 	}
 	var errs []error
 	var held []byte // a truncated answer, for when nothing better comes
+	var heldFrom netip.AddrPort
 	for progress := true; progress; {
 		progress = false
 		for k, ri := range resolvers {
@@ -234,10 +249,10 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 					// are tried first and it is the fallback.
 					if cu.recentOK[si] {
 						binary.BigEndian.PutUint16(resp, binary.BigEndian.Uint16(query))
-						return resp, ErrDNSTruncated
+						return resp, &DNSTruncatedError{Resolver: addr}
 					}
 					if held == nil {
-						held = resp
+						held, heldFrom = resp, addr
 					}
 					errs = append(errs, fmt.Errorf("%s, strategy %d: %w", addr, si, ErrDNSTruncated))
 				}
@@ -270,7 +285,7 @@ func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) 
 	}
 	if held != nil {
 		binary.BigEndian.PutUint16(held, binary.BigEndian.Uint16(query))
-		return held, ErrDNSTruncated
+		return held, &DNSTruncatedError{Resolver: heldFrom}
 	}
 	if len(errs) == 0 {
 		errs = append(errs, errors.New("no strategy to try"))

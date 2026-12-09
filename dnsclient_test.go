@@ -735,3 +735,15 @@ func TestDNSClientGraceNotExtended(t *testing.T) {
 		t.Fatalf("got %v after %v", err, el)
 	}
 }
+
+// A truncated answer's error names the resolver that gave it, for the
+// retry over TCP.
+func TestDNSClientTruncatedNamesResolver(t *testing.T) {
+	dead, tc := newFakeResolver(t, "silent"), newFakeResolver(t, "tc")
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{dead.addr(), tc.addr()}, Timeout: 100 * time.Millisecond})
+	_, err := ask(t, c, 1, "a.example")
+	var te *DNSTruncatedError
+	if !errors.Is(err, ErrDNSTruncated) || !errors.As(err, &te) || te.Resolver != tc.addr() {
+		t.Fatalf("got %v", err)
+	}
+}

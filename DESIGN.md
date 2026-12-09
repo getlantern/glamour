@@ -2339,7 +2339,8 @@ the stack builds the content, a pluggable backend applies the rules.
   truncated answer, which `Accept` can't judge and an injector can forge
   to push the lookup to TCP, is held the same way: an untruncated answer
   `Accept` takes in the grace wins. One from a strategy that answered
-  there lately returns with `ErrDNSTruncated`; any other counts as a
+  there lately returns with `ErrDNSTruncated`, wrapped with the resolver
+  to retry over TCP; any other counts as a
   failed try while the remaining strategies go first, and returns only if
   none answers. Nothing is learned from one. A caller's deadline or cancel ends the exchange with its error.
   Each resolver has its own shapers, as a shaper is one flow. `Reset`
