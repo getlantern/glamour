@@ -43,7 +43,8 @@ func dnsUsage() {
 probe, run in-country, sends every name under every strategy (and unshaped)
 to every resolver, and judges each answer against --trusted, a DoH URL
 reached through --proxy (socks5:// or http://), out of the country; the
-TLS checks of suspect addresses go through it too. An interrupt writes
+TLS checks of addresses go through it too, and without it none run, so
+no address can be rejected. An interrupt writes
 the report so far, marked incomplete, which select refuses.
 Resolver files hold an address per line, # comments, as Soar's lists do.
 --strategies is a JSON array of specs with dns.query rules.
@@ -120,7 +121,13 @@ func dnsProbe(args []string) {
 		client.Transport = &http.Transport{Proxy: http.ProxyURL(u)}
 	}
 	cfg.Trusted = &glamour.DoHResolver{URL: *trusted, Client: client}
-	if !*noTLS {
+	switch {
+	case *noTLS:
+	case *proxy == "":
+		// From in-country a blocked name's real server can look as dead
+		// as a forged address, so checks run only out of the country.
+		fmt.Fprintln(os.Stderr, "probe: no --proxy, so no TLS checks: suspects can't be rejected")
+	default:
 		cfg.TLSCheck = glamour.DNSTLSCheck(client, 10*time.Second)
 	}
 	last := -1

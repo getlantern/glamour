@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -216,11 +217,12 @@ func TestProbeJudge(t *testing.T) {
 			t.Errorf("%s not recorded as poisoned: %v", a, j.poisoned)
 		}
 	}
-	// Completed checks are cached; an unknown one is asked again.
+	// Every check is made once a probe, an unknown one too: an address
+	// that drops port 443 isn't waited on again.
 	before := checks
 	j.judge(ctx, probeResp{msg: answer(0, "203.0.113.50")}, has, "a.example")
 	j.judge(ctx, probeResp{msg: answer(0, "203.0.113.9")}, has, "a.example")
-	if checks != before+1 {
+	if checks != before {
 		t.Errorf("checks %d, then %d", before, checks)
 	}
 	// A failed AS lookup isn't cached either.
@@ -566,5 +568,98 @@ func TestProbeDNSOutlastsICMP(t *testing.T) {
 	})
 	if err != nil || rep.Results[0].Verdict != "honest" {
 		t.Fatalf("%v %+v", err, rep.Results)
+	}
+}
+
+// A slow TLS check doesn't cost the real answer that follows an injected
+// one: responses are collected for the whole wait, then judged. Checks of
+// one (address, name) in flight at once are one check.
+func TestProbeDNSSlowChecks(t *testing.T) {
+	inject := newFakeResolver(t, "inject")
+	var mu sync.Mutex
+	calls := 0
+	rep, err := ProbeDNS(context.Background(), DNSProbeConfig{
+		Resolvers: []netip.AddrPort{inject.addr()}, Strategies: rawSpecs(t, "", caseQ, `{"pad":{"trail":2}}`), Names: []string{"a.example"},
+		Trusted: &fakeTrusted{names: map[string][]string{"a.example": {"192.0.2.1"}}},
+		TLSCheck: func(context.Context, netip.Addr, string) DNSTLSResult {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			time.Sleep(500 * time.Millisecond)
+			return DNSTLSUnknown
+		},
+		Wait: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rep.Results {
+		if r.Verdict != "honest" || !r.Injected || len(r.Responses) != 2 {
+			t.Errorf("%+v", r)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("%d checks of one address for one name", calls)
+	}
+}
+
+// Only the trusted answer's own address ends the listening early: one
+// merely near it (an injector's can be) doesn't.
+func TestProbeDNSStopsOnExact(t *testing.T) {
+	f := newFakeResolver(t) // answers 192.0.2.1
+	run := func(trusted string) time.Duration {
+		start := time.Now()
+		if _, err := ProbeDNS(context.Background(), DNSProbeConfig{
+			Resolvers: []netip.AddrPort{f.addr()}, Strategies: rawSpecs(t, ""), Names: []string{"a.example"},
+			Trusted: &fakeTrusted{names: map[string][]string{"a.example": {trusted}}}, Wait: 400 * time.Millisecond,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start)
+	}
+	if el := run("192.0.2.1"); el > 200*time.Millisecond {
+		t.Errorf("the exact answer didn't end the wait: %v", el)
+	}
+	if el := run("192.0.2.5"); el < 400*time.Millisecond {
+		t.Errorf("a near answer ended the wait: %v", el)
+	}
+}
+
+type wrappedTransport struct{ http.RoundTripper }
+
+// A transport DNSTLSCheck can't copy the proxy of gives no answer rather
+// than a direct check.
+func TestDNSTLSCheckOtherTransport(t *testing.T) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer s.Close()
+	defer func(p uint16) { tlsCheckPort = p }(tlsCheckPort)
+	tlsCheckPort = netip.MustParseAddrPort(s.Listener.Addr().String()).Port()
+	c := &http.Client{Transport: wrappedTransport{s.Client().Transport}}
+	if got := DNSTLSCheck(c, time.Second)(context.Background(), netip.MustParseAddr("127.0.0.1"), "example.com"); got != DNSTLSUnknown {
+		t.Errorf("got %v", got)
+	}
+}
+
+// After an error rcode or a truncated answer the client listens only for
+// its grace, so an honest answer later than that isn't reached.
+func TestSelectGrace(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53", "192.0.2.12:53"},
+		Strategies: rawSpecs(t, ""),
+		Names:      []DNSProbeName{{Name: "a"}},
+	}
+	cell := func(ri int, first DNSProbeResponse, at int64) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Verdict: "honest", Injected: true,
+			Responses: []DNSProbeResponse{first, {Verdict: "honest", AfterMS: at}}}
+	}
+	refused := DNSProbeResponse{Verdict: "error", Rcode: 5, AfterMS: 10}
+	tc := DNSProbeResponse{Verdict: "unjudged", TC: true, Addrs: []string{"203.0.113.9"}, AfterMS: 10}
+	r.Results = []DNSProbeResult{cell(0, refused, 400), cell(1, refused, 700), cell(2, tc, 300)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(p.Resolvers, " ") != "192.0.2.10:53 192.0.2.12:53" {
+		t.Errorf("resolvers %v", p.Resolvers)
 	}
 }

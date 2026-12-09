@@ -183,19 +183,26 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 }
 
 // refusedFirst reports whether a client with the profile's reject list
-// reaches res's honest answer: every response before it carried addresses,
-// all of them rejected. An injected NXDOMAIN, empty answer or unrejected
-// address ahead of it is the answer the client would take.
+// reaches res's honest answer: everything before it carried addresses,
+// all of them rejected, or was an error rcode or a truncated answer, after
+// the first of which the client listens only for its grace (firstGrace,
+// as a cold client has no round trip yet). An injected NXDOMAIN, empty
+// answer or unrejected address ahead of it is the answer the client would
+// take.
 func refusedFirst(res DNSProbeResult, rejected map[netip.Addr]bool) bool {
 	if !res.Injected {
 		return true
 	}
+	graceFrom := int64(-1)
 	for _, pr := range res.Responses {
 		if pr.Verdict == probeVerdictHonest {
-			return true
+			return graceFrom < 0 || pr.AfterMS <= graceFrom+firstGrace.Milliseconds()
 		}
-		if pr.Rcode != 0 && pr.Rcode != 3 {
-			continue // an error rcode: the client listens on
+		if pr.TC || pr.Rcode != 0 && pr.Rcode != 3 {
+			if graceFrom < 0 {
+				graceFrom = pr.AfterMS
+			}
+			continue
 		}
 		if len(pr.Addrs) == 0 {
 			return false
