@@ -2107,9 +2107,19 @@ That makes growth safe:
   (§17.4) proves every content's bits from its layout, with no
   hand-written bit patterns left, and tests parse every builder's output
   under its layout so the two can't drift. A fuzz target does the same for
-  any template that compiles. Framing headers keep fixed fields: parsing a
-  variable tail on the server, with IV ranges and the tag before it, is
-  G3a3.
+  any template that compiles. From `glamour_v1.7` the outermost framing
+  header takes the same elements and tail, so a declared framing can look
+  like a QUIC long header or a DNS message end to end; inner and fragment
+  headers keep fixed fields. Everything both ends must agree on sits in
+  the header's fixed prefix: the tag, the message and conn_id fields, a
+  padding length, and the cipher's IV ranges and nonce fields. The server
+  checks the prefix, then the tag, then reads the tail with one cursor, so
+  a datagram without the key never reaches the tail; the cipher and the
+  inner stages start where the tail ends. Overhead and the padding cap
+  count the longest tail, and a header with handshake replies needs choices
+  whose options share a length, so no reply outgrows its trigger (§5). A
+  spec's bytes per seed don't change unless its outermost header uses these
+  elements.
 - **Reuse.** A spec's `defs` name step lists, and `{ "use": "name", "with":
   { ... } }` expands one, with parameters, at compile time. A def declares
   its parameters with defaults, `"params": { "pieces": { "uniform": [2, 4]
@@ -2312,7 +2322,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: variable tails in framing headers, parsed by the server. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't

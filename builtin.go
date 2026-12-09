@@ -166,7 +166,11 @@ func (p *Program) Explain() string {
 		case l.pad != nil:
 			kind = "pad"
 		}
-		fmt.Fprintf(&b, "stage[%d]:    %s, %d header bytes", i, kind, l.hdrLen)
+		if len(l.tail) > 0 {
+			fmt.Fprintf(&b, "stage[%d]:    %s, %d header bytes and a %d–%d-byte tail", i, kind, l.hdrLen, l.tailMin, l.tailMax)
+		} else {
+			fmt.Fprintf(&b, "stage[%d]:    %s, %d header bytes", i, kind, l.hdrLen)
+		}
 		if l.pad != nil {
 			where := "after header"
 			if l.pad.atEnd {

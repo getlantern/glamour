@@ -13,6 +13,7 @@ func FuzzCompile(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte(`{"shaping":1}`))
+	f.Add([]byte(quicLikeFraming))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"nth":[1,3]},"p":50},"do":[{"inject":{"count":2,"size":100,"content":{"random":{}}}},{"choose":[{"weight":1,"do":[{"drop":{}}]},{"weight":2,"do":[{"duplicate":{},"branches":[[],[{"delay":{"ms":5}}]]}]}]}]},{"on":{"periodic_ms":1000,"while_active_ms":2000},"do":[{"inject":{"size":30,"content":{"random":{}}}}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out","where":{"carries":"client_hello"},"p":80},"do":[{"split":{"field":"crypto","pieces":{"uniform":[2,5]},"at":["tls.sni.middle"]}},{"choose":[{"weight":1,"do":[{"reorder":{"field":"frames","order":"shuffle"}},{"insert":{"frame":"ping","count":{"uniform":[0,3]}}}]},{"weight":1,"do":[{"pad":{"lead":{"uniform":[0,300]},"between":7}},{"encode":{"field":"crypto.length","width":{"uniform":[1,8]}}}]}]}]}]}`))
 	f.Add([]byte(`{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":3,"at":["tls.sni.middle"]}},{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}},{"insert":{"frame":"ping","count":4,"at":"end"}},{"reorder":{"field":"frames","order":"reverse"}}]}]}`))
@@ -174,6 +175,12 @@ func FuzzDecode(f *testing.F) {
 	for _, n := range names {
 		progs = append(progs, mustBuiltin(f, n))
 	}
+	// A header with a tail, whose parse reads it after the tag.
+	tailed, err := CompileJSON([]byte(quicLikeFraming), CompileOptions{})
+	if err != nil {
+		f.Fatal(err)
+	}
+	progs = append(progs, tailed)
 	f.Fuzz(func(t *testing.T, which uint8, d []byte) {
 		p := progs[int(which)%len(progs)]
 		pr := newPair(t, p)
