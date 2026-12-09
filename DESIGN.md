@@ -2291,7 +2291,9 @@ the stack builds the content, a pluggable backend applies the rules.
   - `tamper` `header.flags` or a count, set after the records are counted
     so it may disagree with them, never the ID;
   - `pad` `trail`: random bytes after the message.
-  `DNSShaper.Shape` reshapes a query; `DNSResponseMatches` pairs a response
+  A shaper is one flow, so a distribution drawn `per_flow`, `p` included,
+  keeps its value for the shaper's life. `DNSShaper.Shape` reshapes a
+  query; `DNSResponseMatches` pairs a response
   with the query as the client built it, by ID and its question in any
   case, following at most 32 pointers. A refusal such as FORMERR still
   pairs, so a caller reads the rcode. Asked live (`interop`, `-tags live`),

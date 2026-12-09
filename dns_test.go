@@ -126,6 +126,12 @@ func TestDNSActions(t *testing.T) {
 				t.Fatalf("ancount %d, %d hops", binary.BigEndian.Uint16(m[6:]), hops(m, 12))
 			}
 		}},
+		{"via, then a chain without", `{"encode":{"field":"question.name","chain":3,"via":"answer"}},{"encode":{"field":"question.name","chain":2}}`, func(t *testing.T, m []byte, _ []string, _, _ []uint16) {
+			// The last chain step decides: no answer record, two hops.
+			if binary.BigEndian.Uint16(m[6:]) != 0 || hops(m, 12) != 2 {
+				t.Fatalf("ancount %d, %d hops", binary.BigEndian.Uint16(m[6:]), hops(m, 12))
+			}
+		}},
 		{"chain then case", `{"encode":{"field":"question.name","chain":2}},{"encode":{"field":"question.name","case":"random"}}`, func(t *testing.T, _ []byte, names []string, _, _ []uint16) {
 			if !bytes.Equal(lowerLabels([]byte(names[0])), own) {
 				t.Fatal("the chained name lost its labels")
@@ -246,6 +252,19 @@ func TestDNSResponseMatches(t *testing.T) {
 		return out
 	}
 	noQuestions := func(r []byte) []byte { r[5] = 0; return r[:12] }
+	// A query that isn't a stub's, which Shape passes through, is paired
+	// by ID and QR alone.
+	two := stubQuery(0x4343, "a.example", 1, false)
+	two[5] = 2
+	r2 := append([]byte(nil), two...)
+	r2[2] |= 0x80
+	if !DNSResponseMatches(two, r2) {
+		t.Error("a non-stub query's response didn't pair")
+	}
+	r2[1] ^= 1
+	if DNSResponseMatches(two, r2) {
+		t.Error("another ID paired with a non-stub query")
+	}
 	for name, c := range map[string]struct {
 		edit func([]byte) []byte
 		want bool
@@ -298,9 +317,19 @@ func TestDNSCompileErrors(t *testing.T) {
 	if p := compileSpec(t, dnsSpec(`{"pad":{"trail":4}}`)); p.Level() != levelDNS || !p.HasDNSRules() {
 		t.Fatalf("level %d", p.Level())
 	}
-	// quic.initial actions keep refusing dns.query's keys.
-	if _, err := CompileJSON([]byte(`{"shaping":1,"rules":[{"on":{`+iniOut+`},"do":[{"pad":{"trail":4}}]}]}`), CompileOptions{}); err == nil {
-		t.Fatal("quic.initial took a trail")
+	// quic.initial actions refuse dns.query's keys beside their own,
+	// which they would ignore while an older client's parser refuses them.
+	for step, want := range map[string]string{
+		`{"pad":{"lead":4,"trail":4}}`:                                             "trail is dns.query's",
+		`{"insert":{"frame":"ping","record":"opt","udp_size":4096}}`:               "are dns.query's",
+		`{"insert":{"frame":"ping","name":"a.example"}}`:                           "are dns.query's",
+		`{"encode":{"field":"crypto.length","width":2,"chain":3,"case":"random"}}`: "are dns.query's",
+		`{"encode":{"field":"crypto.length","width":2,"via":"answer"}}`:            "are dns.query's",
+	} {
+		_, err := CompileJSON([]byte(`{"shaping":1,"rules":[{"on":{`+iniOut+`},"do":[`+step+`]}]}`), CompileOptions{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("quic.initial %s: %v", step, err)
+		}
 	}
 }
 

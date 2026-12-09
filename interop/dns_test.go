@@ -88,12 +88,17 @@ func TestDNSStrategiesAgainstMiekg(t *testing.T) {
 			buf := make([]byte, 1500)
 			n, err := c.Read(buf)
 			if !s.answers {
-				// No answer, or one without the record: FORMERR, which
-				// DNSResponseMatches still pairs with the query, so a
-				// client must read the rcode.
+				// A refusal: FORMERR, which DNSResponseMatches still
+				// pairs with the query, so a client must read the rcode.
+				if err != nil {
+					t.Fatalf("no reply: %v", err)
+				}
+				if !glamour.DNSResponseMatches(raw, buf[:n]) {
+					t.Fatalf("the refusal didn't pair: %x", buf[:n])
+				}
 				m := new(dns.Msg)
-				if err == nil && m.Unpack(buf[:n]) == nil && len(m.Answer) > 0 {
-					t.Fatal("miekg answered a query it refuses")
+				if err := m.Unpack(buf[:n]); err != nil || m.Rcode != dns.RcodeFormatError || len(m.Answer) > 0 {
+					t.Fatalf("not a FORMERR: %v %v", m, err)
 				}
 				return
 			}

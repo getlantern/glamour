@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -348,13 +349,17 @@ func (q *dnsQuery) run(l []step, r *prng, seed uint64) {
 			}
 			q.qname = c
 		case dnsChain:
+			// The last chain step decides, via included: a synthetic A
+			// record whose name starts the chain, as the evolved programs
+			// place it, or none.
 			q.chain = int(d.depth.sample(r, seed))
-			if d.via && !q.via {
-				q.via = true
-				// A synthetic A record whose name starts the chain, as the
-				// evolved programs place it.
+			switch {
+			case d.via && !q.via:
 				q.an = append(q.an, dnsRR{typ: 1, class: 1, ttl: 60, rdata: []byte{127, 0, 0, 1}, chainHead: true})
+			case !d.via && q.via:
+				q.an = slices.DeleteFunc(q.an, func(r dnsRR) bool { return r.chainHead })
 			}
+			q.via = d.via
 		case dnsTamper:
 			q.tampers = append(q.tampers, dnsTamperOp{field: d.field, op: d.op, v: uint16(d.value.sample(r, seed))})
 		case dnsTrail:
@@ -379,7 +384,9 @@ type DNSShaper struct {
 func (p *Program) HasDNSRules() bool { return len(p.dnsRules) > 0 }
 
 // NewDNSShaper returns a shaper for the spec's dns.query rules. Env.Seed,
-// when set, makes it deterministic, for tests.
+// when set, makes it deterministic, for tests. A shaper is one flow: a
+// distribution drawn per_flow, p included, keeps its value for the shaper's
+// life, so make one per resolver session for a fresh draw.
 func (p *Program) NewDNSShaper(env Env) (*DNSShaper, error) {
 	var s [32]byte
 	if env.Seed != nil {
@@ -423,15 +430,18 @@ func (s *DNSShaper) Shape(query []byte) []byte {
 // client built it before shaping: the same ID, QR set, and, if resp echoes
 // any questions, one of them asks query's question, its name compared
 // without regard to case (a resolver may echo the 0x20 case it was sent, or
-// a question a shaped query added). It follows compression pointers, at
-// most 32, so any response is safe to give it.
+// a question a shaped query added). A query that isn't a stub's, which
+// Shape sends unchanged, is matched by ID and QR alone. A refusal such as
+// FORMERR matches too, so read the rcode. It follows compression pointers,
+// at most 32, so any response is safe to give it.
 func DNSResponseMatches(query, resp []byte) bool {
-	q, ok := parseDNSQuery(query)
-	if !ok || len(resp) < dnsHeaderLen {
+	if len(query) < dnsHeaderLen || len(resp) < dnsHeaderLen ||
+		binary.BigEndian.Uint16(resp) != binary.BigEndian.Uint16(query) || resp[2]&0x80 == 0 {
 		return false
 	}
-	if binary.BigEndian.Uint16(resp) != q.id || resp[2]&0x80 == 0 {
-		return false
+	q, ok := parseDNSQuery(query)
+	if !ok {
+		return true
 	}
 	qd := int(binary.BigEndian.Uint16(resp[4:]))
 	if qd == 0 {
