@@ -2313,8 +2313,9 @@ the stack builds the content, a pluggable backend applies the rules.
   caller's ID; on the wire each query has a fresh random ID (sing-box's
   own lookups use 0). It learns from answers only. On each resolver the
   strategies keep the caller's order, less those tried in the last 10
-  minutes that haven't answered in them, which go last; resolvers are
-  ranked the same way. So one loss on a cold start sends a preferred
+  minutes that haven't answered in them, which go last (an attempt counts
+  as tried once it has failed, so one in flight demotes nothing for a
+  concurrent exchange); resolvers are ranked the same way. So one loss on a cold start sends a preferred
   strategy behind the next for at most 10 minutes, after which it is
   probed again, and a strategy that answered lately keeps its place
   through a loss. It never refuses a strategy or marks a resolver down: a
@@ -2323,13 +2324,17 @@ the stack builds the content, a pluggable backend applies the rules.
   than that. Every strategy stays in play, within a budget: an error
   rcode passes to the next strategy, at most twice per resolver, and an
   error to the unshaped query or to a strategy that answered there lately
-  is the name's, passing to the next resolver; two attempts in a row that
-  get only silence or answers `Accept` refuses pass to the next resolver
-  too. An attempt keeps listening after an answer `Accept` refuses, and
+  is the name's, ending that resolver; two attempts in a row that get only
+  silence or answers `Accept` refuses pass to the next resolver, unless a
+  strategy that answered there lately is still to come, and the client
+  works through the resolvers again from where each stopped, so every
+  strategy is reached unless the caller's deadline comes first. An attempt keeps listening after an answer `Accept` refuses, and
   after an error rcode for two of the resolver's round trips and 300 ms
   (500 ms before it has one), since an injector can forge either ahead of
   the real answer; a timer enforces these on a conn without deadlines. A
-  truncated answer skips `Accept`. A caller's deadline or cancel ends the exchange with its error.
+  truncated answer, which `Accept` can't judge and an injector can forge
+  to push the lookup to TCP, is held the same way: an untruncated answer
+  `Accept` takes in the grace wins, and nothing is learned from it. A caller's deadline or cancel ends the exchange with its error.
   Each resolver has its own shapers, as a shaper is one flow. `Reset`
   forgets what was learned on a network change, an exchange in flight
   across it recording nothing, and a truncated answer returns with

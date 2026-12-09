@@ -36,6 +36,7 @@ type fakeResolver struct {
 	dropNext                              atomic.Int32 // drops this many queries, as loss does
 	servfailMulti                         bool         // SERVFAIL to a query of more than one question
 	refuseLate                            atomic.Bool  // turns on injectrefused with late, warm
+	injectTC                              bool         // a truncated forged answer ahead of the real one
 	queries                               atomic.Int32
 }
 
@@ -61,6 +62,7 @@ func newFakeResolver(t *testing.T, mode ...string) *fakeResolver {
 		f.servfail = f.servfail || m == "servfail"
 		f.late = f.late || m == "late"
 		f.servfailMulti = f.servfailMulti || m == "servfailmulti"
+		f.injectTC = f.injectTC || m == "injecttc"
 	}
 	t.Cleanup(func() { pc.Close() })
 	go f.serve()
@@ -145,6 +147,11 @@ func (f *fakeResolver) serve() {
 		}
 		if f.inject {
 			f.pc.WriteTo(reply(0, [4]byte{10, 0, 0, 1}, true), from)
+		}
+		if f.injectTC {
+			r := reply(0, [4]byte{10, 0, 0, 9}, true)
+			r[2] |= 0x02
+			f.pc.WriteTo(r, from)
 		}
 		if f.stray {
 			r := reply(0, [4]byte{10, 0, 0, 2}, true)
@@ -521,9 +528,26 @@ func TestDNSClientErrorBudget(t *testing.T) {
 // Accept would refuse its missing records.
 func TestDNSClientTruncatedBeforeAccept(t *testing.T) {
 	tc := newFakeResolver(t, "tc")
-	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{tc.addr()}, Accept: func(resp []byte) bool { return resp[2]&0x02 == 0 }})
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{tc.addr()}, Timeout: 300 * time.Millisecond, Accept: func(resp []byte) bool { return resp[2]&0x02 == 0 }})
 	if _, err := ask(t, c, 1, "a.example"); !errors.Is(err, ErrDNSTruncated) {
 		t.Fatalf("got %v", err)
+	}
+	// Nothing is learned from a truncated answer, which may be forged.
+	c.mu.Lock()
+	learned := !c.res[0].answered[0].IsZero() || c.res[0].rtt != 0
+	c.mu.Unlock()
+	if learned {
+		t.Fatal("learned from a truncated answer")
+	}
+	// A forged truncated answer ahead of the real one loses to it.
+	f := newFakeResolver(t, "injecttc")
+	c = client(t, DNSClientConfig{Resolvers: []netip.AddrPort{f.addr()}})
+	resp, err := ask(t, c, 2, "a.example")
+	if err != nil {
+		t.Fatalf("a forged TC won: %v", err)
+	}
+	if a := DNSAnswerA(resp); len(a) != 1 || a[0] != real192 {
+		t.Fatalf("took %v", a)
 	}
 }
 
@@ -551,5 +575,60 @@ func TestDNSClientWarmGrace(t *testing.T) {
 		if el := time.Since(start); err == nil || el < errorGrace || el > 480*time.Millisecond {
 			t.Fatalf("deadlines %v: got %v after %v", plain, err, el)
 		}
+	}
+}
+
+// When the re-probe finds the preferred shapes still blocked, the one that
+// answered lately is still reached: silence doesn't end the resolver while
+// it is to come.
+func TestDNSClientReprobeReachesWhatWorks(t *testing.T) {
+	var rs []netip.AddrPort
+	for range 2 {
+		rs = append(rs, newFakeResolver(t, "dropmulti").addr())
+	}
+	c := client(t, DNSClientConfig{Resolvers: rs, Timeout: 100 * time.Millisecond,
+		Strategies: []*Program{strategy(t, multiQ), strategy(t, `{"insert":{"record":"question","copy":"labels"}}`), strategy(t, caseQ)}})
+	if _, err := ask(t, c, 1, "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	for ri := range c.res {
+		for si := range c.res[ri].tried {
+			if !c.res[ri].tried[si].IsZero() {
+				c.res[ri].tried[si] = time.Now().Add(-recentFor - time.Second)
+			}
+		}
+	}
+	c.mu.Unlock()
+	// The two blocked shapes' timeouts on the first resolver, then the one
+	// that works there, not the second resolver's two timeouts first.
+	start := time.Now()
+	if _, err := ask(t, c, 2, "a.example"); err != nil {
+		t.Fatalf("the re-probe failed the query: %v", err)
+	}
+	if el := time.Since(start); el > 330*time.Millisecond {
+		t.Fatalf("the re-probe took %v", el)
+	}
+}
+
+// A burst on a cold start stays on the preferred resolver: an attempt in
+// flight isn't a failure.
+func TestDNSClientBurstStaysPreferred(t *testing.T) {
+	slow, other := newFakeResolver(t, "slow"), newFakeResolver(t)
+	c := client(t, DNSClientConfig{Resolvers: []netip.AddrPort{slow.addr(), other.addr()}})
+	var wg sync.WaitGroup
+	for i := range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := ask(t, c, uint16(i), "a.example"); err != nil {
+				t.Error(err)
+			}
+		}()
+		time.Sleep(5 * time.Millisecond)
+	}
+	wg.Wait()
+	if n := other.queries.Load(); n != 0 {
+		t.Fatalf("the less-preferred resolver got %d queries", n)
 	}
 }

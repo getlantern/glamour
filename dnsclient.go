@@ -14,14 +14,15 @@ import (
 )
 
 // DNSClient sends a client's own DNS queries over UDP, each shaped by one
-// of several strategies, to resolvers the caller chose (§17.6). It learns
-// only from answers: per resolver, the strategies that got an accepted
-// answer lately go first, and a resolver that answered lately is tried
-// first. It never acts on a refusal, a rejected answer or silence, each of
-// which an on-path censor can forge and packet loss can fake, so neither
-// can steer it away from what works. It needs nothing outside glamour; a
-// caller such as lantern-box's dnspool, which ranks its resolvers itself,
-// wraps it. It is safe for concurrent use.
+// of several strategies, to resolvers the caller chose (§17.6). Strategies
+// and resolvers keep the caller's order, less those that failed lately
+// without answering, which go last for at most 10 minutes and are then
+// probed again; one that answered lately keeps its place. It never refuses
+// a strategy or marks a resolver down, since an on-path censor can forge a
+// refusal, a rejected answer or silence, and loss can fake silence: none
+// of them keeps it from what works for longer than that. It needs nothing
+// outside glamour; a caller such as lantern-box's dnspool wraps it. It is
+// safe for concurrent use.
 type DNSClient struct {
 	cfg    DNSClientConfig
 	strats []*Program // nil: send unshaped
@@ -126,88 +127,134 @@ func (c *DNSClient) Reset() {
 
 // attempt outcomes.
 const (
-	outAnswer   = iota
-	outError    // an error rcode: the resolver is up, the shape or name isn't
-	outRejected // only answers Accept refused
-	outSilent   // nothing paired
+	outAnswer    = iota
+	outTruncated // only a truncated answer: retry over TCP
+	outError     // an error rcode: the resolver is up, the shape or name isn't
+	outRejected  // only answers Accept refused
+	outSilent    // nothing paired
 )
 
 // Exchange sends query, a stub query as a resolver library writes it, and
 // returns the first answer (NOERROR or NXDOMAIN) a resolver gives it that
 // Accept takes, with query's ID; on the wire each query has a fresh random
-// ID. It tries the resolvers that answered lately first, then the rest in
-// order, and on each its strategies that answered there lately first, then
-// the rest in order. Two attempts in a row that get nothing back but
-// silence or answers Accept refuses pass to the next resolver; an error
-// rcode passes to the next strategy. Only an accepted answer is recorded.
-// If ctx ends, it returns ctx's error. An answer with TC set comes back
-// with ErrDNSTruncated.
+// ID. Resolvers, and on each its strategies, go in rank order (rank). An
+// error rcode passes to the next strategy, at most twice per resolver, and
+// one to the unshaped query or to a strategy that answered there lately is
+// the name's, ending that resolver; two attempts in a row that get only
+// silence or answers Accept refuses pass to the next resolver for this
+// pass, unless a strategy that answered there lately is still to come, and
+// later passes resume where each resolver stopped, so every strategy is
+// reached unless ctx ends. An
+// accepted answer marks its strategy and resolver as answered; a failed
+// attempt marks them tried. If ctx ends, it returns ctx's error. If only a
+// truncated answer came, it returns that with ErrDNSTruncated, and learns
+// nothing from it.
 func (c *DNSClient) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 	if len(query) < dnsHeaderLen {
 		return nil, errors.New("glamour: dns client: not a DNS query")
 	}
 	resolvers, gen := c.resolverOrder()
-	var errs []error
-	for _, ri := range resolvers {
-		addr := c.cfg.Resolvers[ri]
-		run, switches := 0, 0
-		order, recentOK := c.strategyOrder(ri)
-		for _, si := range order {
-			if err := ended(ctx); err != nil {
-				return nil, err
-			}
-			q := append([]byte(nil), query...)
-			c.newID(q)
-			shaped := q
-			if sh := c.shaper(ri, si); sh != nil {
-				shaped = sh.Shape(q)
-			}
-			c.mu.Lock()
-			if c.gen == gen {
-				now := time.Now()
-				c.res[ri].tried[si], c.res[ri].lastTry = now, now
-			}
-			c.mu.Unlock()
-			resp, out, rtt, err := c.attempt(ctx, ri, addr, shaped, q)
-			if err := ended(ctx); err != nil {
-				return nil, err // the caller's deadline or cancel, not the resolver's
-			}
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s, strategy %d: %w", addr, si, err))
-			}
-			switch out {
-			case outAnswer:
-				c.mu.Lock()
-				if c.gen == gen {
-					st := &c.res[ri]
-					now := time.Now()
-					st.answered[si], st.last = now, now
-					if st.rtt == 0 {
-						st.rtt = rtt
-					} else {
-						st.rtt = (3*st.rtt + rtt) / 4
-					}
-				}
-				c.mu.Unlock()
-				binary.BigEndian.PutUint16(resp, binary.BigEndian.Uint16(query))
-				if resp[2]&0x02 != 0 {
-					return resp, ErrDNSTruncated
-				}
-				return resp, nil
-			case outError:
-				// From the unshaped query, or a shape that answered here
-				// lately, the error is the name's: no other shape mends it.
-				run, switches = 0, switches+1
-				if c.strats[si] == nil || recentOK[si] || switches >= errorSwitches {
-					run = silentRun
-				}
-			default:
-				run++
-			}
-			if run >= silentRun {
-				break
+	// Each resolver's strategies in rank order, worked through in passes:
+	// a pass gives each resolver until two attempts in a row come back
+	// silent (or only refused by Accept), so a dead resolver costs two
+	// attempts before the next gets its turn, and later passes resume
+	// where each stopped, so every strategy is reached unless ctx ends.
+	type cursor struct {
+		order    []int
+		recentOK []bool
+		next     int  // into order
+		ahead    int  // strategies that answered here lately, still to try
+		switches int  // error rcodes so far
+		done     bool // finished: every strategy tried, or the name's error
+	}
+	cur := make([]cursor, len(resolvers))
+	for k, ri := range resolvers {
+		order, ok := c.strategyOrder(ri)
+		cur[k] = cursor{order: order, recentOK: ok}
+		for _, o := range ok {
+			if o {
+				cur[k].ahead++
 			}
 		}
+	}
+	var errs []error
+	for progress := true; progress; {
+		progress = false
+		for k, ri := range resolvers {
+			cu := &cur[k]
+			addr := c.cfg.Resolvers[ri]
+			run := 0
+			for !cu.done && cu.next < len(cu.order) && run < silentRun {
+				progress = true
+				si := cu.order[cu.next]
+				cu.next++
+				if err := ended(ctx); err != nil {
+					return nil, err
+				}
+				q := append([]byte(nil), query...)
+				c.newID(q)
+				shaped := q
+				if sh := c.shaper(ri, si); sh != nil {
+					shaped = sh.Shape(q)
+				}
+				if cu.recentOK[si] {
+					cu.ahead--
+				}
+				resp, out, rtt, err := c.attempt(ctx, ri, addr, shaped, q)
+				if err := ended(ctx); err != nil {
+					return nil, err // the caller's deadline or cancel, not the resolver's
+				}
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%s, strategy %d: %w", addr, si, err))
+				}
+				switch out {
+				case outAnswer:
+					c.mu.Lock()
+					if c.gen == gen {
+						st := &c.res[ri]
+						now := time.Now()
+						st.answered[si], st.last = now, now
+						if st.rtt == 0 {
+							st.rtt = rtt
+						} else {
+							st.rtt = (3*st.rtt + rtt) / 4
+						}
+					}
+					c.mu.Unlock()
+					binary.BigEndian.PutUint16(resp, binary.BigEndian.Uint16(query))
+					return resp, nil
+				case outTruncated:
+					// Possibly forged, so nothing is learned from it.
+					binary.BigEndian.PutUint16(resp, binary.BigEndian.Uint16(query))
+					return resp, ErrDNSTruncated
+				}
+				// Failed: tried, stamped after the attempt so one in
+				// flight doesn't demote it for concurrent exchanges.
+				c.mu.Lock()
+				if c.gen == gen {
+					now := time.Now()
+					c.res[ri].tried[si], c.res[ri].lastTry = now, now
+				}
+				c.mu.Unlock()
+				switch out {
+				case outError:
+					// From the unshaped query, or a shape that answered
+					// here lately, the error is the name's: no other shape
+					// mends it.
+					run, cu.switches = 0, cu.switches+1
+					if c.strats[si] == nil || cu.recentOK[si] || cu.switches >= errorSwitches {
+						cu.done = true
+					}
+				default:
+					if cu.ahead == 0 {
+						run++
+					}
+				}
+			}
+		}
+	}
+	if len(errs) == 0 {
+		errs = append(errs, errors.New("no strategy to try"))
 	}
 	return nil, fmt.Errorf("glamour: dns client: no answer: %w", errors.Join(errs...))
 }
@@ -353,9 +400,28 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 	defer dnsBufs.Put(bp)
 	buf := *bp
 	out, why := outSilent, error(nil)
+	var truncated []byte
+	// graceFrom ends the attempt two of the resolver's round trips and
+	// errorGrace from now (firstGrace before it has one), unless sooner.
+	graceFrom := func() {
+		wait := firstGrace
+		if rtt > 0 {
+			wait = 2*rtt + errorGrace
+		}
+		if g := time.Now().Add(wait); g.Before(deadline) {
+			conn.SetReadDeadline(g)
+			if grace != nil {
+				grace.Stop()
+			}
+			grace = time.AfterFunc(wait, func() { conn.Close() })
+		}
+	}
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
+			if truncated != nil {
+				return truncated, outTruncated, 0, nil
+			}
 			if errors.Is(err, net.ErrClosed) {
 				err = os.ErrDeadlineExceeded // closed at the attempt's end
 			}
@@ -372,9 +438,15 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 		case 0, 3: // NOERROR, NXDOMAIN
 			own := append([]byte(nil), resp...)
 			if own[2]&0x02 != 0 {
-				// Truncated: its records may be missing, so the caller
-				// retries over TCP rather than Accept judging it.
-				return own, outAnswer, time.Since(sent), nil
+				// Truncated: its records may be missing, so Accept can't
+				// judge it, and an injector can forge one to push the
+				// lookup to TCP; keep it, and listen on as for an error,
+				// for an untruncated answer.
+				if truncated == nil {
+					truncated = own
+				}
+				graceFrom()
+				continue
 			}
 			if c.cfg.Accept != nil && !c.cfg.Accept(own) {
 				if out == outSilent {
@@ -385,17 +457,7 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 			return own, outAnswer, time.Since(sent), nil
 		default:
 			out, why = outError, fmt.Errorf("rcode %d", rcode)
-			wait := firstGrace
-			if rtt > 0 {
-				wait = 2*rtt + errorGrace
-			}
-			if g := time.Now().Add(wait); g.Before(deadline) {
-				conn.SetReadDeadline(g)
-				if grace != nil {
-					grace.Stop()
-				}
-				grace = time.AfterFunc(wait, func() { conn.Close() })
-			}
+			graceFrom()
 		}
 	}
 }
