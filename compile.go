@@ -741,7 +741,7 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int, tpl bool
 				f.lenOf = lenRest
 				l.level = max(l.level, templateOfLevel["rest"])
 			default:
-				return nil, fmt.Errorf("field %q: length of must be payload, padding or datagram", fsp.Name)
+				return nil, fmt.Errorf("field %q: length of must be payload, padding, datagram or rest", fsp.Name)
 			}
 			f.adjust = fsp.Adjust
 			if fsp.Varint {
