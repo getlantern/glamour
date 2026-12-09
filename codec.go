@@ -561,8 +561,9 @@ func (c *codec) parse(d []byte, out *decoded, sc *scratch) uint8 {
 	if w.tagField >= 0 && !checkTag(d, &w.fields[w.tagField], c.k) {
 		return dropTag
 	}
-	// The tail, after the tag, so without the key a datagram never reaches
-	// it; one cursor, as its choices are prefix-free.
+	// The tail, after the tag when the header has one, so then a datagram
+	// without the key never reaches it; one cursor either way, linear, as
+	// its choices are prefix-free.
 	hl := w.hdrLen
 	if len(w.tail) > 0 {
 		end, ok := w.tailEnd(d, w.hdrLen)

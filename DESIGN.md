@@ -2117,9 +2117,11 @@ That makes growth safe:
   headers keep fixed fields. Everything both ends must agree on sits in
   the header's fixed prefix: the tag, the message and conn_id fields, a
   padding length, and the cipher's IV ranges and nonce fields. The server
-  checks the prefix, then the tag, then reads the tail with one cursor, so
-  a datagram without the key never reaches the tail; the cipher and the
-  inner stages start where the tail ends. Overhead and the padding cap
+  checks the prefix, then the tag if the header has one, then reads the
+  tail with one cursor: with a tag, a datagram without the key never
+  reaches the tail, and without one the scan is still linear, as a
+  choice's options are prefix-free. The cipher and the inner stages start
+  where the tail ends. Overhead and the padding cap
   count the longest tail, and a header with handshake replies needs choices
   whose options share a length, so no reply outgrows its trigger (§5). A
   spec's bytes per seed don't change unless its outermost header uses these
