@@ -73,38 +73,46 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 		if err != nil {
 			return cfg, fmt.Errorf("glamour: dns profile: reject %q: %w", r, err)
 		}
+		min := minRejectBits6
+		if pf.Addr().Is4() {
+			min = minRejectBits4
+		}
+		if pf.Bits() < min {
+			return cfg, fmt.Errorf("glamour: dns profile: reject %q: wider than /%d", r, min)
+		}
 		reject = append(reject, pf)
 	}
 	cfg.Accept = DNSAccept(reject)
 	return cfg, nil
 }
 
-// DNSBogons are the ranges censors answer blocked names with that no
-// public name resolves into: unspecified, loopback, Iran's injector
-// (10.10.34.0/24), multicast and reserved, and their IPv6 kin. The wider
-// private and shared ranges are left out, as some public names do resolve
-// into them (plex.direct, nip.io, a cloud's internal names); a country
-// whose injector uses one gets it in its profile's reject list, measured.
+// DNSBogons are the ranges no honest answer carries: multicast and the
+// reserved space above it. Every other range an injector answers with is
+// some public name's somewhere (loopback for localtest.me and blocklists,
+// 0.0.0.0 and private ranges for nip.io, Iran's 10.10.34.0/24 inside
+// some network), so it goes in that country's measured reject list.
 var DNSBogons = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.10.34.0/24"),
-	netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("224.0.0.0/3"),
-	netip.MustParsePrefix("::/127"),
-	netip.MustParsePrefix("::ffff:0:0/96"),
 	netip.MustParsePrefix("ff00::/8"),
 }
 
+// Reject entries are refused for every name, so a profile may not reject
+// more than a /8 of IPv4 or a /32 of IPv6 at once.
+const (
+	minRejectBits4 = 8
+	minRejectBits6 = 32
+)
+
 // DNSAccept returns an Accept for DNSClientConfig that refuses an answer
-// carrying an address in reject or in DNSBogons (which hold every
-// v4-mapped one). An answer with no addresses (NXDOMAIN, no data, a CNAME alone)
+// carrying an address in reject or in DNSBogons, a v4-mapped one read as
+// IPv4. An answer with no addresses (NXDOMAIN, no data, a CNAME alone)
 // passes: an injector that forges one of those isn't caught here.
 func DNSAccept(reject []netip.Prefix) func(resp []byte) bool {
 	all := append(append([]netip.Prefix(nil), DNSBogons...), reject...)
 	return func(resp []byte) bool {
 		for _, a := range DNSAnswerAddrs(resp) {
 			for _, pf := range all {
-				if pf.Contains(a) {
+				if pf.Contains(a.Unmap()) || pf.Contains(a) {
 					return false
 				}
 			}
@@ -151,7 +159,8 @@ func DNSAnswerAddrs(resp []byte) []netip.Addr {
 }
 
 // parseResolverAddr parses "ip", "[ip]" or "ip:port", the port 53 if
-// absent; a v4-mapped address is read as IPv4.
+// absent; a v4-mapped address is read as IPv4. An IPv6 address with a
+// port must be bracketed: "2001:db8::1:53" is that address, on port 53.
 func parseResolverAddr(s string) (netip.AddrPort, error) {
 	ap, err := netip.ParseAddrPort(s)
 	if err != nil {
@@ -163,6 +172,9 @@ func parseResolverAddr(s string) (netip.AddrPort, error) {
 	}
 	if ap.Port() == 0 {
 		return netip.AddrPort{}, errors.New("port 0")
+	}
+	if a := ap.Addr().Unmap(); a.IsUnspecified() || a.IsMulticast() {
+		return netip.AddrPort{}, errors.New("not a unicast address")
 	}
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }

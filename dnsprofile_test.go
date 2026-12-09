@@ -60,16 +60,19 @@ func TestDNSAccept(t *testing.T) {
 		want bool
 	}{
 		{answer(0, "192.0.2.1"), true},
-		{answer(0, "10.10.34.34"), false}, // Iran's injector
-		{answer(0, "192.0.2.1", "127.0.0.1"), false},
-		{answer(0, "0.0.0.0"), false},
-		{answer(0, "239.1.2.3"), false},
+		{answer(0, "192.0.2.1", "239.1.2.3"), false},
+		{answer(0, "255.255.255.255"), false},
 		{answer(0, "203.0.113.9"), false},
-		{answer(0, "::ffff:192.0.2.1"), false}, // any v4-mapped AAAA is a bogon
+		{answer(0, "::ffff:203.0.113.9"), false}, // a v4-mapped AAAA, by the IPv4 reject
+		{answer(0, "::ffff:192.0.2.1"), true},
 		{answer(0, "ff02::1"), false},
 		{answer(0, "2001:db8:bad::1"), false},
 		{answer(0, "2001:db8::1"), true},
-		// Public names do resolve into private and shared ranges.
+		// Public names do resolve into loopback, 0.0.0.0 and private and
+		// shared ranges, Iran's injector's among them.
+		{answer(0, "127.0.0.1"), true},
+		{answer(0, "0.0.0.0"), true},
+		{answer(0, "10.10.34.34"), true},
 		{answer(0, "192.168.1.10"), true},
 		{answer(0, "10.0.0.1"), true},
 		{answer(0, "100.100.1.1"), true},
@@ -115,6 +118,12 @@ func TestDNSProfile(t *testing.T) {
 		`{"resolvers":[]}`:                                           "no resolvers",
 		`{"resolvers":["dns.example"]}`:                              "resolver",
 		`{"resolvers":["192.0.2.53:0"]}`:                             "port 0",
+		`{"resolvers":["0.0.0.0"]}`:                                  "unicast",
+		`{"resolvers":["[ff02::1]:53"]}`:                             "unicast",
+		`{"resolvers":["192.0.2.53"],"reject":["0.0.0.0/0"]}`:        "wider than /8",
+		`{"resolvers":["192.0.2.53"],"reject":["10.0.0.0/7"]}`:       "wider than /8",
+		`{"resolvers":["192.0.2.53"],"reject":["2001::/16"]}`:        "wider than /32",
+		`{"resolvers":["192.0.2.53"],"reject":["::ffff:0:0/96"]}`:    "wider than /8",
 		`{"resolvers":["192.0.2.53"],"reject":["::ffff:0:0/64"]}`:    "/96 or longer",
 		`{"resolvers":["192.0.2.53"],"reject":["nope"]}`:             "reject",
 		`{"resolvers":["192.0.2.53"],"strategies":[{"shaping":1}]}`:  "no dns.query rules",

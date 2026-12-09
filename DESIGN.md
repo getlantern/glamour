@@ -2352,31 +2352,32 @@ the stack builds the content, a pluggable backend applies the rules.
   those lists. A `DNSProfile` is the data for one country: resolvers,
   strategies (specs, null meaning unshaped) and addresses to reject.
   `ClientConfig` compiles it into a `DNSClientConfig` whose `Accept` refuses
-  an answer carrying an address in the reject list or among the bogons
-  censors inject that no public name resolves into (unspecified, loopback,
-  multicast and reserved, any v4-mapped address, Iran's 10.10.34.0/24), so
-  the client keeps listening for the real one. Private and shared ranges are
-  left to the reject list, as some public names resolve into them. An
-  injector that forges NXDOMAIN or an empty answer isn't caught this way: an
-  answer without addresses passes. Profiles are measured, not written by
-  hand: `glamour dns probe`, run in-country, sends every test name under
-  every strategy, and unshaped, to every candidate resolver (Soar's
-  per-country lists, passed in as data), and records every response that
-  pairs, not only the first, and when it came. Each is judged against a
-  trusted path, DoH through a proxy out of the country: honest if an address
-  matches the trusted answer's or lies in the same AS (looked up over the
-  same path, from Team Cymru's DNS), poisoned if none does. `glamour dns
-  select` turns a report into a profile: the resolvers that answered
-  honestly, strategies picked greedily to cover the most (resolver, name)
-  pairs, unshaped last if it works anywhere, and as the reject list the
-  addresses with more than one kind of evidence against them: poisoned for
-  two or more unrelated names, never in a trusted answer, and failing, from
-  in-country, a TLS handshake for the name with a valid certificate. One
-  differing answer isn't enough, as CDNs and in-ISP caches answer in-country
-  with addresses in other ASes, and an address on the list is refused for
-  every name. G3b4 delivers it: lantern-cloud's per-country DNS section
-  carries the profile, and a lantern-box DNS server type wraps a `DNSClient`
-  as a `dnspool` member.
+  an answer carrying an address in the reject list or in multicast and
+  reserved space, which no honest answer carries, so the client keeps
+  listening for the real one. Every other range an injector uses is some
+  public name's somewhere (loopback for localtest.me and blocklists, 0.0.0.0
+  and private ranges for nip.io), so even Iran's 10.10.34.0/24 is in Iran's
+  measured list, not a global one, and no entry may span more than a /8 of
+  IPv4 or a /32 of IPv6. An injector that forges NXDOMAIN or an empty answer
+  isn't caught this way: an answer without addresses passes. Profiles are
+  measured, not written by hand: `glamour dns probe`, run in-country, sends
+  every test name under every strategy, and unshaped, to every candidate
+  resolver (Soar's per-country lists, passed in as data), and records every
+  response that pairs, not only the first, and when it came. Each is judged
+  against a trusted path, DoH through a proxy out of the country: honest if
+  an address matches the trusted answer's or lies in the same AS (looked up
+  over the same path, from Team Cymru's DNS), poisoned if none does.
+  `glamour dns select` turns a report into a profile: the resolvers that
+  answered honestly, strategies picked greedily to cover the most (resolver,
+  name) pairs, unshaped last if it works anywhere, and as the reject list
+  the addresses all three kinds of evidence hold against: poisoned for two
+  or more unrelated names, never in any trusted answer, and, from
+  in-country, completing no TLS handshake with a valid certificate for any
+  of those names. One differing answer isn't enough, as CDNs and in-ISP
+  caches answer in-country with addresses in other ASes, and an address on
+  the list is refused for every name. G3b4 delivers it: lantern-cloud's
+  per-country DNS section carries the profile, and a lantern-box DNS server
+  type wraps a `DNSClient` as a `dnspool` member.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
