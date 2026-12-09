@@ -3,7 +3,11 @@
 package interop
 
 import (
+	"context"
 	"net"
+	"net/netip"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,5 +68,48 @@ func TestDNSStrategiesLive(t *testing.T) {
 				t.Errorf("%s: 0x20 case didn't resolve: %s", r, got)
 			}
 		}
+	}
+}
+
+// TestDNSClientLive runs a DNSClient with every strategy against the
+// resolvers in GLAMOUR_DNS_RESOLVERS (comma-separated host:port), or
+// 8.8.8.8 and 1.1.1.1, which are for tests only: in a censored country
+// they must be assumed blocked, so run it there with that locale's
+// resolvers. It reports each resolver's answer.
+func TestDNSClientLive(t *testing.T) {
+	list := os.Getenv("GLAMOUR_DNS_RESOLVERS")
+	if list == "" {
+		list = "8.8.8.8:53,1.1.1.1:53"
+	}
+	var resolvers []netip.AddrPort
+	for _, r := range strings.Split(list, ",") {
+		a, err := netip.ParseAddrPort(strings.TrimSpace(r))
+		if err != nil {
+			t.Fatalf("GLAMOUR_DNS_RESOLVERS: %v", err)
+		}
+		resolvers = append(resolvers, a)
+	}
+	var strategies []*glamour.Program
+	for _, s := range dnsStrategies {
+		p, err := glamour.CompileJSON([]byte(`{"shaping":1,"rules":[{"on":{"unit":"dns.query","dir":"out"},"do":[`+s.steps+`]}]}`), glamour.CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		strategies = append(strategies, p)
+	}
+	for _, r := range resolvers {
+		c, err := glamour.NewDNSClient(glamour.DNSClientConfig{Resolvers: []netip.AddrPort{r}, Strategies: strategies, Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := new(dns.Msg)
+		q.SetQuestion("example.com.", dns.TypeA)
+		raw, _ := q.Pack()
+		resp, err := c.Exchange(context.Background(), raw)
+		if err != nil {
+			t.Errorf("%s: %v", r, err)
+			continue
+		}
+		t.Logf("%s: answered %v", r, glamour.DNSAnswerA(resp))
 	}
 }
