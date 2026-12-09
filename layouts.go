@@ -159,38 +159,58 @@ func (l *layer) matches(d []byte) bool {
 			}
 		}
 	}
-	return l.tailMatches(d, l.hdrLen, 0)
+	return l.tailMatches(d, l.hdrLen)
 }
 
-// tailMatches matches the tail from field i at byte at, trying each of a
-// choice's options.
-func (l *layer) tailMatches(d []byte, at, i int) bool {
-	if i == len(l.tail) {
+// tailMatches reports whether the tail can be read from byte at. A choice
+// may be read more than one way, so it tracks the set of offsets each field
+// can end at rather than backtracking: O(fields × len(d) × options), never
+// exponential in the choices, on any input.
+func (l *layer) tailMatches(d []byte, at int) bool {
+	if len(l.tail) == 0 {
 		return true
 	}
-	f := &l.tail[i]
-	match := func(b []byte) bool {
-		return at+len(b) <= len(d) && bytes.Equal(d[at:at+len(b)], b) && l.tailMatches(d, at+len(b), i+1)
+	var a, b [capWire + 1]bool
+	cur, next := a[:], b[:]
+	if len(d) > capWire {
+		cur, next = make([]bool, len(d)+1), make([]bool, len(d)+1)
 	}
-	switch f.kind {
-	case fChoice:
-		for _, o := range f.opts {
-			if match(o) {
-				return true
+	cur, next = cur[:len(d)+1], next[:len(d)+1]
+	cur[at] = true
+	for i := range l.tail {
+		f := &l.tail[i]
+		clear(next)
+		hit := false
+		step := func(from int, b []byte) {
+			if to := from + len(b); to <= len(d) && bytes.Equal(d[from:to], b) {
+				next[to], hit = true, true
 			}
 		}
-		return false
-	case fHex:
-		return match(f.hex)
+		for from, ok := range cur {
+			if !ok {
+				continue
+			}
+			switch f.kind {
+			case fChoice:
+				for _, o := range f.opts {
+					step(from, o)
+				}
+			case fHex:
+				step(from, f.hex)
+			default:
+				n := f.bits / 8
+				if from+n > len(d) || f.kind == fConst && beUint(d[from:from+n])&f.fixedMask() != f.value {
+					continue
+				}
+				next[from+n], hit = true, true
+			}
+		}
+		if !hit {
+			return false
+		}
+		cur, next = next, cur
 	}
-	n := f.bits / 8
-	if at+n > len(d) {
-		return false
-	}
-	if f.kind == fConst && beUint(d[at:at+n])&f.fixedMask() != f.value {
-		return false
-	}
-	return l.tailMatches(d, at+n, i+1)
+	return true
 }
 
 // knownBits marks in ones and zeros, over their length, the bits every

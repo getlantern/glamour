@@ -408,7 +408,11 @@ func (p *Program) compileInjection(pr *prelude, r *PreludeRule, nfields *int, ne
 			maxSize = pr.size.hi
 		}
 		for _, f := range pr.tmpl.fields {
-			if f.kind == fLength && uint64(maxSize+f.adjust) > f.mask() {
+			hold := f.mask()
+			if f.varint {
+				hold = 1<<(f.bits-2) - 1 // the top two bits give the width
+			}
+			if f.kind == fLength && uint64(maxSize+f.adjust) > hold {
 				return fmt.Errorf("content template: length field %q is too narrow for %d-byte datagrams", f.name, maxSize)
 			}
 		}
@@ -541,7 +545,7 @@ func (pr *prelude) drawSize(f *flow, next []byte) int {
 		case cInvalidInitial:
 			lo = invalidInitialHeaderLen(pr.dcid, pr.scid) + 1
 		case cTemplate:
-			lo = pr.tmpl.hdrLen
+			lo = pr.tmpl.hdrLen + pr.tmpl.tailMax // room for the longest tail
 		}
 		if n < lo || n > f.p.lim.wire {
 			n = pr.sizeFallback
@@ -652,7 +656,9 @@ func putBE(b []byte, v uint64) {
 // produced: the server's test for a prelude it should drop, not forward.
 func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 	l := pr.tmpl
-	return l.tagField >= 0 && l.matches(d) && checkTag(d, &l.fields[l.tagField], k)
+	// The tag first: it sits before any tail, and without the key a
+	// datagram fails it in O(len(d)), before any parsing.
+	return l.tagField >= 0 && len(d) >= l.hdrLen && checkTag(d, &l.fields[l.tagField], k) && l.matches(d)
 }
 
 // checkInjectsRefused proves that a framed server never passes a prelude

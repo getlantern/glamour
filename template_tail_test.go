@@ -3,8 +3,10 @@ package glamour
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 const tailKey = `"key":{"kdf":"hkdf-sha256","info":"tail"},`
@@ -165,7 +167,8 @@ func FuzzTemplateRoundTrip(f *testing.F) {
 					t.Fatal(err)
 				}
 				buf := make([]byte, capWire)
-				n := pr.generate(buf, fl, nil, 0)
+				// A next datagram of any length, for match_next sizes.
+				n := pr.generate(buf, fl, make([]byte, int(seed)*37%300), 0)
 				if n == 0 {
 					continue
 				}
@@ -185,4 +188,145 @@ func FuzzTemplateRoundTrip(f *testing.F) {
 			}
 		}
 	})
+}
+
+// A match_next size shorter than the longest tail falls back to
+// size_fallback rather than cutting the tail short (or writing past it).
+func TestTemplateTailMatchNext(t *testing.T) {
+	spec := templateSpec(`"size":"match_next","size_fallback":60,`, `{"name":"a","bytes":2,"kind":"const","value":1},{"name":"t","bytes":8,"kind":"tag"},
+		{"name":"c","kind":"choice","options":["0xaa","0xbbbb"]},{"name":"r","bytes":10,"kind":"random"},{"name":"h","kind":"hex","hex":"0x00"}`)
+	p := compileSpec(t, spec)
+	pr := p.preludes[0]
+	k, _ := p.deriveKeys(testKey)
+	for next := 0; next < 40; next++ {
+		f := keyedFlow(t, spec, byte(next))
+		buf := make([]byte, capWire)
+		n := pr.generate(buf, f, make([]byte, next), 0)
+		want := next
+		if next < pr.tmpl.hdrLen+pr.tmpl.tailMax {
+			want = 60
+		}
+		if n != want || !pr.matchTemplate(buf[:n], k) {
+			t.Fatalf("next %d: %d bytes, want %d, matches %v", next, n, want, pr.matchTemplate(buf[:n], k))
+		}
+	}
+}
+
+// A varint length holds two bits fewer than its width.
+func TestTemplateVarintWidth(t *testing.T) {
+	f := `{"name":"l","bytes":1,"kind":"length","of":"datagram","varint":true}`
+	if _, err := CompileJSON([]byte(templateSpec(`"size":63,`, f)), CompileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := CompileJSON([]byte(templateSpec(`"size":64,`, f)), CompileOptions{})
+	if err == nil || !strings.Contains(err.Error(), "too narrow") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// The server's match of a tagged template is cheap on any input: the tag is
+// checked before the tail, and the tail's choices are read as a set of
+// offsets, never by backtracking, which a run of bytes every option
+// matches would make exponential.
+func TestTemplateMatchBounded(t *testing.T) {
+	var fields []string
+	fields = append(fields, `{"name":"t","bytes":8,"kind":"tag"}`)
+	for i := range 30 {
+		fields = append(fields, fmt.Sprintf(`{"name":"c%d","kind":"choice","options":["0xaa","0xaaaa","0xaaaaaa","0xaaaaaaaa"]}`, i))
+	}
+	fields = append(fields, `{"name":"end","kind":"hex","hex":"0x01"}`)
+	p := compileSpec(t, templateSpec(`"size":200,`, strings.Join(fields, ",")))
+	pr := p.preludes[0]
+	k, _ := p.deriveKeys(testKey)
+	d := bytes.Repeat([]byte{0xaa}, 160) // no tag, and no 0x01 to end on
+	start := time.Now()
+	for range 100 {
+		if pr.matchTemplate(d, k) || pr.tmpl.matches(d) {
+			t.Fatal("matched")
+		}
+	}
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("100 matches took %v", el)
+	}
+	// And the same set of offsets still finds a reading that exists.
+	d[8+30*4] = 0x01
+	if !pr.tmpl.matches(d[:8+30*4+1]) {
+		t.Fatal("missed the reading with every choice at its longest")
+	}
+	if !pr.tmpl.matches(append(d[:8+30], 0x01)) {
+		t.Fatal("missed the reading with every choice at its shortest")
+	}
+}
+
+// naiveTail is tailMatches by backtracking, the reference it must equal.
+func naiveTail(l *layer, d []byte, at, i int) bool {
+	if i == len(l.tail) {
+		return true
+	}
+	f := &l.tail[i]
+	try := func(b []byte) bool {
+		return at+len(b) <= len(d) && bytes.Equal(d[at:at+len(b)], b) && naiveTail(l, d, at+len(b), i+1)
+	}
+	switch f.kind {
+	case fChoice:
+		for _, o := range f.opts {
+			if try(o) {
+				return true
+			}
+		}
+		return false
+	case fHex:
+		return try(f.hex)
+	}
+	n := f.bits / 8
+	if at+n > len(d) || f.kind == fConst && beUint(d[at:at+n])&f.fixedMask() != f.value {
+		return false
+	}
+	return naiveTail(l, d, at+n, i+1)
+}
+
+// tailMatches agrees with backtracking on random tails over a two-letter
+// alphabet, where choices overlap and many readings compete.
+func TestTailMatchesAgreesWithBacktracking(t *testing.T) {
+	r := newPRNG([32]byte{7})
+	pick := func(n int) int { return int(r.Uint64() % uint64(n)) }
+	str := func() string {
+		b := make([]byte, 1+pick(3))
+		for i := range b {
+			b[i] = []byte{0xaa, 0xbb}[pick(2)]
+		}
+		return fmt.Sprintf("0x%x", b)
+	}
+	for range 400 {
+		var fs []string
+		for i := range 1 + pick(5) {
+			switch pick(4) {
+			case 0:
+				fs = append(fs, fmt.Sprintf(`{"name":"c%d","kind":"choice","options":["%s","%s","%s"]}`, i, str(), str(), str()))
+			case 1:
+				fs = append(fs, fmt.Sprintf(`{"name":"h%d","kind":"hex","hex":"%s"}`, i, str()))
+			case 2:
+				fs = append(fs, fmt.Sprintf(`{"name":"r%d","bytes":%d,"kind":"random"}`, i, 1+pick(2)))
+			default:
+				fs = append(fs, fmt.Sprintf(`{"name":"k%d","bytes":1,"kind":"const","value":%d,"mask":%d}`, i, 0xaa&0xf0, 0xf0))
+			}
+		}
+		if !strings.Contains(fs[0], "choice") {
+			fs = append([]string{`{"name":"c","kind":"choice","options":["0xaa","0xaaaa"]}`}, fs...)
+		}
+		p, err := CompileJSON([]byte(templateSpec(`"size":60,`, strings.Join(fs, ","))), CompileOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := p.preludes[0].tmpl
+		for range 20 {
+			d := make([]byte, pick(16))
+			for i := range d {
+				d[i] = []byte{0xaa, 0xbb}[pick(2)]
+			}
+			if got, want := l.tailMatches(d, 0), naiveTail(l, d, 0, 0); got != want {
+				t.Fatalf("%v on %x: %v, backtracking %v", fs, d, got, want)
+			}
+		}
+	}
 }
