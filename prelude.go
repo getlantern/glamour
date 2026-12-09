@@ -656,9 +656,10 @@ func putBE(b []byte, v uint64) {
 // produced: the server's test for a prelude it should drop, not forward.
 func (pr *prelude) matchTemplate(d []byte, k *keys) bool {
 	l := pr.tmpl
-	// The tag first: it sits before any tail, and without the key a
-	// datagram fails it in O(len(d)), before any parsing.
-	return l.tagField >= 0 && len(d) >= l.hdrLen && checkTag(d, &l.fields[l.tagField], k) && l.matches(d)
+	// The prefix first, in O(fields), which rejects most junk; then the
+	// tag, which sits before any tail, so without the key a datagram never
+	// reaches the tail's scan.
+	return l.tagField >= 0 && l.prefixMatches(d) && checkTag(d, &l.fields[l.tagField], k) && l.tailMatches(d, l.hdrLen)
 }
 
 // checkInjectsRefused proves that a framed server never passes a prelude

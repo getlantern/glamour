@@ -658,6 +658,15 @@ func compileFields(fs []FieldSpec, names map[string]bool, nfields *int, tpl bool
 				}
 				f.opts = append(f.opts, b)
 			}
+			// Prefix-free, so at most one option reads at an offset and a
+			// tail parses one way (tailMatches).
+			for a, x := range f.opts {
+				for _, y := range f.opts[a+1:] {
+					if bytes.HasPrefix(x, y) || bytes.HasPrefix(y, x) {
+						return nil, fmt.Errorf("field %q: choice options must differ and none may begin another", fsp.Name)
+					}
+				}
+			}
 		case fCounter:
 			f.step = 1
 			if fsp.Step != nil {

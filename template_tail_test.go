@@ -70,6 +70,12 @@ func TestTemplateTail(t *testing.T) {
 		if l.matches(d) || pr.matchTemplate(d, f.k) {
 			t.Fatal("a changed tail still matches")
 		}
+		// Signed again, so only the tail is wrong: the server still
+		// doesn't take it for this template.
+		writeTag(d, &l.fields[l.tagField], f.k)
+		if pr.matchTemplate(d, f.k) {
+			t.Fatal("a re-signed datagram with a wrong tail matches")
+		}
 	}
 	if len(lens) != 3 {
 		t.Fatalf("lengths %v, want one per option", lens)
@@ -105,7 +111,7 @@ func TestTemplateTailErrors(t *testing.T) {
 		}
 	}
 	// A size too small for the longest tail.
-	_, err := CompileJSON([]byte(templateSpec(`"size":2,`, `{"name":"c","kind":"choice","options":["0x01","0x010203"]}`)), CompileOptions{})
+	_, err := CompileJSON([]byte(templateSpec(`"size":2,`, `{"name":"c","kind":"choice","options":["0x01","0x020304"]}`)), CompileOptions{})
 	if err == nil || !strings.Contains(err.Error(), "size: must be 3") {
 		t.Errorf("small size: %v", err)
 	}
@@ -224,37 +230,44 @@ func TestTemplateVarintWidth(t *testing.T) {
 	}
 }
 
-// The server's match of a tagged template is cheap on any input: the tag is
-// checked before the tail, and the tail's choices are read as a set of
-// offsets, never by backtracking, which a run of bytes every option
-// matches would make exponential.
+// The server's match of a tagged template is cheap on any input. A
+// choice's options are prefix-free, so a tail parses one way; options that
+// overlap, which would let a run of bytes be read many ways, don't compile.
+// And the tag is checked before the tail.
 func TestTemplateMatchBounded(t *testing.T) {
+	_, err := CompileJSON([]byte(templateSpec(`"size":40,`, `{"name":"c","kind":"choice","options":["0xaa","0xaaaa"]}`)), CompileOptions{})
+	if err == nil || !strings.Contains(err.Error(), "none may begin another") {
+		t.Fatalf("overlapping options: %v", err)
+	}
+	if _, err := CompileJSON([]byte(templateSpec(`"size":40,`, `{"name":"c","kind":"choice","options":["0xaa","0xaa"]}`)), CompileOptions{}); err == nil {
+		t.Fatal("a repeated option compiled")
+	}
 	var fields []string
 	fields = append(fields, `{"name":"t","bytes":8,"kind":"tag"}`)
 	for i := range 30 {
-		fields = append(fields, fmt.Sprintf(`{"name":"c%d","kind":"choice","options":["0xaa","0xaaaa","0xaaaaaa","0xaaaaaaaa"]}`, i))
+		fields = append(fields, fmt.Sprintf(`{"name":"c%d","kind":"choice","options":["0xaa01","0xaaaa02","0xaaaaaa03","0xaaaaaaaa04"]}`, i))
 	}
-	fields = append(fields, `{"name":"end","kind":"hex","hex":"0x01"}`)
 	p := compileSpec(t, templateSpec(`"size":200,`, strings.Join(fields, ",")))
 	pr := p.preludes[0]
 	k, _ := p.deriveKeys(testKey)
-	d := bytes.Repeat([]byte{0xaa}, 160) // no tag, and no 0x01 to end on
+	d := bytes.Repeat([]byte{0xaa}, capWire)
 	start := time.Now()
-	for range 100 {
+	for range 1000 {
 		if pr.matchTemplate(d, k) || pr.tmpl.matches(d) {
 			t.Fatal("matched")
 		}
 	}
 	if el := time.Since(start); el > time.Second {
-		t.Fatalf("100 matches took %v", el)
+		t.Fatalf("1000 matches took %v", el)
 	}
-	// And the same set of offsets still finds a reading that exists.
-	d[8+30*4] = 0x01
-	if !pr.tmpl.matches(d[:8+30*4+1]) {
-		t.Fatal("missed the reading with every choice at its longest")
+	// A real reading still parses.
+	var real []byte
+	real = append(real, make([]byte, 8)...)
+	for range 30 {
+		real = append(real, 0xaa, 0xaa, 0x02)
 	}
-	if !pr.tmpl.matches(append(d[:8+30], 0x01)) {
-		t.Fatal("missed the reading with every choice at its shortest")
+	if !pr.tmpl.matches(real) {
+		t.Fatal("missed a real reading")
 	}
 }
 
@@ -315,6 +328,9 @@ func TestTailMatchesAgreesWithBacktracking(t *testing.T) {
 			fs = append([]string{`{"name":"c","kind":"choice","options":["0xaa","0xaaaa"]}`}, fs...)
 		}
 		p, err := CompileJSON([]byte(templateSpec(`"size":60,`, strings.Join(fs, ","))), CompileOptions{})
+		if err != nil && strings.Contains(err.Error(), "none may begin another") {
+			continue // drew overlapping options
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

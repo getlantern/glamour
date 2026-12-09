@@ -2089,7 +2089,10 @@ That makes growth safe:
   - `random` runs of up to 255 bytes (a connection ID);
   - a `length` of the `rest` (the bytes after it), written as a QUIC
     variable-length integer with `varint`;
-  - `choice`: one of up to 16 byte strings, drawn per datagram.
+  - `choice`: one of up to 16 byte strings, drawn per datagram. The
+    strings are prefix-free (none begins another), so a datagram reads
+    one way, and the server, which checks the prefix, then the tag, then
+    the tail, matches one in time linear in the fields.
   A choice starts the template's variable tail: the fields after it move
   with what it drew, so only `hex`, `choice`, `random` and whole-byte
   `const` may follow, and tags, lengths and timestamps sit before it.

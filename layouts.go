@@ -69,13 +69,17 @@ var dnsHeader = []FieldSpec{
 // one of names (already encoded) and whose class is IN.
 func dnsLayout(names [][]byte, qtype uint16) []FieldSpec {
 	fs := slices.Clone(dnsHeader)
-	if len(names) == 1 {
-		fs = append(fs, FieldSpec{Name: "qname", Kind: "hex", Hex: hex.EncodeToString(names[0])})
-	} else {
-		var opts []string
-		for _, n := range names {
-			opts = append(opts, hex.EncodeToString(n))
+	// Encoded names are prefix-free, as a choice's options must be, once
+	// a name given twice is listed once.
+	var opts []string
+	for _, n := range names {
+		if o := hex.EncodeToString(n); !slices.Contains(opts, o) {
+			opts = append(opts, o)
 		}
+	}
+	if len(opts) == 1 {
+		fs = append(fs, FieldSpec{Name: "qname", Kind: "hex", Hex: opts[0]})
+	} else {
 		fs = append(fs, FieldSpec{Name: "qname", Kind: "choice", Options: opts})
 	}
 	return append(fs,
@@ -139,6 +143,11 @@ func (pr *prelude) layout() *layer {
 // value, and the tail one of each choice's options. Random, timestamp and
 // tag fields aren't checked.
 func (l *layer) matches(d []byte) bool {
+	return l.prefixMatches(d) && l.tailMatches(d, l.hdrLen)
+}
+
+// prefixMatches checks the fixed prefix alone, in O(fields).
+func (l *layer) prefixMatches(d []byte) bool {
 	if len(d) < l.hdrLen {
 		return false
 	}
@@ -159,13 +168,14 @@ func (l *layer) matches(d []byte) bool {
 			}
 		}
 	}
-	return l.tailMatches(d, l.hdrLen)
+	return true
 }
 
-// tailMatches reports whether the tail can be read from byte at. A choice
-// may be read more than one way, so it tracks the set of offsets each field
-// can end at rather than backtracking: O(fields × len(d) × options), never
-// exponential in the choices, on any input.
+// tailMatches reports whether the tail can be read from byte at. It tracks
+// the set of offsets each field can end at rather than backtracking, so it
+// is never exponential in the choices. A choice's options are prefix-free
+// (compileFields), so only one can match at an offset and the set holds at
+// most the one offset, or a few after random runs: O(fields × options).
 func (l *layer) tailMatches(d []byte, at int) bool {
 	if len(l.tail) == 0 {
 		return true
