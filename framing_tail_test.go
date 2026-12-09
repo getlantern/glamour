@@ -151,6 +151,16 @@ func TestFramingTailErrors(t *testing.T) {
 	if _, err := CompileJSON([]byte(inner), CompileOptions{}); err != nil {
 		t.Fatalf("an inner header's bytes left out of the shortest datagram: %v", err)
 	}
+	// The outermost header's payload holds the inner header too, so a
+	// payload length's least value is 2 − 2 = 0.
+	payload := `{"shaping":1,"framing":{"stages":[{"header":[{"name":"i","bytes":2,"kind":"const","value":7}]},{"header":[{"name":"l","bytes":2,"kind":"length","of":"payload","varint":true,"adjust":-2}]}]}}`
+	if _, err := CompileJSON([]byte(payload), CompileOptions{}); err != nil {
+		t.Fatalf("an inner header left out of the shortest payload: %v", err)
+	}
+	// One below that is negative.
+	if _, err := CompileJSON([]byte(strings.Replace(payload, `"adjust":-2`, `"adjust":-3`, 1)), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "shortest datagram") {
+		t.Fatalf("a negative payload length: %v", err)
+	}
 	// With options of one length, replies are fine.
 	ok := `{"shaping":1,"key":{"kdf":"hkdf-sha256","info":"e"},"framing":{"stages":[{"header":[
 	  {"name":"type","bytes":1,"kind":"message"},{"name":"t","bytes":8,"kind":"tag"},{"name":"c","kind":"choice","options":["0x01","0x02"]}],
