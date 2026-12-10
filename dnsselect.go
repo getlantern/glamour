@@ -24,8 +24,10 @@ type DNSSelectOptions struct {
 //   - resolvers that gave an honest answer for some name, the ones that
 //     did for the most names first;
 //   - strategies that answered honestly somewhere, ranked by the
-//     (resolver, name) pairs they answered honestly, unshaped last; any
-//     whose wrong answer a client would take anywhere is left out;
+//     (resolver, name) pairs they answered honestly less those where an
+//     error or truncated answer ends the lookup, unshaped last; any whose
+//     wrong answer a client would take at two or more pairs of the kept
+//     resolvers is left out;
 //   - as the reject list, the addresses all three kinds of evidence hold
 //     against: poisoned for two or more names, in no trusted answer, and
 //     presenting no valid certificate for any of those names over TLS
@@ -73,87 +75,122 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		return nil, errors.New("glamour: dns select: the timeout is longer than the probe listened (its wait)")
 	}
 	tms := timeout.Milliseconds()
-	// Each cell as the client would end it (replay). A strategy whose
-	// wrong answer the client would take anywhere is left out: taking it
-	// ends a lookup wrongly, wherever the strategy runs.
-	honest, forgeryProne := map[key]bool{}, map[int]bool{}
+	// Each cell as the client would end it (replay).
+	honest, wrong, ending := map[key]bool{}, map[key]bool{}, map[key]bool{}
 	for _, res := range r.Results {
 		if !inRange(res) {
 			continue
 		}
+		k := key{res.Resolver, res.Strategy, res.Name}
 		switch replay(res, rejected, tms) {
 		case replayHonest:
-			honest[key{res.Resolver, res.Strategy, res.Name}] = true
+			honest[k] = true
 		case replayWrong:
-			forgeryProne[res.Strategy] = true
-		}
-	}
-	for k := range honest {
-		if forgeryProne[k.si] {
-			delete(honest, k)
+			wrong[k] = true
+		case replayError, replayTruncated:
+			ending[k] = true
 		}
 	}
 	// Resolvers: by names answered honestly, then honest cells, then order.
-	type rscore struct{ ri, names, cells int }
-	var rs []rscore
-	for ri := range r.Resolvers {
-		s := rscore{ri: ri}
-		for ni := range r.Names {
-			any := false
-			for si := range r.Strategies {
-				if honest[key{ri, si, ni}] {
-					any = true
-					s.cells++
+	rankResolvers := func() []int {
+		type rscore struct{ ri, names, cells int }
+		var rs []rscore
+		for ri := range r.Resolvers {
+			s := rscore{ri: ri}
+			for ni := range r.Names {
+				any := false
+				for si := range r.Strategies {
+					if honest[key{ri, si, ni}] {
+						any = true
+						s.cells++
+					}
+				}
+				if any {
+					s.names++
 				}
 			}
-			if any {
-				s.names++
+			if s.names > 0 {
+				rs = append(rs, s)
 			}
 		}
-		if s.names > 0 {
-			rs = append(rs, s)
+		sort.SliceStable(rs, func(a, b int) bool {
+			if rs[a].names != rs[b].names {
+				return rs[a].names > rs[b].names
+			}
+			return rs[a].cells > rs[b].cells
+		})
+		if len(rs) > o.MaxResolvers {
+			rs = rs[:o.MaxResolvers]
+		}
+		var out []int
+		for _, s := range rs {
+			out = append(out, s.ri)
+		}
+		return out
+	}
+	// A strategy whose wrong answer a client would take, at two or more
+	// (resolver, name) pairs of the resolvers kept, is left out: taking
+	// one ends a lookup wrongly. One alone may be misjudged (an in-ISP
+	// cache's honest answer from another AS), and a resolver the profile
+	// drops, such as one that lies to every query, isn't asked.
+	kept := map[int]bool{}
+	for _, ri := range rankResolvers() {
+		kept[ri] = true
+	}
+	wrongs := map[int]int{}
+	for k := range wrong {
+		if kept[k.ri] {
+			wrongs[k.si]++
 		}
 	}
+	for k := range honest {
+		if wrongs[k.si] >= 2 {
+			delete(honest, k)
+		}
+	}
+	rs := rankResolvers()
 	if len(rs) == 0 {
 		return nil, errors.New("glamour: dns select: no resolver answered honestly")
 	}
-	sort.SliceStable(rs, func(a, b int) bool {
-		if rs[a].names != rs[b].names {
-			return rs[a].names > rs[b].names
-		}
-		return rs[a].cells > rs[b].cells
-	})
-	if len(rs) > o.MaxResolvers {
-		rs = rs[:o.MaxResolvers]
-	}
 	p := &DNSProfile{Country: r.Country, TimeoutMS: int(tms)}
-	for _, s := range rs {
-		p.Resolvers = append(p.Resolvers, r.Resolvers[s.ri])
+	for _, ri := range rs {
+		p.Resolvers = append(p.Resolvers, r.Resolvers[ri])
 	}
 	// Strategies: ranked by the (resolver, name) pairs they answer
-	// honestly at the kept resolvers, most first, unshaped last. Errors
-	// only cost the client time, and it learns at runtime which answer
-	// where, so the order isn't tuned to its give-up rules.
-	type sscore struct{ si, n int }
+	// honestly at the kept resolvers less those where they end the lookup
+	// there instead (an error rcode or a truncated answer, which ends it
+	// at once from a strategy the client holds as recent, as two errors
+	// do), then by honest pairs; unshaped last. Otherwise the order isn't
+	// tuned to the client's give-up rules: it learns at runtime which
+	// strategies answer where, keeping those first.
+	type sscore struct{ si, n, e int }
 	var shaped, unshaped []sscore
 	for si, raw := range r.Strategies {
-		n := 0
-		for _, s := range rs {
+		x := sscore{si: si}
+		for _, ri := range rs {
 			for ni := range r.Names {
-				if honest[key{s.ri, si, ni}] {
-					n++
+				switch k := (key{ri, si, ni}); {
+				case honest[k]:
+					x.n++
+				case ending[k]:
+					x.e++
 				}
 			}
 		}
 		switch {
-		case n == 0:
+		case x.n == 0:
 		case string(raw) == "null":
-			unshaped = append(unshaped, sscore{si, n})
+			unshaped = append(unshaped, x)
 		default:
-			shaped = append(shaped, sscore{si, n})
+			shaped = append(shaped, x)
 		}
 	}
-	sort.SliceStable(shaped, func(a, b int) bool { return shaped[a].n > shaped[b].n })
+	sort.SliceStable(shaped, func(a, b int) bool {
+		if d := (shaped[a].n - shaped[a].e) - (shaped[b].n - shaped[b].e); d != 0 {
+			return d > 0
+		}
+		return shaped[a].n > shaped[b].n
+	})
 	for _, x := range shaped {
 		p.Strategies = append(p.Strategies, r.Strategies[x.si])
 	}
@@ -168,7 +205,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 }
 
 const (
-	replayNone      = iota // silence, or only answers the client refuses: it moves on
+	replayNone      = iota // silence or refused answers (it moves on), or an unverified or unjudged answer it takes: neither credited nor proved wrong
 	replayHonest           // the client takes an honest answer
 	replayWrong            // the client takes one judged wrong: a forged NXDOMAIN, an unrejected forgery
 	replayError            // an error rcode, its grace run out: the next strategy
