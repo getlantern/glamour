@@ -174,7 +174,7 @@ func TestProbeDNSConfig(t *testing.T) {
 
 func TestProbeJudge(t *testing.T) {
 	tr := &fakeTrusted{
-		asns:    map[string][]uint32{"192.0.2.1": {64500}, "198.51.100.7": {64500}, "198.51.100.8": {64500}, "203.0.113.9": {64999}, "203.0.113.50": {64999}},
+		asns:    map[string][]uint32{"192.0.2.1": {64500}, "198.51.100.7": {64500}, "198.51.100.8": {64500}, "203.0.113.9": {64999}, "203.0.113.50": {64999}, "203.0.113.61": {64999}},
 		asnFail: map[string]bool{"203.0.113.77": true},
 	}
 	tlsAnswers := map[string]DNSTLSResult{"203.0.113.50": DNSTLSValid, "198.51.100.8": DNSTLSInvalid}
@@ -207,9 +207,10 @@ func TestProbeJudge(t *testing.T) {
 		{answer(3), nx, "honest"},
 		{answer(0), nx, "empty"}, // no data, for a name that doesn't exist
 		{answer(0, "192.0.2.1"), nx, "poisoned"},
-		{answer(3, "192.0.2.1"), has, "empty"},      // an NXDOMAIN carrying the trusted address: a stub reads not-found
-		{answer(3, "192.0.2.1"), nx, "honest"},      // NXDOMAIN where the name doesn't exist, addresses aside
-		{answer(3, "203.0.113.9"), has, "poisoned"}, // a forged NXDOMAIN carrying an injector's address
+		{answer(3, "192.0.2.1"), has, "empty"},       // an NXDOMAIN carrying the trusted address: a stub reads not-found
+		{answer(3, "192.0.2.1"), nx, "honest"},       // NXDOMAIN where the name doesn't exist, addresses aside
+		{answer(3, "203.0.113.61"), has, "poisoned"}, // a forged NXDOMAIN carrying an injector's address
+		{answer(3, "203.0.113.62"), nx, "honest"},    // NXDOMAIN for no name, its address still evidence
 		{answer(2), has, "error"},
 		{answer(0, "192.0.2.1"), nil, "unjudged"},
 		{tc, has, "unjudged"},
@@ -218,7 +219,7 @@ func TestProbeJudge(t *testing.T) {
 			t.Errorf("%v (rcode %d): got %s, want %s", DNSAnswerAddrs(c.msg), c.msg[3]&0x0f, got.Verdict, c.want)
 		}
 	}
-	for _, a := range []string{"198.51.100.8", "203.0.113.9", "192.0.2.1"} {
+	for _, a := range []string{"198.51.100.8", "203.0.113.9", "192.0.2.1", "203.0.113.61", "203.0.113.62"} {
 		if !j.poisoned[netip.MustParseAddr(a)]["a.example"] {
 			t.Errorf("%s not recorded as poisoned: %v", a, j.poisoned)
 		}

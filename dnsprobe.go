@@ -146,8 +146,8 @@ type DNSProbeResponse struct {
 	//     the trusted answer has none (an honest DNS64 AAAA answer reads
 	//     so too, but no TLS check runs for it, so it is never rejected);
 	//   - empty: no addresses where the trusted answer has some, or a
-	//     different rcode, or an NXDOMAIN carrying addresses, not forged,
-	//     for a name that exists;
+	//     different rcode, or an NXDOMAIN carrying addresses not shown
+	//     forged (honest or unverified) for a name that exists;
 	//   - error: an error rcode;
 	//   - unjudged: no trusted answer, or truncated.
 	Verdict string `json:"verdict"`
@@ -537,7 +537,10 @@ func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, na
 			pr.Verdict = probeVerdictHonest
 		}
 	case pr.Rcode != 0 && pr.Rcode == t.Rcode && len(t.Addrs) == 0:
-		pr.Verdict = probeVerdictHonest // NXDOMAIN where the name doesn't exist, addresses aside
+		// NXDOMAIN where the name doesn't exist: honest to a stub, but any
+		// address it carries is forged, so evidence.
+		pr.Verdict = probeVerdictHonest
+		j.recordPoisoned(addrs, name)
 	default:
 		pr.Verdict = j.judgeAddrs(ctx, addrs, t, name)
 		if pr.Rcode != 0 && pr.Verdict != probeVerdictPoisoned {
@@ -546,17 +549,22 @@ func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, na
 			pr.Verdict = probeVerdictEmpty
 		}
 		if pr.Verdict == probeVerdictPoisoned {
-			j.mu.Lock()
-			for _, a := range addrs {
-				if j.poisoned[a] == nil {
-					j.poisoned[a] = map[string]bool{}
-				}
-				j.poisoned[a][name] = true
-			}
-			j.mu.Unlock()
+			j.recordPoisoned(addrs, name)
 		}
 	}
 	return pr
+}
+
+// recordPoisoned notes addrs as poisoned answers for name.
+func (j *probeJudge) recordPoisoned(addrs []netip.Addr, name string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, a := range addrs {
+		if j.poisoned[a] == nil {
+			j.poisoned[a] = map[string]bool{}
+		}
+		j.poisoned[a][name] = true
+	}
 }
 
 // judgeAddrs judges an answer's addresses for name: honest if one is the
