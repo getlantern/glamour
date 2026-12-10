@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -459,6 +460,9 @@ func (c *DNSClient) attempt(ctx context.Context, ri int, addr netip.AddrPort, sh
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
+			if actx.Err() == nil && (errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH)) {
+				continue // an ICMP error a censor can forge: the real answer may follow
+			}
 			if truncated != nil {
 				return truncated, outTruncated, 0, nil
 			}

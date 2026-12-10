@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"sort"
 	"strings"
@@ -707,9 +708,18 @@ func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Co
 				return DNSTLSUnknown
 			}
 		}
+		// A handshake that verified is the evidence, whatever the HTTP
+		// exchange after it does (a server may close or stall on HEAD).
+		verified := false
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) { verified = verified || err == nil },
+		}))
 		res, err := (&http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
 		if err == nil {
 			res.Body.Close()
+			return DNSTLSValid
+		}
+		if verified {
 			return DNSTLSValid
 		}
 		var verr *tls.CertificateVerificationError

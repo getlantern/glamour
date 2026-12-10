@@ -1,6 +1,7 @@
 package glamour
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -56,6 +57,22 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		reject = append(reject, netip.PrefixFrom(a, a.BitLen()).String())
 	}
 	type key struct{ ri, si, ni int }
+	// Strategies that are the same spec (compacted JSON, so two nulls
+	// too) share their evidence, under the first's index, and appear once.
+	canon := make([]int, len(r.Strategies))
+	firstOf := map[string]int{}
+	for si, raw := range r.Strategies {
+		var b bytes.Buffer
+		id := string(raw)
+		if json.Compact(&b, raw) == nil {
+			id = b.String()
+		}
+		if f, ok := firstOf[id]; ok {
+			canon[si] = f
+		} else {
+			firstOf[id], canon[si] = si, si
+		}
+	}
 	inRange := func(res DNSProbeResult) bool {
 		return res.Resolver >= 0 && res.Resolver < len(r.Resolvers) &&
 			res.Strategy >= 0 && res.Strategy < len(r.Strategies) && res.Name >= 0 && res.Name < len(r.Names)
@@ -80,7 +97,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		if !inRange(res) {
 			continue
 		}
-		k := key{res.Resolver, res.Strategy, res.Name}
+		k := key{res.Resolver, canon[res.Strategy], res.Name}
 		switch replay(res, rejected, tms) {
 		case replayHonest:
 			honest[k] = true
@@ -188,12 +205,29 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 			break
 		}
 		if pass > len(r.Strategies) {
-			// Not settling: drop every strategy any pass dropped, and stop.
+			// Not settling: from the union of every pass's drops, only add,
+			// rechecking the resolvers each drop promotes, until none is
+			// added; drops only grow, so this ends.
 			dropped = union
-			honest = map[key]bool{}
-			for k := range all {
-				if !dropped[k.si] {
-					honest[k] = true
+			for {
+				honest = map[key]bool{}
+				for k := range all {
+					if !dropped[k.si] {
+						honest[k] = true
+					}
+				}
+				kept := map[int]bool{}
+				for _, ri := range rankResolvers() {
+					kept[ri] = true
+				}
+				added := false
+				for k := range wrong {
+					if kept[k.ri] && !liar[k.ri] && !dropped[k.si] {
+						dropped[k.si], added = true, true
+					}
+				}
+				if !added {
+					break
 				}
 			}
 			break
@@ -221,6 +255,9 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	type sscore struct{ si, n, e int }
 	var shaped, unshaped []sscore
 	for si, raw := range r.Strategies {
+		if canon[si] != si {
+			continue // a duplicate: its evidence is under the first
+		}
 		x := sscore{si: si}
 		for _, ri := range rs {
 			for ni := range r.Names {
@@ -288,6 +325,7 @@ func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int
 	// within the grace.
 	sure := errorGrace.Milliseconds()
 	graceFrom, sawError, held := int64(-1), false, false
+loop:
 	for _, pr := range res.Responses {
 		if pr.AfterMS >= timeout {
 			break
@@ -313,6 +351,9 @@ func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int
 			return replayWrong
 		case probeVerdictHonest:
 		default:
+			if graceFrom >= 0 && pr.AfterMS-graceFrom >= sure {
+				break loop // maybe past the grace: the held outcome stands
+			}
 			return replayNone // taken, but unverified or unjudged: not credited, not proved wrong
 		}
 		if graceFrom < 0 || pr.AfterMS-graceFrom < sure {

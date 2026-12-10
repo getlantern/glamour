@@ -115,6 +115,9 @@ func (d *DoHResolver) ASNs(ctx context.Context, a netip.Addr) ([]uint32, error) 
 		// "13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11", the first field
 		// listing every origin AS.
 		first, _, _ := strings.Cut(txt, "|")
+		if strings.TrimSpace(first) == "" {
+			return nil, fmt.Errorf("glamour: doh: AS of %s: an empty origin", a)
+		}
 		for _, f := range strings.Fields(first) {
 			n, err := strconv.ParseUint(f, 10, 32)
 			if err != nil {
