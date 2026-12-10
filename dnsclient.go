@@ -57,6 +57,9 @@ type DNSClientConfig struct {
 	Seed *[32]byte
 }
 
+// defaultDNSTimeout is an attempt's timeout when the config gives none.
+const defaultDNSTimeout = 2 * time.Second
+
 const (
 	// recentFor is how long an answer keeps a strategy, or a resolver, in
 	// its place, and how long one that failed without answering goes last.
@@ -105,7 +108,7 @@ func NewDNSClient(cfg DNSClientConfig) (*DNSClient, error) {
 		return nil, errors.New("glamour: dns client: no resolvers")
 	}
 	if cfg.Timeout <= 0 {
-		cfg.Timeout = 2 * time.Second
+		cfg.Timeout = defaultDNSTimeout
 	}
 	c := &DNSClient{cfg: cfg, strats: cfg.Strategies}
 	if len(c.strats) == 0 {

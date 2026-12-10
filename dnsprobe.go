@@ -506,6 +506,7 @@ func (j *probeJudge) trustedFor(ctx context.Context, ans DNSTrustedAnswer) *prob
 }
 
 func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, name string) DNSProbeResponse {
+	name = strings.ToLower(strings.TrimSuffix(name, ".")) // one name however spelt, for evidence and checks alike
 	pr := DNSProbeResponse{AfterMS: r.after.Milliseconds(), Rcode: dnsRcode(r.msg), TC: r.msg[2]&0x02 != 0}
 	addrs := DNSAnswerAddrs(r.msg)
 	for i, a := range addrs {
@@ -530,7 +531,7 @@ func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, na
 				if j.poisoned[a] == nil {
 					j.poisoned[a] = map[string]bool{}
 				}
-				j.poisoned[a][strings.ToLower(strings.TrimSuffix(name, "."))] = true // one name, however spelt
+				j.poisoned[a][name] = true
 			}
 			j.mu.Unlock()
 		}

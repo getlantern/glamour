@@ -43,7 +43,7 @@ func (d *DoHResolver) Exchange(ctx context.Context, name string, qtype uint16) (
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	c := http.Client{}
+	c := *http.DefaultClient // its transport, as the application set it up
 	if d.Client != nil {
 		c = *d.Client
 	}
@@ -82,6 +82,9 @@ func (d *DoHResolver) Lookup(ctx context.Context, name string, qtype uint16) (DN
 	if rcode != 0 && rcode != 3 {
 		return DNSTrustedAnswer{}, fmt.Errorf("glamour: doh: %s: rcode %d", name, rcode)
 	}
+	if _, err := dnsAnswerTXT(resp); err != nil { // every advertised record decodes
+		return DNSTrustedAnswer{}, fmt.Errorf("glamour: doh: %s: %w", name, err)
+	}
 	return DNSTrustedAnswer{Rcode: rcode, Addrs: DNSAnswerAddrs(resp)}, nil
 }
 
@@ -113,9 +116,11 @@ func (d *DoHResolver) ASNs(ctx context.Context, a netip.Addr) ([]uint32, error) 
 		// listing every origin AS.
 		first, _, _ := strings.Cut(txt, "|")
 		for _, f := range strings.Fields(first) {
-			if n, err := strconv.ParseUint(f, 10, 32); err == nil {
-				out = append(out, uint32(n))
+			n, err := strconv.ParseUint(f, 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("glamour: doh: AS of %s: %q", a, f)
 			}
+			out = append(out, uint32(n))
 		}
 	}
 	return out, nil
@@ -143,7 +148,8 @@ func cymruName(a netip.Addr) string {
 var errDNSMalformed = errors.New("glamour: doh: a malformed response")
 
 // dnsAnswerTXT returns the TXT answers of a response, each one's strings
-// joined, or an error if the response can't be walked whole.
+// joined, or an error if its question and answer records can't all be
+// decoded.
 func dnsAnswerTXT(resp []byte) ([]string, error) {
 	if len(resp) < dnsHeaderLen {
 		return nil, errDNSMalformed

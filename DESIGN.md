@@ -2368,41 +2368,43 @@ the stack builds the content, a pluggable backend applies the rules.
   came, for the whole wait (ended early only by the trusted answer's own
   address, as the GFW's injection pool holds real platforms' addresses),
   judging them after. Each is judged against a trusted path, DoH through a
-  proxy out of the country (HTTPS only, no redirect followed, a truncated or
-  failed answer no evidence). An answer is honest if an address is the
-  trusted answer's, or in its /24 (/48), or serves the name: a TLS handshake
-  for it, run through the same proxy so the censor can't make a real server
-  look dead, presents a valid certificate. Each address is checked once a
-  probe for each name; the CLI runs no check without `--proxy`, and
-  `DNSTLSCheck` with no transport follows the environment's proxy, which may
-  be none; it gives no answer through an HTTPS proxy (whose own certificate
-  it would check against the name) or a transport that skips verification.
-  It is poisoned if that handshake completes with a certificate that isn't,
-  or every address lies outside the trusted answer's ASes (from Team Cymru's
-  DNS over the same path); one in those ASes but otherwise unconfirmed is
-  only unverified, as forgeries come from big platforms' and CDNs' ASes too.
-  A TLS check that doesn't complete, or an AS lookup that fails, is no
-  evidence either way. A probe cut short returns its report marked
-  incomplete. `glamour dns select` turns a complete report into a profile:
-  the resolvers that answered honestly as a client would see it, each
-  query's responses replayed in order: an answer carrying a rejected address
-  is refused and listened past, after an error rcode or a truncated answer
-  only for the client's grace (two of the resolver's round trips and 300 ms,
-  at most 500 ms, all 500 before it has one), and the first other answer,
-  honest or not, is the one it takes, strategies picked greedily to cover
-  the most (resolver, name) pairs (none credited at a resolver for a name
-  past two earlier picks that drew an error rcode there, or one whose wrong
-  answer the client takes, as it gets no further), then every other shape
-  that answered honestly somewhere as fallbacks, should the censor learn one
-  (the client tries them all within its budget), unshaped last if it works
-  anywhere, and as the reject list the addresses all three kinds of evidence
-  hold against: poisoned for two or more names, never in any trusted answer,
-  and a completed TLS check showing no valid certificate for any of those
-  names. One differing answer isn't enough, as CDNs and in-ISP caches answer
-  in-country with addresses in other ASes, and an address on the list is
-  refused for every name. G3b4 delivers it: lantern-cloud's per-country DNS
-  section carries the profile, and a lantern-box DNS server type wraps a
-  `DNSClient` as a `dnspool` member.
+  proxy out of the country (HTTPS only, no redirect followed, a truncated,
+  failed or undecodable answer no evidence). An answer is honest if an
+  address is the trusted answer's, or in its /24 (/48), or serves the name:
+  a TLS handshake for it, run through the same proxy so the censor can't
+  make a real server look dead, presents a valid certificate. Each address
+  is checked once a probe for each name; the CLI runs no check without
+  `--proxy`, and `DNSTLSCheck` with no transport follows the environment's
+  proxy, which may be none; it gives no answer through an HTTPS proxy (whose
+  own certificate it would check against the name) or a transport that skips
+  verification. It is poisoned if that handshake completes with a
+  certificate that isn't, or every address lies outside the trusted answer's
+  ASes (from Team Cymru's DNS over the same path); one in those ASes but
+  otherwise unconfirmed is only unverified, as forgeries come from big
+  platforms' and CDNs' ASes too. A TLS check that doesn't complete, or an AS
+  lookup that fails, is no evidence either way. A probe cut short returns
+  its report marked incomplete. `glamour dns select` turns a complete report
+  into a profile: the resolvers that answered honestly as a client would see
+  it, each query's responses replayed in order: an answer carrying a
+  rejected address is refused and listened past, after an error rcode
+  (truncated or not) or a truncated answer, which it holds, only for the
+  client's grace (two of the resolver's round trips and 300 ms, its round
+  trip learnt from an answer it takes, or 500 ms before it has one) and its
+  2 s attempt, a held truncated answer outranking an error, and the first
+  other answer, honest or not, is the one it takes, strategies picked
+  greedily to cover the most (resolver, name) pairs (none credited at a
+  resolver for a name past two earlier picks that drew an error rcode there,
+  or one whose wrong answer the client takes, as it gets no further), then
+  every other shape that answered honestly somewhere as fallbacks, should
+  the censor learn one (the client tries them all within its budget),
+  unshaped last if it works anywhere, and as the reject list the addresses
+  all three kinds of evidence hold against: poisoned for two or more names,
+  never in any trusted answer, and a completed TLS check showing no valid
+  certificate for any of those names. One differing answer isn't enough, as
+  CDNs and in-ISP caches answer in-country with addresses in other ASes, and
+  an address on the list is refused for every name. G3b4 delivers it:
+  lantern-cloud's per-country DNS section carries the profile, and a
+  lantern-box DNS server type wraps a `DNSClient` as a `dnspool` member.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape
