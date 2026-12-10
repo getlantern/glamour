@@ -768,74 +768,6 @@ func TestProbeJudgeTLSNameSpelling(t *testing.T) {
 	}
 }
 
-// A pick whose wrong answer the client takes ends the lookup at that
-// resolver: a later pick's honest answer there covers nothing.
-func TestSelectWrongEnds(t *testing.T) {
-	r := &DNSProbeReport{
-		Resolvers:  []string{"192.0.2.10:53"},
-		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
-		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
-	}
-	h := func(si, ni int) DNSProbeResult {
-		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
-	}
-	nx := DNSProbeResult{Strategy: 0, Name: 2, Verdict: "empty", Responses: []DNSProbeResponse{{Verdict: "empty", Rcode: 3}}}
-	// case: a and b, then a forged NXDOMAIN for c; pad 2: c, which case's
-	// NXDOMAIN keeps the client from; pad 8: a and b, a fallback ahead of
-	// pad 2 (two honest cells to one).
-	r.Results = []DNSProbeResult{h(0, 0), h(0, 1), nx, h(1, 2), h(2, 0), h(2, 1)}
-	p, err := SelectDNSProfile(r, DNSSelectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	for _, s := range p.Strategies {
-		got = append(got, string(s))
-	}
-	if want := []string{dnsSpec(caseQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}; strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("got %v", got)
-	}
-}
-
-// After two picks draw an error rcode at a resolver for a name, the client
-// gives up on it, so a later pick's honest answer there covers nothing.
-func TestSelectErrorSwitches(t *testing.T) {
-	r := &DNSProbeReport{
-		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
-		Strategies: rawSpecs(t, caseQ, multiQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
-		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
-	}
-	h := func(ri, si, ni int) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
-	}
-	e := func(ri, si, ni int) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}}
-	}
-	r.Results = []DNSProbeResult{
-		// case: honest at 1 for a, b, c (picked first, 3); error at 0 for a.
-		h(1, 0, 0), h(1, 0, 1), h(1, 0, 2), e(0, 0, 0),
-		// multiQ: honest at 0 for b, c (picked second, 2); error at 0 for a.
-		h(0, 1, 1), h(0, 1, 2), e(0, 1, 0),
-		// pad 2: honest at 0 for a, but two errors there came first.
-		h(0, 2, 0),
-		// pad 8: honest only where case already covers, twice.
-		h(1, 3, 0), h(1, 3, 1),
-	}
-	p, err := SelectDNSProfile(r, DNSSelectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// pad 2 covers nothing, so it is only a fallback, after pad 8 (two
-	// honest cells to its one); without the cap it would be picked third.
-	var got []string
-	for _, s := range p.Strategies {
-		got = append(got, string(s))
-	}
-	if want := []string{dnsSpec(caseQ), dnsSpec(multiQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}; strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("got %v", got)
-	}
-}
-
 // A transport that skips verification, or an HTTPS proxy, gives no answer.
 func TestDNSTLSCheckRefuses(t *testing.T) {
 	ctx, lo := context.Background(), netip.MustParseAddr("127.0.0.1")
@@ -939,14 +871,14 @@ func TestReplay(t *testing.T) {
 		{"honest at errorGrace's edge", []DNSProbeResponse{errAt(10), honestAt(10 + 300)}, replayError},
 		{"honest later: maybe past the grace", []DNSProbeResponse{errAt(10), honestAt(450)}, replayError},
 		{"honest after a truncated answer, within", []DNSProbeResponse{{Verdict: "unjudged", TC: true, AfterMS: 10}, honestAt(200)}, replayHonest},
-		{"honest after a truncated answer, later", []DNSProbeResponse{{Verdict: "unjudged", TC: true, AfterMS: 10}, honestAt(400)}, replayNone},
+		{"honest after a truncated answer, later", []DNSProbeResponse{{Verdict: "unjudged", TC: true, AfterMS: 10}, honestAt(400)}, replayTruncated},
 		{"a forgery late in the attempt: maybe taken", []DNSProbeResponse{errAt(10), {Verdict: "poisoned", Addrs: []string{"203.0.113.2"}, AfterMS: 1900}}, replayWrong},
 		{"error only", []DNSProbeResponse{{Verdict: "error", Rcode: 2}}, replayError},
 		{"SERVFAIL with TC is an error", []DNSProbeResponse{{Verdict: "error", Rcode: 2, TC: true}}, replayError},
-		{"a held truncated answer outranks an error", []DNSProbeResponse{{Verdict: "unjudged", TC: true}, {Verdict: "error", Rcode: 2, AfterMS: 50}}, replayNone},
-		{"a truncated answer within the grace outranks the error", []DNSProbeResponse{errAt(10), {Verdict: "unjudged", TC: true, AfterMS: 200}}, replayNone},
+		{"a held truncated answer outranks an error", []DNSProbeResponse{{Verdict: "unjudged", TC: true}, {Verdict: "error", Rcode: 2, AfterMS: 50}}, replayTruncated},
+		{"a truncated answer within the grace outranks the error", []DNSProbeResponse{errAt(10), {Verdict: "unjudged", TC: true, AfterMS: 200}}, replayTruncated},
 		{"a truncated answer maybe past the grace doesn't", []DNSProbeResponse{errAt(10), {Verdict: "unjudged", TC: true, AfterMS: 400}}, replayError},
-		{"truncated only", []DNSProbeResponse{{Verdict: "unjudged", TC: true}}, replayNone},
+		{"truncated only", []DNSProbeResponse{{Verdict: "unjudged", TC: true}}, replayTruncated},
 		{"past the attempt", []DNSProbeResponse{{Verdict: "honest", AfterMS: 2000}}, replayNone},
 		{"silent", nil, replayNone},
 	} {
@@ -1029,22 +961,22 @@ func TestProbeDNSTimesTheDial(t *testing.T) {
 	}
 }
 
-// An error from a strategy that answered at the resolver ends it for that
-// name in a warm client, which holds that strategy as recent there: a
-// later pick's honest answer isn't reached.
-func TestSelectWarmErrorEnds(t *testing.T) {
+// endsCase builds a report where case answers a, b and d and gives c the
+// given cell, pad 2 answers c, and pad 8 answers a and b: if case's cell
+// ends (resolver, c), pad 2 covers nothing and falls behind pad 8 as a
+// fallback; if not, pad 2 is picked for c.
+func endsCase(t *testing.T, c DNSProbeResult, extra ...DNSProbeResult) []string {
+	t.Helper()
 	r := &DNSProbeReport{
 		Resolvers:  []string{"192.0.2.10:53"},
 		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
-		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}},
 	}
 	h := func(si, ni int) DNSProbeResult {
 		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
 	}
-	e := DNSProbeResult{Strategy: 0, Name: 2, Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}}
-	// case: a and b, an error for c; pad 2: c, unreachable after case's
-	// error once case is warm; pad 8: a and b, a fallback ahead of pad 2.
-	r.Results = []DNSProbeResult{h(0, 0), h(0, 1), e, h(1, 2), h(2, 0), h(2, 1)}
+	c.Strategy, c.Name = 0, 2
+	r.Results = append([]DNSProbeResult{h(0, 0), h(0, 1), h(0, 3), c, h(1, 2), h(2, 0), h(2, 1)}, extra...)
 	p, err := SelectDNSProfile(r, DNSSelectOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1053,7 +985,110 @@ func TestSelectWarmErrorEnds(t *testing.T) {
 	for _, s := range p.Strategies {
 		got = append(got, string(s))
 	}
-	if want := []string{dnsSpec(caseQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}; strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("got %v", got)
+	return got
+}
+
+// A pick ends a (resolver, name) for later picks with a wrong answer the
+// client takes, or, being recent there (it answered for other names),
+// with an error rcode or a truncated answer.
+func TestSelectEnds(t *testing.T) {
+	ended := strings.Join([]string{dnsSpec(caseQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}, "|")
+	for name, c := range map[string]DNSProbeResult{
+		"a forged NXDOMAIN":        {Verdict: "empty", Responses: []DNSProbeResponse{{Verdict: "empty", Rcode: 3}}},
+		"an error, warm":           {Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}},
+		"a truncated answer, warm": {Verdict: "unjudged", Responses: []DNSProbeResponse{{Verdict: "unjudged", TC: true}}},
+	} {
+		if got := strings.Join(endsCase(t, c), "|"); got != ended {
+			t.Errorf("%s: got %v", name, got)
+		}
+	}
+}
+
+// The pick is the one covering most pairs net of those it ends: a shape
+// answering a and b but erroring on c and d (warm, so ending them) goes
+// after one answering c and d.
+func TestSelectNetGain(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}},
+	}
+	h := func(si, ni int) DNSProbeResult {
+		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	e := func(si, ni int) DNSProbeResult {
+		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}}
+	}
+	// case: a, b, errors c, d; pad 2: a, b; pad 8: c, d.
+	r.Results = []DNSProbeResult{h(0, 0), h(0, 1), e(0, 2), e(0, 3), h(1, 0), h(1, 1), h(2, 2), h(2, 3)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(p.Strategies[0]); got == dnsSpec(caseQ) {
+		t.Errorf("picked case first, ending c and d: %s", p.Strategies)
+	}
+}
+
+// strategyOrder is a profile's strategies as strings.
+func strategyOrder(p *DNSProfile) string {
+	var got []string
+	for _, s := range p.Strategies {
+		got = append(got, string(s))
+	}
+	return strings.Join(got, "|")
+}
+
+// A strategy is recent at a resolver once the client took any answer from
+// it there, a forgery too, so one error then ends the pair.
+func TestSelectWarmFromWrong(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
+		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"}, {Name: "f"}},
+	}
+	h := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	// case: honest at 1 for a, b, d, f (picked first, 4 less the 2 it
+	// ends at 0, against pad 8's 2); at 0 a forgery for e and an error for
+	// c, warm there only through the forgery. pad 2: c at 0. pad 8: a and
+	// b at 1, the fallback order's witness.
+	r.Results = []DNSProbeResult{h(1, 0, 0), h(1, 0, 1), h(1, 0, 3), h(1, 0, 5),
+		{Resolver: 0, Strategy: 0, Name: 4, Verdict: "poisoned", Responses: []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.9"}}}},
+		{Resolver: 0, Strategy: 0, Name: 2, Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}},
+		h(0, 1, 2), h(1, 2, 0), h(1, 2, 1)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Join([]string{dnsSpec(caseQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}, "|"); strategyOrder(p) != want {
+		t.Errorf("got %v", strategyOrder(p))
+	}
+}
+
+// A pick cold at a resolver (no answer taken there) ends a pair only at
+// the second error rcode there.
+func TestSelectErrorSwitches(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
+		Strategies: rawSpecs(t, caseQ, multiQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"}},
+	}
+	h := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	e := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}}
+	}
+	// case and multiQ: errors for a at 0, where they answer nothing;
+	// honest at 1 (b, c and d, e). pad 2: a at 0. pad 8: b and c at 1.
+	r.Results = []DNSProbeResult{e(0, 0, 0), h(1, 0, 1), h(1, 0, 2), e(0, 1, 0), h(1, 1, 3), h(1, 1, 4), h(0, 2, 0), h(1, 3, 1), h(1, 3, 2)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Join([]string{dnsSpec(caseQ), dnsSpec(multiQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}, "|"); strategyOrder(p) != want {
+		t.Errorf("got %v", strategyOrder(p))
 	}
 }

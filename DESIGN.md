@@ -2400,11 +2400,13 @@ the stack builds the content, a pluggable backend applies the rules.
   the dial. So select neither credits what a client might not reach nor
   misses a forgery it might take. The profile holds the resolvers that
   answered honestly so, strategies picked greedily to cover the most
-  (resolver, name) pairs (none credited at a resolver for a name past two
-  earlier picks that drew an error rcode there, or one such pick that
-  answered at the resolver for another name (a warm client holds it as
-  recent there, so its error is the name's), or one whose wrong answer the
-  client takes, as it gets no further), then every other shape that answered
+  (resolver, name) pairs (each pick the one covering most pairs net of those
+  it ends: a pair ends, for later picks, at a wrong answer the client takes,
+  at an error rcode or truncated answer from a strategy the client took any
+  answer from at that resolver, as a warm client holds it as recent there
+  and takes the error as the name's, or at the second error rcode there; a
+  warm client that has demoted a pick tries it later than the profile's
+  order, which select can't see), then every other shape that answered
   honestly somewhere as fallbacks, should the censor learn one (the client
   tries them all within its budget), unshaped last if it works anywhere, and
   as the reject list the addresses all three kinds of evidence hold against:

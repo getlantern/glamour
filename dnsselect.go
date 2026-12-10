@@ -35,8 +35,10 @@ type DNSSelectOptions struct {
 //
 // A (resolver, strategy, name) counts as answered honestly only if a
 // client with that reject list gets the honest answer (replay); one whose
-// wrong answer it would take ends the lookup at that resolver, as two
-// error rcodes do. It refuses an incomplete report.
+// wrong answer it would take ends the lookup at that resolver, as does an
+// error rcode or truncated answer from a strategy that answered there (a
+// warm client's recent one), or two error rcodes. It refuses an
+// incomplete report.
 func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error) {
 	if r.Incomplete {
 		return nil, errors.New("glamour: dns select: the probe was cut short; probe again")
@@ -79,7 +81,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	tms := timeout.Milliseconds()
 	// Each cell as the client would end it (replay): honest, a wrong
 	// answer it may take, an error rcode, or nothing.
-	honest, errored, wrong := map[key]bool{}, map[key]bool{}, map[key]bool{}
+	honest, errored, wrong, truncated := map[key]bool{}, map[key]bool{}, map[key]bool{}, map[key]bool{}
 	for _, res := range r.Results {
 		if !inRange(res) {
 			continue
@@ -92,6 +94,8 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 			wrong[k] = true
 		case replayError:
 			errored[k] = true
+		case replayTruncated:
+			truncated[k] = true
 		}
 	}
 	// Resolvers: by names answered honestly, then honest cells, then order.
@@ -135,18 +139,42 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	// pairs, shaped first.
 	covered := map[[2]int]bool{}
 	used := map[int]bool{}
-	// errs counts, per (resolver, name), the picks that drew an error
-	// rcode there: after errorSwitches of them the client gives up on the
-	// resolver for that name, so later picks don't cover it; nor do they
-	// after a pick whose wrong answer the client takes (ended).
+	// A warm client holds a strategy as recent at a resolver once it has
+	// taken any answer from it there, honest or wrong (answeredAt). Then,
+	// per (resolver, name), a pick ends the lookup there (ended): with a
+	// wrong answer the client takes; with an error rcode or a truncated
+	// answer from a strategy recent there, which the client takes as the
+	// name's; or with the errorSwitches-th error rcode (errs). Later picks
+	// don't cover an ended pair. A warm client that has demoted a pick
+	// (failed lately, not answered lately) tries it later than the
+	// profile's order, which select can't see.
 	errs := map[[2]int]int{}
-	answeredAt := map[[2]int]bool{} // (resolver, strategy): honest there for some name
+	answeredAt := map[[2]int]bool{}
 	for k := range honest {
+		answeredAt[[2]int{k.ri, k.si}] = true
+	}
+	for k := range wrong {
 		answeredAt[[2]int{k.ri, k.si}] = true
 	}
 	ended := map[[2]int]bool{}
 	reached := func(ri, si, ni int) bool {
 		return honest[key{ri, si, ni}] && errs[[2]int{ri, ni}] < errorSwitches && !ended[[2]int{ri, ni}]
+	}
+	// ends reports whether pick si ends the uncovered pair (ri, ni)
+	// without covering it.
+	ends := func(ri, si, ni int) bool {
+		k, pair := key{ri, si, ni}, [2]int{ri, ni}
+		switch {
+		case reached(ri, si, ni):
+			return false
+		case wrong[k]:
+			return true
+		case (errored[k] || truncated[k]) && answeredAt[[2]int{ri, si}]:
+			return true
+		case errored[k]:
+			return errs[pair]+1 >= errorSwitches
+		}
+		return false
 	}
 	unshapedAt := map[int]bool{}
 	for si, raw := range r.Strategies {
@@ -155,21 +183,29 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		}
 	}
 	for {
-		best, gain := -1, 0
+		// The pick covering the most pairs net of those it ends, which a
+		// later pick might have covered.
+		best, bestScore := -1, 0
 		for si := range r.Strategies {
 			if used[si] || unshapedAt[si] {
 				continue
 			}
-			g := 0
+			gain, lost := 0, 0
 			for _, s := range rs {
 				for ni := range r.Names {
-					if !covered[[2]int{s.ri, ni}] && reached(s.ri, si, ni) {
-						g++
+					pair := [2]int{s.ri, ni}
+					if covered[pair] || ended[pair] {
+						continue
+					}
+					if reached(s.ri, si, ni) {
+						gain++
+					} else if ends(s.ri, si, ni) {
+						lost++
 					}
 				}
 			}
-			if g > gain {
-				best, gain = si, g
+			if gain > 0 && (best < 0 || gain-lost > bestScore) {
+				best, bestScore = si, gain-lost
 			}
 		}
 		if best < 0 {
@@ -184,12 +220,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 				case covered[pair] || ended[pair]:
 				case reached(s.ri, best, ni):
 					covered[pair] = true
-				case wrong[key{s.ri, best, ni}]:
-					ended[pair] = true
-				case errored[key{s.ri, best, ni}] && answeredAt[[2]int{s.ri, best}]:
-					// An error from a strategy that answered at the resolver,
-					// which a warm client holds as recent there, is the
-					// name's: the client gives up on the resolver at once.
+				case ends(s.ri, best, ni):
 					ended[pair] = true
 				case errored[key{s.ri, best, ni}]:
 					errs[pair]++
@@ -247,6 +278,7 @@ const (
 	replayHonest        // the client takes an honest answer
 	replayWrong         // the client takes a wrong one: a forged NXDOMAIN, an unrejected forgery
 	replayError         // an error rcode, its grace run out: the next strategy
+	replayTruncated     // only a held truncated answer: a warm client returns it, a cold one moves on
 )
 
 // replay is how a client with the reject list ends res, its responses in
@@ -298,7 +330,10 @@ func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int
 		}
 		break // maybe past the grace: not surely reached
 	}
-	if sawError && !held {
+	if held {
+		return replayTruncated
+	}
+	if sawError {
 		return replayError
 	}
 	return replayNone
