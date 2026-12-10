@@ -127,24 +127,27 @@ type DNSProbeResult struct {
 
 // DNSProbeResponse is one response that paired with a query.
 type DNSProbeResponse struct {
+	// AfterMS is when it came, timed from before the dial, as a client's
+	// attempt is.
 	AfterMS int64    `json:"after_ms"`
 	Rcode   int      `json:"rcode"`
 	TC      bool     `json:"tc,omitempty"`
 	Addrs   []string `json:"addrs,omitempty"`
 	// Verdict:
-	//   - honest: an address the trusted answer has, or in the same /24
-	//     (/48) as one, or with a certificate valid for the name; or no
-	//     addresses with the trusted answer's rcode and none either;
+	//   - honest: a NOERROR answer with an address the trusted answer
+	//     has, or in the same /24 (/48) as one, or with a certificate
+	//     valid for the name; or the trusted answer's rcode where it has
+	//     no addresses (an NXDOMAIN's addresses aside);
 	//   - unverified: only in one of the trusted answer's ASes, which a
 	//     forgery can be too (a CDN's, a big platform's), with no
 	//     certificate check to settle it;
-	//   - poisoned: an invalid certificate, or every address outside the
-	//     trusted answer's ASes, or addresses where the trusted answer has
-	//     none (an honest DNS64 AAAA answer reads so too, but no TLS
-	//     check runs for it, so it is never rejected);
+	//   - poisoned: addresses (under NOERROR or NXDOMAIN) with an invalid
+	//     certificate, or all outside the trusted answer's ASes, or where
+	//     the trusted answer has none (an honest DNS64 AAAA answer reads
+	//     so too, but no TLS check runs for it, so it is never rejected);
 	//   - empty: no addresses where the trusted answer has some, or a
-	//     different rcode, or an NXDOMAIN carrying addresses for a name
-	//     that exists;
+	//     different rcode, or an NXDOMAIN carrying addresses, not forged,
+	//     for a name that exists;
 	//   - error: an error rcode;
 	//   - unjudged: no trusted answer, or truncated.
 	Verdict string `json:"verdict"`
@@ -533,15 +536,15 @@ func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, na
 		if len(t.Addrs) == 0 && pr.Rcode == t.Rcode {
 			pr.Verdict = probeVerdictHonest
 		}
-	case pr.Rcode != 0:
-		// An NXDOMAIN carrying addresses: a stub reads the rcode, so it
-		// doesn't get them; honest only where the name doesn't exist.
-		pr.Verdict = probeVerdictEmpty
-		if pr.Rcode == t.Rcode && len(t.Addrs) == 0 {
-			pr.Verdict = probeVerdictHonest
-		}
+	case pr.Rcode != 0 && pr.Rcode == t.Rcode && len(t.Addrs) == 0:
+		pr.Verdict = probeVerdictHonest // NXDOMAIN where the name doesn't exist, addresses aside
 	default:
 		pr.Verdict = j.judgeAddrs(ctx, addrs, t, name)
+		if pr.Rcode != 0 && pr.Verdict != probeVerdictPoisoned {
+			// An NXDOMAIN carrying addresses that aren't forged: a stub
+			// reads the rcode, so it doesn't get them.
+			pr.Verdict = probeVerdictEmpty
+		}
 		if pr.Verdict == probeVerdictPoisoned {
 			j.mu.Lock()
 			for _, a := range addrs {

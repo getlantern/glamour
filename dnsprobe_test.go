@@ -207,8 +207,9 @@ func TestProbeJudge(t *testing.T) {
 		{answer(3), nx, "honest"},
 		{answer(0), nx, "empty"}, // no data, for a name that doesn't exist
 		{answer(0, "192.0.2.1"), nx, "poisoned"},
-		{answer(3, "192.0.2.1"), has, "empty"}, // an NXDOMAIN carrying the trusted address: a stub reads not-found
-		{answer(3, "192.0.2.1"), nx, "honest"}, // NXDOMAIN where the name doesn't exist, addresses aside
+		{answer(3, "192.0.2.1"), has, "empty"},      // an NXDOMAIN carrying the trusted address: a stub reads not-found
+		{answer(3, "192.0.2.1"), nx, "honest"},      // NXDOMAIN where the name doesn't exist, addresses aside
+		{answer(3, "203.0.113.9"), has, "poisoned"}, // a forged NXDOMAIN carrying an injector's address
 		{answer(2), has, "error"},
 		{answer(0, "192.0.2.1"), nil, "unjudged"},
 		{tc, has, "unjudged"},

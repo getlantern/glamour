@@ -244,15 +244,17 @@ const (
 // the order they came, within timeout (ms). It refuses an answer carrying
 // a rejected address (DNSAccept's any-address rule) and listens on; an
 // error rcode, truncated or not, or a truncated NOERROR or NXDOMAIN
-// answer, which it holds, starts its grace, a held truncated answer
-// outranking an error. The grace depends on the client's smoothed round
-// trip, which select can't know, so replay uses its bounds: never under
-// errorGrace, never past the attempt. An honest answer after the grace
-// starts counts only within errorGrace, where the client surely still
-// listens; one later may not be reached, so it reads as the error. A
-// wrong answer counts as taken anywhere in the attempt, as the client may
-// still be listening. So select never credits what a client might not
-// reach, nor misses a forgery it might take.
+// answer, which it holds, starts its grace; a held truncated answer
+// outranks an error only if it came before the error or within errorGrace
+// of the grace's start, where the client surely listens. The grace
+// depends on the client's smoothed round trip, which select can't know,
+// so replay uses its bounds: never under errorGrace, never past the
+// attempt. An honest answer after the grace starts counts only within
+// errorGrace, where the client surely still listens; one later may not be
+// reached, so it reads as the error. A wrong answer counts as taken
+// anywhere in the attempt, as the client may still be listening. So
+// select never credits what a client might not reach, nor misses a
+// forgery it might take.
 func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int {
 	// Times are whole milliseconds, floored: an answer recorded d ms after
 	// the error came under d+1 ms after it, so d < errorGrace is surely
