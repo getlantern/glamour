@@ -391,21 +391,26 @@ type probeTrusted struct {
 	asnsOK  bool // every address's ASes were looked up
 }
 
-// exact reports whether resp carries one of the trusted answer's own
-// addresses: the only early stop, as an injected answer can be near one
-// or serve the name too (the GFW's pool holds real platforms' addresses).
+// exact reports whether every address resp carries, at least one, is
+// one of the trusted answer's own: the only early stop, as an injected
+// answer can be near one or serve the name too (the GFW's pool holds real
+// platforms' addresses), and a client refuses a mixed answer whose other
+// address is rejected, listening on for a later one.
 func (t *probeTrusted) exact(resp []byte) bool {
 	if t == nil || resp[2]&0x02 != 0 || dnsRcode(resp) != 0 {
 		return false // a truncated or error answer is judged unusable: listen on
 	}
-	for _, a := range DNSAnswerAddrs(resp) {
+	addrs := DNSAnswerAddrs(resp)
+	for _, a := range addrs {
+		ok := false
 		for _, b := range t.Addrs {
-			if a.Unmap() == b.Unmap() {
-				return true
-			}
+			ok = ok || a.Unmap() == b.Unmap()
+		}
+		if !ok {
+			return false
 		}
 	}
-	return false
+	return len(addrs) > 0
 }
 
 // probeJudge judges responses against the trusted path, caching AS

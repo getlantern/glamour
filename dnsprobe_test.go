@@ -970,3 +970,28 @@ func TestSelectGrace(t *testing.T) {
 		t.Errorf("strategies\n got %v\nwant %v", got, want)
 	}
 }
+
+// Only an answer wholly of the trusted answer's addresses ends the
+// listening: a mixed one may be refused by the client, which listens on.
+func TestProbeTrustedExact(t *testing.T) {
+	tr := &probeTrusted{DNSTrustedAnswer: DNSTrustedAnswer{Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}}}
+	for _, c := range []struct {
+		msg  []byte
+		want bool
+	}{
+		{answer(0, "192.0.2.1"), true},
+		{answer(0, "192.0.2.2", "192.0.2.1"), true},
+		{answer(0, "::ffff:192.0.2.1"), true},
+		{answer(0, "192.0.2.1", "203.0.113.9"), false},
+		{answer(0, "192.0.2.5"), false},
+		{answer(0), false},
+		{answer(3), false},
+	} {
+		if got := tr.exact(c.msg); got != c.want {
+			t.Errorf("%v: got %v", DNSAnswerAddrs(c.msg), got)
+		}
+	}
+	if (*probeTrusted)(nil).exact(answer(0, "192.0.2.1")) {
+		t.Error("no trusted answer, yet exact")
+	}
+}
