@@ -350,7 +350,7 @@ func probeOnce(ctx context.Context, cfg DNSProbeConfig, p *Program, r netip.Addr
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
-			if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
+			if wctx.Err() == nil && (errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH)) {
 				continue // an ICMP error a censor can forge: the real answer may follow
 			}
 			return out, nil // the wait is over
@@ -392,8 +392,8 @@ type probeTrusted struct {
 // addresses: the only early stop, as an injected answer can be near one
 // or serve the name too (the GFW's pool holds real platforms' addresses).
 func (t *probeTrusted) exact(resp []byte) bool {
-	if t == nil {
-		return false
+	if t == nil || resp[2]&0x02 != 0 || dnsRcode(resp) != 0 {
+		return false // a truncated or error answer is judged unusable: listen on
 	}
 	for _, a := range DNSAnswerAddrs(resp) {
 		for _, b := range t.Addrs {
@@ -530,7 +530,7 @@ func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, na
 				if j.poisoned[a] == nil {
 					j.poisoned[a] = map[string]bool{}
 				}
-				j.poisoned[a][name] = true
+				j.poisoned[a][strings.ToLower(strings.TrimSuffix(name, "."))] = true // one name, however spelt
 			}
 			j.mu.Unlock()
 		}
@@ -633,8 +633,9 @@ var tlsCheckPort uint16 = 443
 // addr for name, over a copy of client's transport, so through its proxy
 // (give it the trusted path's), within timeout. A nil client or
 // transport means http.DefaultTransport, the environment's proxy
-// included; a transport that isn't an *http.Transport gives
-// DNSTLSUnknown, never a direct check. A response, whatever its status,
+// included; a transport that isn't an *http.Transport, skips
+// verification, or goes through an HTTPS proxy (whose own certificate it
+// would check against name) gives DNSTLSUnknown, never a direct check. A response, whatever its status,
 // is DNSTLSValid; a certificate that doesn't verify for name is
 // DNSTLSInvalid; anything else, DNSTLSUnknown.
 func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Context, addr netip.Addr, name string) DNSTLSResult {
@@ -648,6 +649,9 @@ func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Co
 		base, ok := rt.(*http.Transport)
 		if !ok {
 			return DNSTLSUnknown // can't take its proxy, and won't go direct
+		}
+		if base.TLSClientConfig != nil && base.TLSClientConfig.InsecureSkipVerify {
+			return DNSTLSUnknown // it would verify nothing
 		}
 		tr := base.Clone()
 		if tr.TLSClientConfig != nil {
@@ -663,6 +667,13 @@ func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Co
 			return DNSTLSUnknown
 		}
 		req.Host = name
+		if tr.Proxy != nil {
+			// Through an HTTPS proxy the transport would verify the proxy's
+			// certificate against name too, failing before reaching addr.
+			if u, err := tr.Proxy(req); err != nil || u != nil && strings.EqualFold(u.Scheme, "https") {
+				return DNSTLSUnknown
+			}
+		}
 		res, err := (&http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
 		if err == nil {
 			res.Body.Close()

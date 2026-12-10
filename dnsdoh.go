@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DoHResolver is a DNSTrusted over DNS-over-HTTPS (RFC 8484). Give it a
@@ -22,8 +23,15 @@ type DoHResolver struct {
 	Client *http.Client // nil means http.DefaultClient
 }
 
-// Exchange sends a query for name and returns the response.
+// dohTimeout bounds an exchange when neither ctx nor the client does.
+const dohTimeout = 15 * time.Second
+
+// Exchange sends a query for name and returns the response: whole (TC
+// clear), over HTTPS, with no redirect followed.
 func (d *DoHResolver) Exchange(ctx context.Context, name string, qtype uint16) ([]byte, error) {
+	if !strings.HasPrefix(strings.ToLower(d.URL), "https://") {
+		return nil, errors.New("glamour: doh: the URL must be https")
+	}
 	q, err := newDNSQuery(name, qtype)
 	if err != nil {
 		return nil, err
@@ -35,9 +43,13 @@ func (d *DoHResolver) Exchange(ctx context.Context, name string, qtype uint16) (
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	c := d.Client
-	if c == nil {
-		c = http.DefaultClient
+	c := http.Client{}
+	if d.Client != nil {
+		c = *d.Client
+	}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if _, ok := ctx.Deadline(); !ok && c.Timeout == 0 {
+		c.Timeout = dohTimeout
 	}
 	res, err := c.Do(req)
 	if err != nil {
@@ -53,6 +65,9 @@ func (d *DoHResolver) Exchange(ctx context.Context, name string, qtype uint16) (
 	}
 	if !DNSResponseMatches(q, resp) {
 		return nil, errors.New("glamour: doh: the response doesn't answer the query")
+	}
+	if resp[2]&0x02 != 0 {
+		return nil, errors.New("glamour: doh: the response is truncated")
 	}
 	return resp, nil
 }
@@ -70,14 +85,30 @@ func (d *DoHResolver) Lookup(ctx context.Context, name string, qtype uint16) (DN
 	return DNSTrustedAnswer{Rcode: rcode, Addrs: DNSAnswerAddrs(resp)}, nil
 }
 
-// ASNs returns the ASes that originate a, from Team Cymru's DNS.
+// ASNs returns the ASes that originate a, from Team Cymru's DNS: none for
+// an address it has no route for (NXDOMAIN), an error if the lookup
+// failed.
 func (d *DoHResolver) ASNs(ctx context.Context, a netip.Addr) ([]uint32, error) {
+	if !a.IsValid() {
+		return nil, errors.New("glamour: doh: no address")
+	}
 	resp, err := d.Exchange(ctx, cymruName(a), 16)
 	if err != nil {
 		return nil, err
 	}
+	switch rcode := dnsRcode(resp); rcode {
+	case 0:
+	case 3:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("glamour: doh: AS of %s: rcode %d", a, rcode)
+	}
+	txts, err := dnsAnswerTXT(resp)
+	if err != nil {
+		return nil, err
+	}
 	var out []uint32
-	for _, txt := range dnsAnswerTXT(resp) {
+	for _, txt := range txts {
 		// "13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11", the first field
 		// listing every origin AS.
 		first, _, _ := strings.Cut(txt, "|")
@@ -108,18 +139,21 @@ func cymruName(a netip.Addr) string {
 	return strings.Join(labels, ".") + ".origin6.asn.cymru.com"
 }
 
+// errDNSMalformed is a response dnsAnswerTXT can't walk.
+var errDNSMalformed = errors.New("glamour: doh: a malformed response")
+
 // dnsAnswerTXT returns the TXT answers of a response, each one's strings
-// joined.
-func dnsAnswerTXT(resp []byte) []string {
+// joined, or an error if the response can't be walked whole.
+func dnsAnswerTXT(resp []byte) ([]string, error) {
 	if len(resp) < dnsHeaderLen {
-		return nil
+		return nil, errDNSMalformed
 	}
 	qd, an := int(binary.BigEndian.Uint16(resp[4:])), int(binary.BigEndian.Uint16(resp[6:]))
 	off := dnsHeaderLen
 	for range qd {
 		_, next, ok := readDNSName(resp, off)
 		if !ok || next+4 > len(resp) {
-			return nil
+			return nil, errDNSMalformed
 		}
 		off = next + 4
 	}
@@ -127,19 +161,19 @@ func dnsAnswerTXT(resp []byte) []string {
 	for range an {
 		_, next, ok := readDNSName(resp, off)
 		if !ok || next+10 > len(resp) {
-			return out
+			return nil, errDNSMalformed
 		}
 		typ := binary.BigEndian.Uint16(resp[next:])
 		rd, n := next+10, int(binary.BigEndian.Uint16(resp[next+8:]))
 		if rd+n > len(resp) {
-			return out
+			return nil, errDNSMalformed
 		}
 		if typ == 16 {
 			var sb strings.Builder
 			for at := rd; at < rd+n; {
 				l := int(resp[at])
 				if at+1+l > rd+n {
-					break
+					return nil, errDNSMalformed
 				}
 				sb.Write(resp[at+1 : at+1+l])
 				at += 1 + l
@@ -148,5 +182,5 @@ func dnsAnswerTXT(resp []byte) []string {
 		}
 		off = rd + n
 	}
-	return out
+	return out, nil
 }

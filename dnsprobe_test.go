@@ -2,6 +2,7 @@ package glamour
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -271,7 +274,7 @@ func TestSelectDNSProfile(t *testing.T) {
 		},
 	}
 	h := func(ri, si, ni int) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest"}
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
 	}
 	r.Results = []DNSProbeResult{
 		// Resolver 1 answers every name: pad for a and b, multiQ for c.
@@ -320,7 +323,7 @@ func TestSelectDNSProfile(t *testing.T) {
 // TXT for addresses.
 func dohServer(t *testing.T, a map[string]string, txt map[string]string) *httptest.Server {
 	t.Helper()
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/dns-message" {
 			http.Error(w, "bad request", 400)
 			return
@@ -331,11 +334,24 @@ func dohServer(t *testing.T, a map[string]string, txt map[string]string) *httpte
 			return
 		}
 		name := dnsQueryName(q)
+		if r.URL.Path == "/elsewhere" {
+			name = "a.example"
+		}
 		resp := append([]byte(nil), q...)
 		resp[2], resp[3] = 0x81, 0x80
 		switch {
 		case name == "broken.example":
 			resp[0] = 1 // not the query's ID
+		case name == "redirect.example":
+			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect) // keeps the POST: followed, it would answer
+			return
+		case name == "tc.example":
+			resp[2] |= 0x02
+		case name == "2.2.0.192.origin.asn.cymru.com":
+			resp[3] = 0x82 // SERVFAIL
+		case name == "3.2.0.192.origin.asn.cymru.com":
+			resp[7] = 1 // a TXT whose string runs past its record
+			resp = append(resp, 0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 3, 9, '6', '4')
 		case a[name] != "":
 			resp[7] = 1
 			ip := netip.MustParseAddr(a[name]).As4()
@@ -394,12 +410,25 @@ func TestDoHResolver(t *testing.T) {
 	if err != nil || len(asns) != 2 || asns[0] != 64500 || asns[1] != 64501 {
 		t.Fatalf("asns %v %v", asns, err)
 	}
-	if asns, err := d.ASNs(ctx, netip.MustParseAddr("192.0.2.2")); err != nil || len(asns) != 0 {
-		t.Fatalf("no AS: %v %v", asns, err)
+	if asns, err := d.ASNs(ctx, netip.MustParseAddr("192.0.2.9")); err != nil || len(asns) != 0 {
+		t.Fatalf("no route (NXDOMAIN): %v %v", asns, err)
 	}
-	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no", 503) }))
+	for _, a := range []netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3"), {}} {
+		if asns, err := d.ASNs(ctx, a); err == nil {
+			t.Errorf("%v: a failed AS lookup read as %v", a, asns)
+		}
+	}
+	for _, n := range []string{"redirect.example", "tc.example"} {
+		if _, err := d.Lookup(ctx, n, 1); err == nil {
+			t.Errorf("%s: no error", n)
+		}
+	}
+	if _, err := (&DoHResolver{URL: "http://dns.example/dns-query"}).Lookup(ctx, "a.example", 1); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Errorf("plain http: %v", err)
+	}
+	down := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no", 503) }))
 	defer down.Close()
-	if _, err := (&DoHResolver{URL: down.URL}).Lookup(ctx, "a.example", 1); err == nil || !strings.Contains(err.Error(), "503") {
+	if _, err := (&DoHResolver{URL: down.URL, Client: down.Client()}).Lookup(ctx, "a.example", 1); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Errorf("an HTTP error: %v", err)
 	}
 }
@@ -500,7 +529,7 @@ func TestSelectInjected(t *testing.T) {
 		inj(1, DNSProbeResponse{Verdict: "poisoned", Addrs: []string{"203.0.113.2"}}), // not rejected
 		inj(2, DNSProbeResponse{Verdict: "empty", Rcode: 3}),                          // a forged NXDOMAIN
 		inj(3, DNSProbeResponse{Verdict: "error", Rcode: 5}),                          // an error: listened past
-		{Resolver: 0, Strategy: 1, Name: 1, Verdict: "honest"},
+		{Resolver: 0, Strategy: 1, Name: 1, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}},
 	}
 	p, err := SelectDNSProfile(r, DNSSelectOptions{})
 	if err != nil {
@@ -603,25 +632,85 @@ func TestProbeDNSSlowChecks(t *testing.T) {
 	}
 }
 
-// Only the trusted answer's own address ends the listening early: one
-// merely near it (an injector's can be) doesn't.
+// countingConn counts reads.
+type countingConn struct {
+	net.Conn
+	reads *atomic.Int32
+}
+
+func (c countingConn) Read(b []byte) (int, error) {
+	c.reads.Add(1)
+	return c.Conn.Read(b)
+}
+
+// Only the trusted answer's own address, in a whole NOERROR answer, ends
+// the listening early: one merely near it (an injector's can be), or in a
+// truncated answer, doesn't.
 func TestProbeDNSStopsOnExact(t *testing.T) {
-	f := newFakeResolver(t) // answers 192.0.2.1
-	run := func(trusted string) time.Duration {
-		start := time.Now()
+	run := func(mode, trusted string) int32 {
+		f := newFakeResolver(t, mode)
+		var reads atomic.Int32
 		if _, err := ProbeDNS(context.Background(), DNSProbeConfig{
 			Resolvers: []netip.AddrPort{f.addr()}, Strategies: rawSpecs(t, ""), Names: []string{"a.example"},
-			Trusted: &fakeTrusted{names: map[string][]string{"a.example": {trusted}}}, Wait: 400 * time.Millisecond,
+			Trusted: &fakeTrusted{names: map[string][]string{"a.example": {trusted}}}, Wait: 300 * time.Millisecond,
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				c, err := d.DialContext(ctx, network, addr)
+				return countingConn{c, &reads}, err
+			},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		return time.Since(start)
+		return reads.Load()
 	}
-	if el := run("192.0.2.1"); el > 200*time.Millisecond {
-		t.Errorf("the exact answer didn't end the wait: %v", el)
+	if n := run("", "192.0.2.1"); n != 1 {
+		t.Errorf("the exact answer didn't end the reading: %d reads", n)
 	}
-	if el := run("192.0.2.5"); el < 400*time.Millisecond {
-		t.Errorf("a near answer ended the wait: %v", el)
+	if n := run("", "192.0.2.5"); n < 2 {
+		t.Errorf("a near answer ended the reading: %d reads", n)
+	}
+	if n := run("tc", "192.0.2.1"); n < 2 {
+		t.Errorf("a truncated answer ended the reading: %d reads", n)
+	}
+}
+
+// refusedForever is a conn that only ever fails as an ICMP error does.
+type refusedForever struct{ net.Conn }
+
+func (refusedForever) Read([]byte) (int, error) { return 0, syscall.ECONNREFUSED }
+
+// ICMP errors are read past only while the wait lasts.
+func TestProbeDNSRefusedForever(t *testing.T) {
+	f := newFakeResolver(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ProbeDNS(context.Background(), DNSProbeConfig{
+			Resolvers: []netip.AddrPort{f.addr()}, Strategies: rawSpecs(t, ""), Names: []string{"a.example"},
+			Trusted: &fakeTrusted{}, Wait: 100 * time.Millisecond,
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				c, err := d.DialContext(ctx, network, addr)
+				return refusedForever{c}, err
+			},
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("still reading past the wait")
+	}
+}
+
+// One name, however spelt, is one name of evidence.
+func TestProbeJudgeNameSpelling(t *testing.T) {
+	j := newProbeJudge(&fakeTrusted{asns: map[string][]uint32{"192.0.2.1": {64500}, "203.0.113.9": {64999}}}, nil)
+	has := j.trustedFor(context.Background(), DNSTrustedAnswer{Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}})
+	for _, n := range []string{"a.example", "A.Example.", "a.example."} {
+		j.judge(context.Background(), probeResp{msg: answer(0, "203.0.113.9")}, has, n)
+	}
+	if got := j.poisoned[netip.MustParseAddr("203.0.113.9")]; len(got) != 1 {
+		t.Fatalf("%v", got)
 	}
 }
 
@@ -642,15 +731,16 @@ func TestDNSTLSCheckOtherTransport(t *testing.T) {
 
 // After an error rcode or a truncated answer the client listens only for
 // its grace: firstGrace cold, two round trips and errorGrace warm, the
-// shorter, or errorGrace with no round trip measured.
+// shorter. Each case is its own strategy, so whether it was reached shows
+// in the profile's strategies.
 func TestSelectGrace(t *testing.T) {
 	r := &DNSProbeReport{
 		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53", "192.0.2.12:53", "192.0.2.13:53"},
-		Strategies: rawSpecs(t, ""),
+		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`, `{"pad":{"trail":4}}`, `{"pad":{"trail":6}}`, caseQ),
 		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
 	}
-	cell := func(ri int, first DNSProbeResponse, at int64) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Verdict: "honest", Injected: true,
+	cell := func(ri, si int, first DNSProbeResponse, at int64) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Verdict: "honest", Injected: true,
 			Responses: []DNSProbeResponse{first, {Verdict: "honest", AfterMS: at}}}
 	}
 	clean := func(ri int, at int64) DNSProbeResult {
@@ -659,21 +749,76 @@ func TestSelectGrace(t *testing.T) {
 	refused := DNSProbeResponse{Verdict: "error", Rcode: 5, AfterMS: 10}
 	tc := DNSProbeResponse{Verdict: "unjudged", TC: true, Addrs: []string{"203.0.113.9"}, AfterMS: 10}
 	r.Results = []DNSProbeResult{
-		clean(0, 50), cell(0, refused, 400), // rtt 50: grace 400, reached
-		cell(1, refused, 400),               // no rtt: grace 300, not reached
-		cell(2, tc, 300),                    // within 300
-		clean(3, 10), cell(3, refused, 400), // rtt 10: grace 320, not reached
+		clean(0, 50), cell(0, 1, refused, 400), // rtt 50: grace 400, reached
+		cell(1, 2, refused, 450),               // no rtt: cold, grace 500, reached
+		cell(2, 3, tc, 600),                    // cold, past 500: not reached
+		clean(3, 10), cell(3, 4, refused, 400), // rtt 10: grace 320, not reached
 	}
 	p, err := SelectDNSProfile(r, DNSSelectOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(p.Resolvers, " ") != "192.0.2.10:53 192.0.2.12:53 192.0.2.13:53" {
-		t.Errorf("resolvers %v", p.Resolvers)
+	var got []string
+	for _, s := range p.Strategies {
+		got = append(got, string(s))
 	}
-	// Name a: reached at .10 and .12 only; .13 has b alone.
-	if p, _ := SelectDNSProfile(r, DNSSelectOptions{MaxResolvers: 1}); p.Resolvers[0] != "192.0.2.10:53" {
-		t.Errorf("first %v", p.Resolvers)
+	if want := []string{dnsSpec(`{"pad":{"trail":2}}`), dnsSpec(`{"pad":{"trail":4}}`), "null"}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("strategies\n got %v\nwant %v", got, want)
+	}
+}
+
+// replay ends a cell as the client would.
+func TestReplay(t *testing.T) {
+	rej := map[netip.Addr]bool{netip.MustParseAddr("203.0.113.1"): true}
+	honest := DNSProbeResponse{Verdict: "honest", Addrs: []string{"192.0.2.1"}, AfterMS: 100}
+	for _, c := range []struct {
+		name  string
+		resps []DNSProbeResponse
+		want  int
+	}{
+		{"clean", []DNSProbeResponse{honest}, replayHonest},
+		{"rejected first", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.1"}}, honest}, replayHonest},
+		{"mixed first, one rejected", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.2", "203.0.113.1"}}, honest}, replayHonest},
+		{"unrejected first", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.2"}}, honest}, replayWrong},
+		{"forged NXDOMAIN", []DNSProbeResponse{{Verdict: "empty", Rcode: 3}, honest}, replayWrong},
+		{"honest but carrying a rejected address", []DNSProbeResponse{{Verdict: "honest", Addrs: []string{"192.0.2.1", "203.0.113.1"}}}, replayNone},
+		{"error, grace run out", []DNSProbeResponse{{Verdict: "error", Rcode: 5, AfterMS: 10}, {Verdict: "honest", AfterMS: 900}}, replayError},
+		{"error only", []DNSProbeResponse{{Verdict: "error", Rcode: 2}}, replayError},
+		{"truncated only", []DNSProbeResponse{{Verdict: "unjudged", TC: true}}, replayNone},
+		{"silent", nil, replayNone},
+	} {
+		if got := replay(DNSProbeResult{Responses: c.resps}, rej, 500); got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// A pick whose wrong answer the client takes ends the lookup at that
+// resolver: a later pick's honest answer there covers nothing.
+func TestSelectWrongEnds(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
+	}
+	h := func(si, ni int) DNSProbeResult {
+		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	nx := DNSProbeResult{Strategy: 0, Name: 2, Verdict: "empty", Responses: []DNSProbeResponse{{Verdict: "empty", Rcode: 3}}}
+	// case: a and b, then a forged NXDOMAIN for c; pad 2: c, which case's
+	// NXDOMAIN keeps the client from; pad 8: a and b, a fallback ahead of
+	// pad 2 (two honest cells to one).
+	r.Results = []DNSProbeResult{h(0, 0), h(0, 1), nx, h(1, 2), h(2, 0), h(2, 1)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range p.Strategies {
+		got = append(got, string(s))
+	}
+	if want := []string{dnsSpec(caseQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got %v", got)
 	}
 }
 
@@ -686,10 +831,10 @@ func TestSelectErrorSwitches(t *testing.T) {
 		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
 	}
 	h := func(ri, si, ni int) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest"}
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
 	}
 	e := func(ri, si, ni int) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "error"}
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}}
 	}
 	r.Results = []DNSProbeResult{
 		// case: honest at 1 for a, b, c (picked first, 3); error at 0 for a.
@@ -713,5 +858,26 @@ func TestSelectErrorSwitches(t *testing.T) {
 	}
 	if want := []string{dnsSpec(caseQ), dnsSpec(multiQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}; strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("got %v", got)
+	}
+}
+
+// A transport that skips verification, or an HTTPS proxy, gives no answer.
+func TestDNSTLSCheckRefuses(t *testing.T) {
+	ctx, lo := context.Background(), netip.MustParseAddr("127.0.0.1")
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer s.Close()
+	defer func(p uint16) { tlsCheckPort = p }(tlsCheckPort)
+	tlsCheckPort = netip.MustParseAddrPort(s.Listener.Addr().String()).Port()
+	insecure := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	if got := DNSTLSCheck(insecure, time.Second)(ctx, lo, "other.test"); got != DNSTLSUnknown { // it would read as valid
+		t.Errorf("skipping verification: %v", got)
+	}
+	// s stands in for an HTTPS proxy: unfixed, the check would verify its
+	// certificate against other.test and call the address invalid.
+	u, _ := url.Parse(s.URL)
+	tr := s.Client().Transport.(*http.Transport).Clone()
+	tr.Proxy = http.ProxyURL(u)
+	if got := DNSTLSCheck(&http.Client{Transport: tr}, time.Second)(ctx, lo, "other.test"); got != DNSTLSUnknown {
+		t.Errorf("an HTTPS proxy: %v", got)
 	}
 }
