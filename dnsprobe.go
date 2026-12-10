@@ -222,7 +222,7 @@ func ProbeDNS(ctx context.Context, cfg DNSProbeConfig) (*DNSProbeReport, error) 
 		}
 		progs[i] = p
 	}
-	rep := &DNSProbeReport{Country: cfg.Country, Started: time.Now().UTC(), QType: cfg.QType, WaitMS: cfg.Wait.Milliseconds(), Strategies: cfg.Strategies}
+	rep := &DNSProbeReport{Country: cfg.Country, Started: time.Now().UTC(), QType: cfg.QType, WaitMS: (cfg.Wait + time.Millisecond - 1).Milliseconds(), Strategies: cfg.Strategies}
 	for _, r := range cfg.Resolvers {
 		rep.Resolvers = append(rep.Resolvers, r.String())
 	}

@@ -15,8 +15,8 @@ type DNSSelectOptions struct {
 	// Timeout is the client's attempt: answers later than it don't
 	// count. The profile records it (TimeoutMS), so ClientConfig gives
 	// the client the attempt its strategies were chosen for. Zero means
-	// DNSClient's default, 2 s; otherwise it must be 1 ms to 30 s, and no
-	// longer than the probe's wait.
+	// DNSClient's default, 2 s, or the probe's wait if shorter; otherwise
+	// it must be 1 ms to 30 s, and no longer than the probe's wait.
 	Timeout time.Duration
 }
 
@@ -67,6 +67,9 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	switch {
 	case timeout == 0:
 		timeout = defaultDNSTimeout
+		if w := time.Duration(r.WaitMS) * time.Millisecond; w > 0 && w < timeout {
+			timeout = w // no longer than the probe listened
+		}
 	case timeout < time.Millisecond || timeout > maxDNSProfileTimeout:
 		return nil, errors.New("glamour: dns select: the timeout must be 1 ms to 30 s")
 	}
@@ -251,9 +254,10 @@ const (
 // still be listening. So select never credits what a client might not
 // reach, nor misses a forgery it might take.
 func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int {
-	// Times are whole milliseconds, floored, so an answer "within
-	// errorGrace" must be recorded at least 2 ms inside it to surely be.
-	sure := errorGrace.Milliseconds() - 1
+	// Times are whole milliseconds, floored: an answer recorded d ms after
+	// the error came under d+1 ms after it, so d < errorGrace is surely
+	// within the grace.
+	sure := errorGrace.Milliseconds()
 	graceFrom, sawError, held := int64(-1), false, false
 	for _, pr := range res.Responses {
 		if pr.AfterMS >= timeout {

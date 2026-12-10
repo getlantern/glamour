@@ -128,7 +128,7 @@ func TestProbeDNS(t *testing.T) {
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatal(err)
 	}
-	p, err := SelectDNSProfile(&back, DNSSelectOptions{Timeout: cfg.Wait}) // an attempt as long as the probe listened
+	p, err := SelectDNSProfile(&back, DNSSelectOptions{}) // the default: an attempt as long as the probe listened
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestProbeDNSUnjudged(t *testing.T) {
 	if rep.Names[1].Error == "" || rep.Results[1].Verdict != "unjudged" || len(rep.Suspects) != 0 {
 		t.Fatalf("%+v %+v", rep.Names[1], rep.Results[1])
 	}
-	if p, err := SelectDNSProfile(rep, DNSSelectOptions{Timeout: 200 * time.Millisecond}); err != nil || len(p.Resolvers) != 1 {
+	if p, err := SelectDNSProfile(rep, DNSSelectOptions{}); err != nil || len(p.Resolvers) != 1 {
 		t.Fatalf("%v %v", p, err)
 	}
 }
@@ -892,10 +892,14 @@ func TestSelectTimeoutBounds(t *testing.T) {
 	if _, err := ParseDNSProfile([]byte(`{"resolvers":["192.0.2.53"],"timeout_ms":3600000}`)); err == nil {
 		t.Error("an hour's attempt accepted")
 	}
-	// The probe listened 1 s: a 2 s attempt can't be judged from it.
+	// The probe listened 1 s: a 2 s attempt can't be judged from it, and
+	// the default is the wait.
 	r.WaitMS = 1000
-	if _, err := SelectDNSProfile(r, DNSSelectOptions{}); err == nil || !strings.Contains(err.Error(), "wait") {
+	if _, err := SelectDNSProfile(r, DNSSelectOptions{Timeout: 2 * time.Second}); err == nil || !strings.Contains(err.Error(), "wait") {
 		t.Errorf("an attempt longer than the wait: %v", err)
+	}
+	if p, err := SelectDNSProfile(r, DNSSelectOptions{}); err != nil || p.TimeoutMS != 1000 {
+		t.Errorf("the default: %+v %v", p, err)
 	}
 }
 
@@ -918,8 +922,8 @@ func TestReplay(t *testing.T) {
 		{"unrejected first", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.2"}}, honest}, replayWrong},
 		{"forged NXDOMAIN", []DNSProbeResponse{{Verdict: "empty", Rcode: 3}, honest}, replayWrong},
 		{"honest but carrying a rejected address", []DNSProbeResponse{{Verdict: "honest", Addrs: []string{"192.0.2.1", "203.0.113.1"}}}, replayNone},
-		{"honest well within errorGrace of an error", []DNSProbeResponse{errAt(10), honestAt(10 + 297)}, replayHonest},
-		{"honest at errorGrace's edge, floored", []DNSProbeResponse{errAt(10), honestAt(10 + 299)}, replayError},
+		{"honest within errorGrace of an error, floored", []DNSProbeResponse{errAt(10), honestAt(10 + 299)}, replayHonest},
+		{"honest at errorGrace's edge", []DNSProbeResponse{errAt(10), honestAt(10 + 300)}, replayError},
 		{"honest later: maybe past the grace", []DNSProbeResponse{errAt(10), honestAt(450)}, replayError},
 		{"honest after a truncated answer, within", []DNSProbeResponse{{Verdict: "unjudged", TC: true, AfterMS: 10}, honestAt(200)}, replayHonest},
 		{"honest after a truncated answer, later", []DNSProbeResponse{{Verdict: "unjudged", TC: true, AfterMS: 10}, honestAt(400)}, replayNone},

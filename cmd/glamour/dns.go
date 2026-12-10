@@ -38,7 +38,7 @@ func dnsUsage() {
   glamour dns probe --resolvers FILE[,FILE] --names NAME[,NAME] [--strategies FILE]
                     [--trusted URL] [--proxy URL] [--country CC] [--qtype A|AAAA]
                     [--wait 2s] [--parallel 16] [--no-tls]          > report.json
-  glamour dns select [--max-resolvers 8] [--timeout 2s] report.json > profile.json
+  glamour dns select [--max-resolvers 8] [--timeout D] report.json > profile.json
 
 probe, run in-country, sends every name under every strategy (and unshaped)
 to every resolver, and judges each answer against --trusted, a DoH URL
@@ -49,7 +49,8 @@ the report so far, marked incomplete, which select refuses.
 Resolver files hold an address per line, # comments, as Soar's lists do.
 --strategies is a JSON array of specs with dns.query rules.
 select's --timeout is the client's attempt the profile is chosen for and
-records; it can't be longer than the probe's --wait.
+records: 2s, or the probe's --wait if shorter, by default, and never
+longer than the --wait.
 `)
 	os.Exit(2)
 }
@@ -161,7 +162,7 @@ func dnsSelect(args []string) {
 	fs := flag.NewFlagSet("dns select", flag.ExitOnError)
 	fs.Usage = dnsUsage
 	maxResolvers := fs.Int("max-resolvers", 8, "")
-	timeout := fs.Duration("timeout", 2*time.Second, "")
+	timeout := fs.Duration("timeout", 0, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		dnsUsage()
