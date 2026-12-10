@@ -801,13 +801,13 @@ func TestReplay(t *testing.T) {
 		{"past the client's timeout", []DNSProbeResponse{{Verdict: "honest", AfterMS: 2100}}, replayNone},
 		{"silent", nil, replayNone},
 	} {
-		if got := replay(DNSProbeResult{Responses: c.resps}, rej, 500); got != c.want {
+		if got, _ := replay(DNSProbeResult{Responses: c.resps}, rej, 500, 2000); got != c.want {
 			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
 		}
 	}
 	// A warm grace isn't capped at the cold one, as in DNSClient.attempt.
 	late := []DNSProbeResponse{{Verdict: "error", Rcode: 5, AfterMS: 10}, {Verdict: "honest", AfterMS: 700}}
-	if got := replay(DNSProbeResult{Responses: late}, rej, 2*300+300); got != replayHonest {
+	if got, _ := replay(DNSProbeResult{Responses: late}, rej, 2*300+300, 2000); got != replayHonest {
 		t.Errorf("a 300 ms resolver's grace: got %d", got)
 	}
 }
@@ -954,5 +954,60 @@ func TestDNSTLSCheckRefuses(t *testing.T) {
 	tr.Proxy = http.ProxyURL(u)
 	if got := DNSTLSCheck(&http.Client{Transport: tr}, time.Second)(ctx, lo, "other.test"); got != DNSTLSUnknown {
 		t.Errorf("an HTTPS proxy: %v", got)
+	}
+}
+
+// select counts only answers within the client's attempt, and the profile
+// records that attempt for ClientConfig.
+func TestSelectTimeout(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: rawSpecs(t, ""),
+		Names:      []DNSProbeName{{Name: "a"}},
+		Results:    []DNSProbeResult{{Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", AfterMS: 1500}}}},
+	}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil || p.TimeoutMS != 2000 {
+		t.Fatalf("%+v %v", p, err)
+	}
+	cfg, err := p.ClientConfig()
+	if err != nil || cfg.Timeout != 2*time.Second {
+		t.Fatalf("%v %v", cfg.Timeout, err)
+	}
+	if p, err := SelectDNSProfile(r, DNSSelectOptions{Timeout: time.Second}); err == nil {
+		t.Errorf("an answer past a 1 s attempt counted: %+v", p)
+	}
+	// Whole milliseconds: one recorded at the deadline may be past it.
+	r.Results[0].Responses[0].AfterMS = 2000
+	if _, err := SelectDNSProfile(r, DNSSelectOptions{}); err == nil {
+		t.Error("an answer at the deadline counted")
+	}
+	if _, err := ParseDNSProfile([]byte(`{"resolvers":["192.0.2.53"],"timeout_ms":-1}`)); err == nil {
+		t.Error("a negative timeout")
+	}
+}
+
+// A resolver whose every answer comes after an injected error still
+// teaches the client its round trip, once it takes one: the grace that
+// follows is the warm one.
+func TestSelectRTTAfterInjection(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
+	}
+	cell := func(si, ni int, at int64) DNSProbeResult {
+		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Injected: true,
+			Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2, AfterMS: 10}, {Verdict: "honest", AfterMS: at}}}
+	}
+	// Unshaped answers b at 50 (rtt 50: grace 400); pad answers a at 450,
+	// past 10+400, so only a cold client, which this isn't, reaches it.
+	r.Results = []DNSProbeResult{cell(0, 1, 50), cell(1, 0, 450)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Strategies) != 1 || string(p.Strategies[0]) != "null" {
+		t.Errorf("strategies %s", p.Strategies)
 	}
 }

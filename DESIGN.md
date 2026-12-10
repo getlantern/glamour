@@ -2389,14 +2389,15 @@ the stack builds the content, a pluggable backend applies the rules.
   rejected address is refused and listened past, after an error rcode
   (truncated or not) or a truncated answer, which it holds, only for the
   client's grace (two of the resolver's round trips and 300 ms, its round
-  trip learnt from an answer it takes, or 500 ms before it has one) and its
-  2 s attempt, a held truncated answer outranking an error, and the first
-  other answer, honest or not, is the one it takes, strategies picked
-  greedily to cover the most (resolver, name) pairs (none credited at a
-  resolver for a name past two earlier picks that drew an error rcode there,
-  or one whose wrong answer the client takes, as it gets no further), then
-  every other shape that answered honestly somewhere as fallbacks, should
-  the censor learn one (the client tries them all within its budget),
+  trip learnt from an honest answer it takes, or 500 ms before it has one)
+  and its attempt (2 s, or the timeout select is given, which the profile
+  records for the client), a held truncated answer outranking an error, and
+  the first other answer, honest or not, is the one it takes, strategies
+  picked greedily to cover the most (resolver, name) pairs (none credited at
+  a resolver for a name past two earlier picks that drew an error rcode
+  there, or one whose wrong answer the client takes, as it gets no further),
+  then every other shape that answered honestly somewhere as fallbacks,
+  should the censor learn one (the client tries them all within its budget),
   unshaped last if it works anywhere, and as the reject list the addresses
   all three kinds of evidence hold against: poisoned for two or more names,
   never in any trusted answer, and a completed TLS check showing no valid

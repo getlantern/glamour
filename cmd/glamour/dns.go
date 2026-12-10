@@ -127,6 +127,9 @@ func dnsProbe(args []string) {
 		// From in-country a blocked name's real server can look as dead
 		// as a forged address, so checks run only out of the country.
 		fmt.Fprintln(os.Stderr, "probe: no --proxy, so no TLS checks: suspects can't be rejected")
+	case strings.HasPrefix(strings.ToLower(*proxy), "https://"):
+		// The check would verify the proxy's certificate against each name.
+		fmt.Fprintln(os.Stderr, "probe: an https --proxy, so no TLS checks: suspects can't be rejected")
 	default:
 		cfg.TLSCheck = glamour.DNSTLSCheck(client, 10*time.Second)
 	}

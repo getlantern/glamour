@@ -5,12 +5,18 @@ import (
 	"errors"
 	"net/netip"
 	"sort"
+	"time"
 )
 
 // DNSSelectOptions tune SelectDNSProfile.
 type DNSSelectOptions struct {
 	// MaxResolvers bounds the profile's resolvers. Zero means 8.
 	MaxResolvers int
+	// Timeout is the client's attempt: answers later than it don't
+	// count. The profile records it (TimeoutMS), so ClientConfig gives
+	// the client the attempt its strategies were chosen for. Zero means
+	// DNSClient's default, 2 s.
+	Timeout time.Duration
 }
 
 // SelectDNSProfile turns a probe's report into a profile (§17.6):
@@ -56,23 +62,21 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		return res.Resolver >= 0 && res.Resolver < len(r.Resolvers) &&
 			res.Strategy >= 0 && res.Strategy < len(r.Strategies) && res.Name >= 0 && res.Name < len(r.Names)
 	}
-	// Each resolver's round trip, as a warm client learns it: from an
-	// answer it takes, the first honest one of a cell no injection came
-	// before and the profile doesn't refuse, the fastest.
+	timeout := o.Timeout
+	if timeout <= 0 {
+		timeout = defaultDNSTimeout
+	}
+	tms := timeout.Milliseconds()
+	// Each resolver's round trip, as a client learns it: from the honest
+	// answers it takes (replayed cold, within its attempt), the fastest.
 	rtt := map[int]int64{}
 	for _, res := range r.Results {
-		if !inRange(res) || res.Injected {
+		if !inRange(res) {
 			continue
 		}
-		for _, pr := range res.Responses {
-			if pr.AfterMS > defaultDNSTimeout.Milliseconds() {
-				break // past the client's attempt: it never sees it
-			}
-			if pr.Verdict == probeVerdictHonest && !anyRejected(pr, rejected) {
-				if old, ok := rtt[res.Resolver]; !ok || pr.AfterMS < old {
-					rtt[res.Resolver] = pr.AfterMS
-				}
-				break
+		if out, at := replay(res, rejected, firstGrace.Milliseconds(), tms); out == replayHonest {
+			if old, ok := rtt[res.Resolver]; !ok || at < old {
+				rtt[res.Resolver] = at
 			}
 		}
 	}
@@ -88,7 +92,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 			grace = 2*ms + errorGrace.Milliseconds() // warm, as DNSClient.attempt
 		}
 		k := key{res.Resolver, res.Strategy, res.Name}
-		switch replay(res, rejected, grace) {
+		switch out, _ := replay(res, rejected, grace, tms); out {
 		case replayHonest:
 			honest[k] = true
 		case replayWrong:
@@ -130,7 +134,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	if len(rs) > o.MaxResolvers {
 		rs = rs[:o.MaxResolvers]
 	}
-	p := &DNSProfile{Country: r.Country}
+	p := &DNSProfile{Country: r.Country, TimeoutMS: int(tms)}
 	for _, s := range rs {
 		p.Resolvers = append(p.Resolvers, r.Resolvers[s.ri])
 	}
@@ -244,17 +248,18 @@ const (
 )
 
 // replay is how a client with the reject list ends res, its responses in
-// the order they came, as DNSClient.attempt does with the default
-// timeout: it refuses an answer carrying a rejected address (DNSAccept's
+// the order they came, as DNSClient.attempt does within timeout (ms): it refuses an answer carrying a rejected address (DNSAccept's
 // any-address rule) and listens on; an error rcode, truncated or not, or
 // a truncated NOERROR or NXDOMAIN answer, which it holds, starts its
 // grace; it takes the first other answer, honest or not. Past the grace
 // or the timeout, a held truncated answer ends it (the client moves on),
 // else an error rcode does.
-func replay(res DNSProbeResult, rejected map[netip.Addr]bool, grace int64) int {
+func replay(res DNSProbeResult, rejected map[netip.Addr]bool, grace, timeout int64) (outcome int, at int64) {
 	graceFrom, sawError, held := int64(-1), false, false
 	for _, pr := range res.Responses {
-		if graceFrom >= 0 && pr.AfterMS > graceFrom+grace || pr.AfterMS > defaultDNSTimeout.Milliseconds() {
+		// AfterMS is whole milliseconds, so one at the deadline may be
+		// just past it.
+		if graceFrom >= 0 && pr.AfterMS > graceFrom+grace || pr.AfterMS >= timeout {
 			break
 		}
 		errRcode := pr.Rcode != 0 && pr.Rcode != 3
@@ -270,14 +275,14 @@ func replay(res DNSProbeResult, rejected map[netip.Addr]bool, grace int64) int {
 			continue
 		}
 		if pr.Verdict == probeVerdictHonest {
-			return replayHonest
+			return replayHonest, pr.AfterMS
 		}
-		return replayWrong
+		return replayWrong, pr.AfterMS
 	}
 	if sawError && !held {
-		return replayError
+		return replayError, 0
 	}
-	return replayNone
+	return replayNone, 0
 }
 
 // anyRejected reports whether pr carries an address the reject list holds.

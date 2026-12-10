@@ -632,13 +632,14 @@ var tlsCheckPort uint16 = 443
 
 // DNSTLSCheck returns a TLSCheck for DNSProbeConfig: an HTTPS request to
 // addr for name, over a copy of client's transport, so through its proxy
-// (give it the trusted path's), within timeout. A nil client or
-// transport means http.DefaultTransport, the environment's proxy
-// included; a transport that isn't an *http.Transport, skips
-// verification, dials TLS itself, or goes through an HTTPS proxy (whose own certificate it
-// would check against name) gives DNSTLSUnknown, never a direct check. A response, whatever its status,
-// is DNSTLSValid; a certificate that doesn't verify for name is
-// DNSTLSInvalid; anything else, DNSTLSUnknown.
+// (give it the trusted path's), within timeout. A nil client or transport
+// means http.DefaultTransport, the environment's proxy included; a
+// transport that isn't an *http.Transport, skips verification, dials TLS
+// itself, or goes through an HTTPS proxy (whose own certificate it would
+// check against name) gives DNSTLSUnknown, never a direct check. The
+// transport's DialContext must connect to the address it is given. A
+// response, whatever its status, is DNSTLSValid; a certificate that
+// doesn't verify for name is DNSTLSInvalid; anything else, DNSTLSUnknown.
 func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Context, addr netip.Addr, name string) DNSTLSResult {
 	return func(ctx context.Context, addr netip.Addr, name string) DNSTLSResult {
 		ctx, cancel := context.WithTimeout(ctx, timeout)

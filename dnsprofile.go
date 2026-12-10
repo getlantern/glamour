@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // DNSProfile is what a DNSClient needs for one country (§17.6): resolvers
@@ -23,6 +24,10 @@ type DNSProfile struct {
 	Strategies []json.RawMessage `json:"strategies,omitempty"`
 	// Reject lists addresses or prefixes whose answers are poisoned.
 	Reject []string `json:"reject,omitempty"`
+	// TimeoutMS is the attempt the strategies were chosen for, in ms;
+	// ClientConfig sets it as the client's Timeout. Zero leaves the
+	// client's default.
+	TimeoutMS int `json:"timeout_ms,omitempty"`
 }
 
 // ParseDNSProfile parses and checks a profile: every resolver and reject
@@ -39,8 +44,10 @@ func ParseDNSProfile(b []byte) (*DNSProfile, error) {
 }
 
 // ClientConfig compiles the profile into a DNSClientConfig, with an Accept
-// that refuses answers carrying a rejected address (DNSAccept).
-// The caller may set the rest: Timeout, Dial, Seed.
+// that refuses answers carrying a rejected address (DNSAccept) and the
+// profile's Timeout. The caller may set the rest: Dial, Seed. A shorter
+// Timeout than the profile's drops answers its strategies were chosen
+// for.
 func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 	var cfg DNSClientConfig
 	if len(p.Resolvers) == 0 {
@@ -83,6 +90,10 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 		reject = append(reject, pf)
 	}
 	cfg.Accept = DNSAccept(reject)
+	if p.TimeoutMS < 0 {
+		return cfg, errors.New("glamour: dns profile: a negative timeout")
+	}
+	cfg.Timeout = time.Duration(p.TimeoutMS) * time.Millisecond
 	return cfg, nil
 }
 
