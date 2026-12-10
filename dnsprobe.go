@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -710,16 +711,20 @@ func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Co
 		}
 		// A handshake that verified is the evidence, whatever the HTTP
 		// exchange after it does (a server may close or stall on HEAD).
-		verified := false
+		var verified atomic.Bool // the handshake's goroutine may outlive Do on a timeout
 		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-			TLSHandshakeDone: func(_ tls.ConnectionState, err error) { verified = verified || err == nil },
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+				if err == nil {
+					verified.Store(true)
+				}
+			},
 		}))
 		res, err := (&http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
 		if err == nil {
 			res.Body.Close()
 			return DNSTLSValid
 		}
-		if verified {
+		if verified.Load() {
 			return DNSTLSValid
 		}
 		var verr *tls.CertificateVerificationError

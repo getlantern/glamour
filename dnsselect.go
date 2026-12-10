@@ -148,9 +148,15 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	// about it whatever the shape: a client asking it would take the
 	// forgery, so it is left out (its answers deleted), and its lies
 	// count against no strategy.
+	// Both count distinct strategies, duplicates as one.
 	tried, wrongAt := map[[2]int]int{}, map[[2]int]int{}
+	seenCell := map[key]bool{}
 	for _, res := range r.Results {
-		if inRange(res) {
+		if !inRange(res) {
+			continue
+		}
+		if k := (key{res.Resolver, canon[res.Strategy], res.Name}); !seenCell[k] {
+			seenCell[k] = true
 			tried[[2]int{res.Resolver, res.Name}]++
 		}
 	}

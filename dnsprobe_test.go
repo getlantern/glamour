@@ -1163,3 +1163,30 @@ func TestSelectForgeryUnionRechecks(t *testing.T) {
 		t.Errorf("a strategy that forges at a resolver kept survived: %v %s", p.Resolvers, strategyOrder(p))
 	}
 }
+
+// Duplicate strategies count once toward a resolver lying to every
+// strategy: [case, pad, case] all forging one name is two strategies, all
+// wrong, so the resolver is left out and its lies drop none of them.
+func TestSelectLyingResolverDuplicates(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
+		Strategies: []json.RawMessage{json.RawMessage(dnsSpec(caseQ)), json.RawMessage(dnsSpec(`{"pad":{"trail":2}}`)), json.RawMessage(dnsSpec(caseQ))},
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
+	}
+	h := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	w := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "poisoned", Responses: []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.9"}}}}
+	}
+	// Resolver 0 answers a honestly by case and forges b to all three;
+	// resolver 1 answers a and b by pad.
+	r.Results = []DNSProbeResult{h(0, 0, 0), w(0, 0, 1), w(0, 1, 1), w(0, 2, 1), h(1, 1, 0), h(1, 1, 1)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(p.Resolvers, " ") != "192.0.2.11:53" || strategyOrder(p) != dnsSpec(`{"pad":{"trail":2}}`) {
+		t.Errorf("%v %s", p.Resolvers, strategyOrder(p))
+	}
+}
