@@ -562,10 +562,9 @@ func TestSelectInjected(t *testing.T) {
 	}
 }
 
-// One wrong answer may be misjudged (an in-ISP cache's honest answer from
-// another AS), so it doesn't drop a strategy; a resolver that lies to
-// every query isn't kept, so its lies don't count.
-func TestSelectForgeryThreshold(t *testing.T) {
+// One forgery a client would take at a kept resolver drops the strategy;
+// a resolver that lies to every query isn't kept, so its lies don't count.
+func TestSelectForgeryAnyKept(t *testing.T) {
 	r := &DNSProbeReport{
 		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
 		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`),
@@ -578,7 +577,7 @@ func TestSelectForgeryThreshold(t *testing.T) {
 		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "poisoned", Responses: []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.9"}}}}
 	}
 	r.Results = []DNSProbeResult{
-		h(0, 0, 0), h(0, 0, 1), w(0, 0, 2), // case: one misjudged cell
+		h(0, 0, 0), h(0, 0, 1), w(0, 0, 2), // case: one forgery at resolver 0
 		h(0, 1, 0),                                     // pad 2
 		w(1, 0, 0), w(1, 0, 1), w(1, 1, 0), w(1, 1, 1), // resolver 1 lies to everything
 	}
@@ -586,7 +585,34 @@ func TestSelectForgeryThreshold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(p.Resolvers, " ") != "192.0.2.10:53" || strategyOrder(p) != dnsSpec(caseQ)+"|"+dnsSpec(`{"pad":{"trail":2}}`) {
+	if strings.Join(p.Resolvers, " ") != "192.0.2.10:53" || strategyOrder(p) != dnsSpec(`{"pad":{"trail":2}}`) {
+		t.Errorf("%v %s", p.Resolvers, strategyOrder(p))
+	}
+}
+
+// Dropping a strategy can change the resolvers kept, so the check repeats:
+// a forgery at a resolver kept only after the first drop counts too.
+func TestSelectForgerySettles(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
+		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}},
+	}
+	h := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	w := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "poisoned", Responses: []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.9"}}}}
+	}
+	// Resolver 0 is kept first (pad 8: a, b, c), pad 8 forges d there and
+	// drops; resolver 1 is kept then (pad 2: a, b; case: c), and pad 2
+	// forges d there, so it drops too, leaving case.
+	r.Results = []DNSProbeResult{h(0, 2, 0), h(0, 2, 1), h(0, 2, 2), w(0, 2, 3), h(1, 1, 0), h(1, 1, 1), w(1, 1, 3), h(1, 0, 2)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{MaxResolvers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(p.Resolvers, " ") != "192.0.2.11:53" || strategyOrder(p) != dnsSpec(caseQ) {
 		t.Errorf("%v %s", p.Resolvers, strategyOrder(p))
 	}
 }
