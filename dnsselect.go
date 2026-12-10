@@ -127,35 +127,84 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		}
 		return out
 	}
+	// A resolver that gave every strategy a wrong answer for a name lies
+	// about it whatever the shape: a client asking it would take the
+	// forgery, so it is left out (its answers deleted), and its lies
+	// count against no strategy.
+	tried, wrongAt := map[[2]int]int{}, map[[2]int]int{}
+	for _, res := range r.Results {
+		if inRange(res) {
+			tried[[2]int{res.Resolver, res.Name}]++
+		}
+	}
+	for k := range wrong {
+		wrongAt[[2]int{k.ri, k.ni}]++
+	}
+	liar := map[int]bool{}
+	for pair, n := range wrongAt {
+		if n == tried[pair] && n >= 2 { // with one strategy tried, the lie can't be told from the shape's
+			liar[pair[0]] = true
+		}
+	}
+	all := map[key]bool{}
+	for k := range honest {
+		if !liar[k.ri] {
+			all[k] = true
+		}
+	}
 	// A strategy whose wrong answer a client would take at any resolver
 	// kept is left out: taking one ends a lookup wrongly. Dropping its
-	// honest answers can change the resolvers kept, so this repeats until
-	// no more strategies drop. Leaving out a good strategy over a
-	// misjudged answer (an in-ISP cache's from another AS) is the safe
-	// way to fail: the client has the others.
-	dropped := map[int]bool{}
-	for {
+	// honest answers can change the resolvers kept, so the drops are
+	// worked out afresh against them until neither changes (at most a
+	// few passes; if they don't settle, the union of the drops seen).
+	// Leaving out a good strategy over a misjudged answer (an in-ISP
+	// cache's from another AS) is the safe way to fail: the client has
+	// the others.
+	var dropped map[int]bool
+	union := map[int]bool{}
+	for pass := 0; ; pass++ {
+		honest = map[key]bool{}
+		for k := range all {
+			if !dropped[k.si] {
+				honest[k] = true
+			}
+		}
 		kept := map[int]bool{}
 		for _, ri := range rankResolvers() {
 			kept[ri] = true
 		}
-		more := false
+		next := map[int]bool{}
 		for k := range wrong {
-			if kept[k.ri] && !dropped[k.si] {
-				dropped[k.si], more = true, true
+			if kept[k.ri] && !liar[k.ri] {
+				next[k.si] = true
 			}
 		}
-		if !more {
+		same := len(next) == len(dropped)
+		for si := range next {
+			same = same && dropped[si]
+			union[si] = true
+		}
+		if same {
 			break
 		}
-		for k := range honest {
-			if dropped[k.si] {
-				delete(honest, k)
+		if pass > len(r.Strategies) {
+			// Not settling: drop every strategy any pass dropped, and stop.
+			dropped = union
+			honest = map[key]bool{}
+			for k := range all {
+				if !dropped[k.si] {
+					honest[k] = true
+				}
 			}
+			break
 		}
+		dropped = next
 	}
 	rs := rankResolvers()
 	if len(rs) == 0 {
+		if len(dropped) > 0 || len(liar) > 0 {
+			return nil, errors.New("glamour: dns select: no resolver answered honestly once strategies giving forgeries a client would take, and resolvers lying to every strategy, were left out")
+		}
 		return nil, errors.New("glamour: dns select: no resolver answered honestly")
 	}
 	p := &DNSProfile{Country: r.Country, TimeoutMS: int(tms)}

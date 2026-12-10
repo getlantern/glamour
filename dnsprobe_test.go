@@ -527,8 +527,8 @@ func TestProbeDNSIgnoresStrays(t *testing.T) {
 	}
 }
 
-// A strategy whose wrong answer a client would take at two or more pairs
-// of the kept resolvers is left out; one whose injected answer the reject
+// A strategy whose wrong answer a client would take at a kept resolver
+// is left out; one whose injected answer the reject
 // list refuses, or whose first answer was only an error, keeps its honest
 // answer.
 func TestSelectInjected(t *testing.T) {
@@ -1050,4 +1050,31 @@ func strategyOrder(p *DNSProfile) string {
 		got = append(got, string(s))
 	}
 	return strings.Join(got, "|")
+}
+
+// A resolver that gives every strategy a wrong answer for a name lies
+// about it whatever the shape: it is left out, and its lies count against
+// no strategy.
+func TestSelectLyingResolver(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53"},
+		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}},
+	}
+	h := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	nx := func(ri, si, ni int) DNSProbeResult {
+		return DNSProbeResult{Resolver: ri, Strategy: si, Name: ni, Verdict: "empty", Responses: []DNSProbeResponse{{Verdict: "empty", Rcode: 3}}}
+	}
+	// Resolver 0: case answers a, b, c; both strategies get NXDOMAIN for d.
+	// Resolver 1: pad 2 answers a and b.
+	r.Results = []DNSProbeResult{h(0, 0, 0), h(0, 0, 1), h(0, 0, 2), nx(0, 0, 3), nx(0, 1, 3), h(1, 1, 0), h(1, 1, 1)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(p.Resolvers, " ") != "192.0.2.11:53" || strategyOrder(p) != dnsSpec(`{"pad":{"trail":2}}`) {
+		t.Errorf("%v %s", p.Resolvers, strategyOrder(p))
+	}
 }
