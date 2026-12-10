@@ -90,12 +90,15 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 		reject = append(reject, pf)
 	}
 	cfg.Accept = DNSAccept(reject)
-	if p.TimeoutMS < 0 {
-		return cfg, errors.New("glamour: dns profile: a negative timeout")
+	if p.TimeoutMS < 0 || p.TimeoutMS > int(maxDNSProfileTimeout/time.Millisecond) {
+		return cfg, errors.New("glamour: dns profile: timeout_ms must be 0 to 30000")
 	}
 	cfg.Timeout = time.Duration(p.TimeoutMS) * time.Millisecond
 	return cfg, nil
 }
+
+// maxDNSProfileTimeout bounds a profile's attempt.
+const maxDNSProfileTimeout = 30 * time.Second
 
 // Reject entries are refused for every name, so a profile may not reject
 // more than a /8 of IPv4 or a /32 of IPv6 at once.

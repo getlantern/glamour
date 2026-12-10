@@ -38,7 +38,7 @@ func dnsUsage() {
   glamour dns probe --resolvers FILE[,FILE] --names NAME[,NAME] [--strategies FILE]
                     [--trusted URL] [--proxy URL] [--country CC] [--qtype A|AAAA]
                     [--wait 2s] [--parallel 16] [--no-tls]          > report.json
-  glamour dns select [--max-resolvers 8] report.json             > profile.json
+  glamour dns select [--max-resolvers 8] [--timeout 2s] report.json > profile.json
 
 probe, run in-country, sends every name under every strategy (and unshaped)
 to every resolver, and judges each answer against --trusted, a DoH URL
@@ -159,6 +159,7 @@ func dnsSelect(args []string) {
 	fs := flag.NewFlagSet("dns select", flag.ExitOnError)
 	fs.Usage = dnsUsage
 	maxResolvers := fs.Int("max-resolvers", 8, "")
+	timeout := fs.Duration("timeout", 2*time.Second, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		dnsUsage()
@@ -171,7 +172,7 @@ func dnsSelect(args []string) {
 	if err := json.Unmarshal(b, &rep); err != nil {
 		fail(fmt.Errorf("%s: %w", fs.Arg(0), err))
 	}
-	p, err := glamour.SelectDNSProfile(&rep, glamour.DNSSelectOptions{MaxResolvers: *maxResolvers})
+	p, err := glamour.SelectDNSProfile(&rep, glamour.DNSSelectOptions{MaxResolvers: *maxResolvers, Timeout: *timeout})
 	if err != nil {
 		fail(err)
 	}

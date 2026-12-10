@@ -63,18 +63,23 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 			res.Strategy >= 0 && res.Strategy < len(r.Strategies) && res.Name >= 0 && res.Name < len(r.Names)
 	}
 	timeout := o.Timeout
-	if timeout <= 0 {
+	switch {
+	case timeout == 0:
 		timeout = defaultDNSTimeout
+	case timeout < time.Millisecond || timeout > maxDNSProfileTimeout:
+		return nil, errors.New("glamour: dns select: the timeout must be 1 ms to 30 s")
 	}
 	tms := timeout.Milliseconds()
-	// Each resolver's round trip, as a client learns it: from the honest
-	// answers it takes (replayed cold, within its attempt), the fastest.
+	// Each resolver's round trip, as a client learns it: from the answers
+	// it takes, honest or not (an injector's fast forgery shortens it too),
+	// replayed cold within its attempt, the fastest. An estimate: the
+	// client smooths its own, and learns only from the strategies it runs.
 	rtt := map[int]int64{}
 	for _, res := range r.Results {
 		if !inRange(res) {
 			continue
 		}
-		if out, at := replay(res, rejected, firstGrace.Milliseconds(), tms); out == replayHonest {
+		if out, at := replay(res, rejected, firstGrace.Milliseconds(), tms); out == replayHonest || out == replayWrong {
 			if old, ok := rtt[res.Resolver]; !ok || at < old {
 				rtt[res.Resolver] = at
 			}
@@ -248,18 +253,19 @@ const (
 )
 
 // replay is how a client with the reject list ends res, its responses in
-// the order they came, as DNSClient.attempt does within timeout (ms): it refuses an answer carrying a rejected address (DNSAccept's
-// any-address rule) and listens on; an error rcode, truncated or not, or
-// a truncated NOERROR or NXDOMAIN answer, which it holds, starts its
-// grace; it takes the first other answer, honest or not. Past the grace
-// or the timeout, a held truncated answer ends it (the client moves on),
-// else an error rcode does.
+// the order they came, as DNSClient.attempt does within timeout (ms): it
+// refuses an answer carrying a rejected address (DNSAccept's any-address
+// rule) and listens on; an error rcode, truncated or not, or a truncated
+// NOERROR or NXDOMAIN answer, which it holds, starts its grace; it takes
+// the first other answer, honest or not. Past the grace or the timeout, a
+// held truncated answer ends it (the client moves on), else an error
+// rcode does.
 func replay(res DNSProbeResult, rejected map[netip.Addr]bool, grace, timeout int64) (outcome int, at int64) {
 	graceFrom, sawError, held := int64(-1), false, false
 	for _, pr := range res.Responses {
 		// AfterMS is whole milliseconds, so one at the deadline may be
 		// just past it.
-		if graceFrom >= 0 && pr.AfterMS > graceFrom+grace || pr.AfterMS >= timeout {
+		if graceFrom >= 0 && pr.AfterMS >= graceFrom+grace || pr.AfterMS >= timeout {
 			break
 		}
 		errRcode := pr.Rcode != 0 && pr.Rcode != 3

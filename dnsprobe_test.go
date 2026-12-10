@@ -1011,3 +1011,46 @@ func TestSelectRTTAfterInjection(t *testing.T) {
 		t.Errorf("strategies %s", p.Strategies)
 	}
 }
+
+// A forged answer the client takes teaches it a round trip too: an
+// injector's fast NXDOMAIN shortens its grace.
+func TestSelectRTTFromWrong(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`, caseQ),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
+		Results: []DNSProbeResult{
+			// Unshaped: a forged NXDOMAIN at 5 ms for b (rtt 5: grace 310).
+			{Name: 1, Verdict: "empty", Responses: []DNSProbeResponse{{Verdict: "empty", Rcode: 3, AfterMS: 5}}},
+			// case answers b honestly, so the resolver is kept.
+			{Strategy: 2, Name: 1, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", AfterMS: 200}}},
+			// pad: SERVFAIL at 10, honest at 500: past 10+310.
+			{Strategy: 1, Verdict: "honest", Injected: true, Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2, AfterMS: 10}, {Verdict: "honest", AfterMS: 500}}},
+		},
+	}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Strategies) != 1 || string(p.Strategies[0]) != dnsSpec(caseQ) {
+		t.Errorf("strategies %s", p.Strategies)
+	}
+}
+
+func TestSelectTimeoutBounds(t *testing.T) {
+	r := &DNSProbeReport{Resolvers: []string{"192.0.2.10:53"}, Strategies: rawSpecs(t, ""), Names: []DNSProbeName{{Name: "a"}},
+		Results: []DNSProbeResult{{Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", AfterMS: 10}}}}}
+	for _, d := range []time.Duration{500 * time.Microsecond, 31 * time.Second, -time.Second} {
+		if _, err := SelectDNSProfile(r, DNSSelectOptions{Timeout: d}); err == nil || !strings.Contains(err.Error(), "1 ms to 30 s") {
+			t.Errorf("%v: %v", d, err)
+		}
+	}
+	if _, err := ParseDNSProfile([]byte(`{"resolvers":["192.0.2.53"],"timeout_ms":3600000}`)); err == nil {
+		t.Error("an hour's attempt accepted")
+	}
+	// The grace's end, in whole milliseconds, is past it too.
+	res := DNSProbeResult{Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2, AfterMS: 10}, {Verdict: "honest", AfterMS: 510}}}
+	if got, _ := replay(res, nil, 500, 2000); got != replayError {
+		t.Errorf("an answer at the grace's end: %d", got)
+	}
+}
