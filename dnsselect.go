@@ -65,6 +65,9 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 			continue
 		}
 		for _, pr := range res.Responses {
+			if pr.AfterMS > defaultDNSTimeout.Milliseconds() {
+				break // past the client's attempt: it never sees it
+			}
 			if pr.Verdict == probeVerdictHonest && !anyRejected(pr, rejected) {
 				if old, ok := rtt[res.Resolver]; !ok || pr.AfterMS < old {
 					rtt[res.Resolver] = pr.AfterMS

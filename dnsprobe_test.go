@@ -834,6 +834,15 @@ func TestSelectRTTFromAccepted(t *testing.T) {
 	if len(p.Strategies) != 1 || string(p.Strategies[0]) != dnsSpec(`{"pad":{"trail":2}}`) {
 		t.Errorf("strategies %s", p.Strategies)
 	}
+	// Nor from an answer past the client's 2 s attempt: a probe that waited
+	// longer saw it, the client never would. Taught 2100 ms, the grace
+	// would reach the pad answer at 600; cold, it doesn't, and the late
+	// clean answer itself is past the attempt, so nothing is usable.
+	r.Results[0].Responses = []DNSProbeResponse{{Verdict: "honest", Addrs: []string{"192.0.2.1"}, AfterMS: 2100}}
+	r.Results[1].Responses[1].AfterMS = 600
+	if p, err := SelectDNSProfile(r, DNSSelectOptions{}); err == nil {
+		t.Errorf("learnt a round trip the client never sees: %s", p.Strategies)
+	}
 }
 
 // TLS evidence is kept under the name as evidence is, however it was spelt.
@@ -933,6 +942,13 @@ func TestDNSTLSCheckRefuses(t *testing.T) {
 	}
 	// s stands in for an HTTPS proxy: unfixed, the check would verify its
 	// certificate against other.test and call the address invalid.
+	ownDial := s.Client().Transport.(*http.Transport).Clone()
+	ownDial.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return tls.Dial(network, addr, &tls.Config{InsecureSkipVerify: true}) // verifies nothing
+	}
+	if got := DNSTLSCheck(&http.Client{Transport: ownDial}, time.Second)(ctx, lo, "other.test"); got != DNSTLSUnknown {
+		t.Errorf("its own TLS dialer: %v", got)
+	}
 	u, _ := url.Parse(s.URL)
 	tr := s.Client().Transport.(*http.Transport).Clone()
 	tr.Proxy = http.ProxyURL(u)

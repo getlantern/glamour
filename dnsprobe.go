@@ -635,7 +635,7 @@ var tlsCheckPort uint16 = 443
 // (give it the trusted path's), within timeout. A nil client or
 // transport means http.DefaultTransport, the environment's proxy
 // included; a transport that isn't an *http.Transport, skips
-// verification, or goes through an HTTPS proxy (whose own certificate it
+// verification, dials TLS itself, or goes through an HTTPS proxy (whose own certificate it
 // would check against name) gives DNSTLSUnknown, never a direct check. A response, whatever its status,
 // is DNSTLSValid; a certificate that doesn't verify for name is
 // DNSTLSInvalid; anything else, DNSTLSUnknown.
@@ -653,6 +653,9 @@ func DNSTLSCheck(client *http.Client, timeout time.Duration) func(ctx context.Co
 		}
 		if base.TLSClientConfig != nil && base.TLSClientConfig.InsecureSkipVerify {
 			return DNSTLSUnknown // it would verify nothing
+		}
+		if base.DialTLSContext != nil || base.DialTLS != nil {
+			return DNSTLSUnknown // its own handshake, which may not verify name
 		}
 		tr := base.Clone()
 		if tr.TLSClientConfig != nil {
