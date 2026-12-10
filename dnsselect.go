@@ -1,7 +1,6 @@
 package glamour
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -57,16 +56,13 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		reject = append(reject, netip.PrefixFrom(a, a.BitLen()).String())
 	}
 	type key struct{ ri, si, ni int }
-	// Strategies that are the same spec (compacted JSON, so two nulls
-	// too) share their evidence, under the first's index, and appear once.
+	// Strategies that are the same spec (specIdentity: member order and
+	// spacing aside, so two nulls too) share their evidence, under the
+	// first's index, and appear once.
 	canon := make([]int, len(r.Strategies))
 	firstOf := map[string]int{}
 	for si, raw := range r.Strategies {
-		var b bytes.Buffer
-		id := string(raw)
-		if json.Compact(&b, raw) == nil {
-			id = b.String()
-		}
+		id := specIdentity(raw)
 		if f, ok := firstOf[id]; ok {
 			canon[si] = f
 		} else {
@@ -277,7 +273,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		}
 		switch {
 		case x.n == 0:
-		case string(raw) == "null":
+		case specIdentity(raw) == "null":
 			unshaped = append(unshaped, x)
 		default:
 			shaped = append(shaped, x)
@@ -384,4 +380,20 @@ func anyRejected(pr DNSProbeResponse, rejected map[netip.Addr]bool) bool {
 		}
 	}
 	return false
+}
+
+// specIdentity is a spec's identity: its JSON parsed and written again,
+// so object members in any order and any spacing give the same identity
+// (arrays keep their order, which is meaning), and every null is "null".
+// JSON that doesn't parse is its own bytes.
+func specIdentity(raw json.RawMessage) string {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return string(raw)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return string(raw)
+	}
+	return string(b)
 }

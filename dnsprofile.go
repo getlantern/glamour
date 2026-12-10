@@ -61,7 +61,7 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 		cfg.Resolvers = append(cfg.Resolvers, ap)
 	}
 	for i, raw := range p.Strategies {
-		if string(raw) == "null" {
+		if specIdentity(raw) == "null" {
 			cfg.Strategies = append(cfg.Strategies, nil)
 			continue
 		}

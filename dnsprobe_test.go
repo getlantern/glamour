@@ -1190,3 +1190,32 @@ func TestSelectLyingResolverDuplicates(t *testing.T) {
 		t.Errorf("%v %s", p.Resolvers, strategyOrder(p))
 	}
 }
+
+// A spec's identity ignores member order and spacing: two orderings of
+// one spec are one strategy, and a padded null is unshaped and comes out
+// as null.
+func TestSelectSpecIdentity(t *testing.T) {
+	swapped := `{"rules":[{"do":[` + caseQ + `],"on":{"dir":"out","unit":"dns.query"}}],"shaping":1}`
+	if specIdentity(json.RawMessage(dnsSpec(caseQ))) != specIdentity(json.RawMessage(swapped)) || specIdentity(json.RawMessage(" null ")) != "null" {
+		t.Fatal("identities differ")
+	}
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: []json.RawMessage{json.RawMessage(dnsSpec(caseQ)), json.RawMessage(swapped), json.RawMessage(" null ")},
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
+	}
+	h := func(si, ni int) DNSProbeResult {
+		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	// case answers a; its reordered copy forges b; the padded null answers b.
+	r.Results = []DNSProbeResult{h(0, 0),
+		{Strategy: 1, Name: 1, Verdict: "poisoned", Responses: []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.9"}}}},
+		h(2, 1)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strategyOrder(p) != "null" {
+		t.Errorf("got %s", strategyOrder(p))
+	}
+}

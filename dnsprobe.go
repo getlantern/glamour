@@ -216,7 +216,7 @@ func ProbeDNS(ctx context.Context, cfg DNSProbeConfig) (*DNSProbeReport, error) 
 	}
 	progs := make([]*Program, len(cfg.Strategies))
 	for i, raw := range cfg.Strategies {
-		if string(raw) == "null" {
+		if specIdentity(raw) == "null" {
 			continue
 		}
 		p, err := CompileJSON(raw, CompileOptions{})
