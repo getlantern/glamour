@@ -48,6 +48,8 @@ no address can be rejected. An interrupt writes
 the report so far, marked incomplete, which select refuses.
 Resolver files hold an address per line, # comments, as Soar's lists do.
 --strategies is a JSON array of specs with dns.query rules.
+select's --timeout is the client's attempt the profile is chosen for and
+records; it can't be longer than the probe's --wait.
 `)
 	os.Exit(2)
 }

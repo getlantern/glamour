@@ -15,7 +15,8 @@ type DNSSelectOptions struct {
 	// Timeout is the client's attempt: answers later than it don't
 	// count. The profile records it (TimeoutMS), so ClientConfig gives
 	// the client the attempt its strategies were chosen for. Zero means
-	// DNSClient's default, 2 s.
+	// DNSClient's default, 2 s; otherwise it must be 1 ms to 30 s, and no
+	// longer than the probe's wait.
 	Timeout time.Duration
 }
 
@@ -69,35 +70,19 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	case timeout < time.Millisecond || timeout > maxDNSProfileTimeout:
 		return nil, errors.New("glamour: dns select: the timeout must be 1 ms to 30 s")
 	}
-	tms := timeout.Milliseconds()
-	// Each resolver's round trip, as a client learns it: from the answers
-	// it takes, honest or not (an injector's fast forgery shortens it too),
-	// replayed cold within its attempt, the fastest. An estimate: the
-	// client smooths its own, and learns only from the strategies it runs.
-	rtt := map[int]int64{}
-	for _, res := range r.Results {
-		if !inRange(res) {
-			continue
-		}
-		if out, at := replay(res, rejected, firstGrace.Milliseconds(), tms); out == replayHonest || out == replayWrong {
-			if old, ok := rtt[res.Resolver]; !ok || at < old {
-				rtt[res.Resolver] = at
-			}
-		}
+	if r.WaitMS > 0 && timeout.Milliseconds() > r.WaitMS {
+		return nil, errors.New("glamour: dns select: the timeout is longer than the probe listened (its wait)")
 	}
+	tms := timeout.Milliseconds()
 	// Each cell as the client would end it (replay): honest, a wrong
-	// answer it takes, an error rcode, or nothing.
+	// answer it may take, an error rcode, or nothing.
 	honest, errored, wrong := map[key]bool{}, map[key]bool{}, map[key]bool{}
 	for _, res := range r.Results {
 		if !inRange(res) {
 			continue
 		}
-		grace := firstGrace.Milliseconds() // cold: no round trip yet
-		if ms, ok := rtt[res.Resolver]; ok {
-			grace = 2*ms + errorGrace.Milliseconds() // warm, as DNSClient.attempt
-		}
 		k := key{res.Resolver, res.Strategy, res.Name}
-		switch out, _ := replay(res, rejected, grace, tms); out {
+		switch replay(res, rejected, tms) {
 		case replayHonest:
 			honest[k] = true
 		case replayWrong:
@@ -253,19 +238,25 @@ const (
 )
 
 // replay is how a client with the reject list ends res, its responses in
-// the order they came, as DNSClient.attempt does within timeout (ms): it
-// refuses an answer carrying a rejected address (DNSAccept's any-address
-// rule) and listens on; an error rcode, truncated or not, or a truncated
-// NOERROR or NXDOMAIN answer, which it holds, starts its grace; it takes
-// the first other answer, honest or not. Past the grace or the timeout, a
-// held truncated answer ends it (the client moves on), else an error
-// rcode does.
-func replay(res DNSProbeResult, rejected map[netip.Addr]bool, grace, timeout int64) (outcome int, at int64) {
+// the order they came, within timeout (ms). It refuses an answer carrying
+// a rejected address (DNSAccept's any-address rule) and listens on; an
+// error rcode, truncated or not, or a truncated NOERROR or NXDOMAIN
+// answer, which it holds, starts its grace, a held truncated answer
+// outranking an error. The grace depends on the client's smoothed round
+// trip, which select can't know, so replay uses its bounds: never under
+// errorGrace, never past the attempt. An honest answer after the grace
+// starts counts only within errorGrace, where the client surely still
+// listens; one later may not be reached, so it reads as the error. A
+// wrong answer counts as taken anywhere in the attempt, as the client may
+// still be listening. So select never credits what a client might not
+// reach, nor misses a forgery it might take.
+func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int {
+	// Times are whole milliseconds, floored, so an answer "within
+	// errorGrace" must be recorded at least 2 ms inside it to surely be.
+	sure := errorGrace.Milliseconds() - 1
 	graceFrom, sawError, held := int64(-1), false, false
 	for _, pr := range res.Responses {
-		// AfterMS is whole milliseconds, so one at the deadline may be
-		// just past it.
-		if graceFrom >= 0 && pr.AfterMS >= graceFrom+grace || pr.AfterMS >= timeout {
+		if pr.AfterMS >= timeout {
 			break
 		}
 		errRcode := pr.Rcode != 0 && pr.Rcode != 3
@@ -280,15 +271,18 @@ func replay(res DNSProbeResult, rejected map[netip.Addr]bool, grace, timeout int
 		if anyRejected(pr, rejected) {
 			continue
 		}
-		if pr.Verdict == probeVerdictHonest {
-			return replayHonest, pr.AfterMS
+		if pr.Verdict != probeVerdictHonest {
+			return replayWrong
 		}
-		return replayWrong, pr.AfterMS
+		if graceFrom < 0 || pr.AfterMS-graceFrom < sure {
+			return replayHonest
+		}
+		break // maybe past the grace: not surely reached
 	}
 	if sawError && !held {
-		return replayError, 0
+		return replayError
 	}
-	return replayNone, 0
+	return replayNone
 }
 
 // anyRejected reports whether pr carries an address the reject list holds.

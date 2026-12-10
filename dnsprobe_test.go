@@ -81,7 +81,7 @@ func TestProbeDNS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Country != "XX" || len(rep.Resolvers) != 4 || len(rep.Names) != 2 || len(rep.Results) != 4*3*2 {
+	if rep.Country != "XX" || rep.WaitMS != 300 || len(rep.Resolvers) != 4 || len(rep.Names) != 2 || len(rep.Results) != 4*3*2 {
 		t.Fatalf("report shape: %+v", rep)
 	}
 	got := map[[3]int]DNSProbeResult{}
@@ -128,7 +128,7 @@ func TestProbeDNS(t *testing.T) {
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatal(err)
 	}
-	p, err := SelectDNSProfile(&back, DNSSelectOptions{})
+	p, err := SelectDNSProfile(&back, DNSSelectOptions{Timeout: cfg.Wait}) // an attempt as long as the probe listened
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestProbeDNSUnjudged(t *testing.T) {
 	if rep.Names[1].Error == "" || rep.Results[1].Verdict != "unjudged" || len(rep.Suspects) != 0 {
 		t.Fatalf("%+v %+v", rep.Names[1], rep.Results[1])
 	}
-	if p, err := SelectDNSProfile(rep, DNSSelectOptions{}); err != nil || len(p.Resolvers) != 1 {
+	if p, err := SelectDNSProfile(rep, DNSSelectOptions{Timeout: 200 * time.Millisecond}); err != nil || len(p.Resolvers) != 1 {
 		t.Fatalf("%v %v", p, err)
 	}
 }
@@ -739,112 +739,6 @@ func TestDNSTLSCheckOtherTransport(t *testing.T) {
 	}
 }
 
-// After an error rcode or a truncated answer the client listens only for
-// its grace: firstGrace cold, two round trips and errorGrace warm (not
-// capped at firstGrace, as in DNSClient.attempt). Each case is its own strategy, so whether it was reached shows
-// in the profile's strategies.
-func TestSelectGrace(t *testing.T) {
-	r := &DNSProbeReport{
-		Resolvers:  []string{"192.0.2.10:53", "192.0.2.11:53", "192.0.2.12:53", "192.0.2.13:53", "192.0.2.14:53"},
-		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`, `{"pad":{"trail":4}}`, `{"pad":{"trail":6}}`, caseQ, multiQ),
-		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
-	}
-	cell := func(ri, si int, first DNSProbeResponse, at int64) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Strategy: si, Verdict: "honest", Injected: true,
-			Responses: []DNSProbeResponse{first, {Verdict: "honest", AfterMS: at}}}
-	}
-	clean := func(ri int, at int64) DNSProbeResult {
-		return DNSProbeResult{Resolver: ri, Name: 1, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", AfterMS: at}}}
-	}
-	refused := DNSProbeResponse{Verdict: "error", Rcode: 5, AfterMS: 10}
-	tc := DNSProbeResponse{Verdict: "unjudged", TC: true, Addrs: []string{"203.0.113.9"}, AfterMS: 10}
-	r.Results = []DNSProbeResult{
-		clean(0, 50), cell(0, 1, refused, 400), // rtt 50: grace 400, reached
-		cell(1, 2, refused, 450),               // no rtt: cold, grace 500, reached
-		cell(2, 3, tc, 600),                    // cold, past 500: not reached
-		clean(3, 10), cell(3, 4, refused, 400), // rtt 10: grace 320, not reached
-		clean(4, 300), cell(4, 5, refused, 700), // rtt 300: grace 900, uncapped, reached
-	}
-	p, err := SelectDNSProfile(r, DNSSelectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	for _, s := range p.Strategies {
-		got = append(got, string(s))
-	}
-	if want := []string{dnsSpec(`{"pad":{"trail":2}}`), dnsSpec(`{"pad":{"trail":4}}`), dnsSpec(multiQ), "null"}; strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("strategies\n got %v\nwant %v", got, want)
-	}
-}
-
-// replay ends a cell as the client would.
-func TestReplay(t *testing.T) {
-	rej := map[netip.Addr]bool{netip.MustParseAddr("203.0.113.1"): true}
-	honest := DNSProbeResponse{Verdict: "honest", Addrs: []string{"192.0.2.1"}, AfterMS: 100}
-	for _, c := range []struct {
-		name  string
-		resps []DNSProbeResponse
-		want  int
-	}{
-		{"clean", []DNSProbeResponse{honest}, replayHonest},
-		{"rejected first", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.1"}}, honest}, replayHonest},
-		{"mixed first, one rejected", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.2", "203.0.113.1"}}, honest}, replayHonest},
-		{"unrejected first", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.2"}}, honest}, replayWrong},
-		{"forged NXDOMAIN", []DNSProbeResponse{{Verdict: "empty", Rcode: 3}, honest}, replayWrong},
-		{"honest but carrying a rejected address", []DNSProbeResponse{{Verdict: "honest", Addrs: []string{"192.0.2.1", "203.0.113.1"}}}, replayNone},
-		{"error, grace run out", []DNSProbeResponse{{Verdict: "error", Rcode: 5, AfterMS: 10}, {Verdict: "honest", AfterMS: 900}}, replayError},
-		{"error only", []DNSProbeResponse{{Verdict: "error", Rcode: 2}}, replayError},
-		{"truncated only", []DNSProbeResponse{{Verdict: "unjudged", TC: true}}, replayNone},
-		{"SERVFAIL with TC is an error", []DNSProbeResponse{{Verdict: "error", Rcode: 2, TC: true}}, replayError},
-		{"a held truncated answer outranks an error", []DNSProbeResponse{{Verdict: "unjudged", TC: true}, {Verdict: "error", Rcode: 2, AfterMS: 50}}, replayNone},
-		{"past the client's timeout", []DNSProbeResponse{{Verdict: "honest", AfterMS: 2100}}, replayNone},
-		{"silent", nil, replayNone},
-	} {
-		if got, _ := replay(DNSProbeResult{Responses: c.resps}, rej, 500, 2000); got != c.want {
-			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
-		}
-	}
-	// A warm grace isn't capped at the cold one, as in DNSClient.attempt.
-	late := []DNSProbeResponse{{Verdict: "error", Rcode: 5, AfterMS: 10}, {Verdict: "honest", AfterMS: 700}}
-	if got, _ := replay(DNSProbeResult{Responses: late}, rej, 2*300+300, 2000); got != replayHonest {
-		t.Errorf("a 300 ms resolver's grace: got %d", got)
-	}
-}
-
-// The round trip comes only from an answer the profile takes: one
-// carrying a rejected address, however fast, teaches the client nothing.
-func TestSelectRTTFromAccepted(t *testing.T) {
-	no := false
-	r := &DNSProbeReport{
-		Resolvers:  []string{"192.0.2.10:53"},
-		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`),
-		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
-		Suspects:   []DNSProbeSuspect{{Addr: "203.0.113.1", Names: []string{"x", "y"}, TLSValid: &no}},
-		Results: []DNSProbeResult{
-			{Name: 1, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", Addrs: []string{"192.0.2.1", "203.0.113.1"}, AfterMS: 10}}},
-			{Strategy: 1, Verdict: "honest", Injected: true, Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 5, AfterMS: 10}, {Verdict: "honest", AfterMS: 400}}},
-		},
-	}
-	p, err := SelectDNSProfile(r, DNSSelectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Cold, the pad answer at 400 is within 500; taught 10 ms, it wouldn't be.
-	if len(p.Strategies) != 1 || string(p.Strategies[0]) != dnsSpec(`{"pad":{"trail":2}}`) {
-		t.Errorf("strategies %s", p.Strategies)
-	}
-	// Nor from an answer past the client's 2 s attempt: a probe that waited
-	// longer saw it, the client never would. Taught 2100 ms, the grace
-	// would reach the pad answer at 600; cold, it doesn't, and the late
-	// clean answer itself is past the attempt, so nothing is usable.
-	r.Results[0].Responses = []DNSProbeResponse{{Verdict: "honest", Addrs: []string{"192.0.2.1"}, AfterMS: 2100}}
-	r.Results[1].Responses[1].AfterMS = 600
-	if p, err := SelectDNSProfile(r, DNSSelectOptions{}); err == nil {
-		t.Errorf("learnt a round trip the client never sees: %s", p.Strategies)
-	}
-}
-
 // TLS evidence is kept under the name as evidence is, however it was spelt.
 func TestProbeJudgeTLSNameSpelling(t *testing.T) {
 	var asked []string
@@ -987,56 +881,6 @@ func TestSelectTimeout(t *testing.T) {
 	}
 }
 
-// A resolver whose every answer comes after an injected error still
-// teaches the client its round trip, once it takes one: the grace that
-// follows is the warm one.
-func TestSelectRTTAfterInjection(t *testing.T) {
-	r := &DNSProbeReport{
-		Resolvers:  []string{"192.0.2.10:53"},
-		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`),
-		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
-	}
-	cell := func(si, ni int, at int64) DNSProbeResult {
-		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Injected: true,
-			Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2, AfterMS: 10}, {Verdict: "honest", AfterMS: at}}}
-	}
-	// Unshaped answers b at 50 (rtt 50: grace 400); pad answers a at 450,
-	// past 10+400, so only a cold client, which this isn't, reaches it.
-	r.Results = []DNSProbeResult{cell(0, 1, 50), cell(1, 0, 450)}
-	p, err := SelectDNSProfile(r, DNSSelectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Strategies) != 1 || string(p.Strategies[0]) != "null" {
-		t.Errorf("strategies %s", p.Strategies)
-	}
-}
-
-// A forged answer the client takes teaches it a round trip too: an
-// injector's fast NXDOMAIN shortens its grace.
-func TestSelectRTTFromWrong(t *testing.T) {
-	r := &DNSProbeReport{
-		Resolvers:  []string{"192.0.2.10:53"},
-		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`, caseQ),
-		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
-		Results: []DNSProbeResult{
-			// Unshaped: a forged NXDOMAIN at 5 ms for b (rtt 5: grace 310).
-			{Name: 1, Verdict: "empty", Responses: []DNSProbeResponse{{Verdict: "empty", Rcode: 3, AfterMS: 5}}},
-			// case answers b honestly, so the resolver is kept.
-			{Strategy: 2, Name: 1, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", AfterMS: 200}}},
-			// pad: SERVFAIL at 10, honest at 500: past 10+310.
-			{Strategy: 1, Verdict: "honest", Injected: true, Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2, AfterMS: 10}, {Verdict: "honest", AfterMS: 500}}},
-		},
-	}
-	p, err := SelectDNSProfile(r, DNSSelectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Strategies) != 1 || string(p.Strategies[0]) != dnsSpec(caseQ) {
-		t.Errorf("strategies %s", p.Strategies)
-	}
-}
-
 func TestSelectTimeoutBounds(t *testing.T) {
 	r := &DNSProbeReport{Resolvers: []string{"192.0.2.10:53"}, Strategies: rawSpecs(t, ""), Names: []DNSProbeName{{Name: "a"}},
 		Results: []DNSProbeResult{{Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest", AfterMS: 10}}}}}
@@ -1048,9 +892,77 @@ func TestSelectTimeoutBounds(t *testing.T) {
 	if _, err := ParseDNSProfile([]byte(`{"resolvers":["192.0.2.53"],"timeout_ms":3600000}`)); err == nil {
 		t.Error("an hour's attempt accepted")
 	}
-	// The grace's end, in whole milliseconds, is past it too.
-	res := DNSProbeResult{Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2, AfterMS: 10}, {Verdict: "honest", AfterMS: 510}}}
-	if got, _ := replay(res, nil, 500, 2000); got != replayError {
-		t.Errorf("an answer at the grace's end: %d", got)
+	// The probe listened 1 s: a 2 s attempt can't be judged from it.
+	r.WaitMS = 1000
+	if _, err := SelectDNSProfile(r, DNSSelectOptions{}); err == nil || !strings.Contains(err.Error(), "wait") {
+		t.Errorf("an attempt longer than the wait: %v", err)
+	}
+}
+
+// replay ends a cell as the client would, by the bounds of its grace:
+// an honest answer after an error or a truncated answer counts only well
+// within errorGrace; a wrong one counts as taken anywhere in the attempt.
+func TestReplay(t *testing.T) {
+	rej := map[netip.Addr]bool{netip.MustParseAddr("203.0.113.1"): true}
+	honest := DNSProbeResponse{Verdict: "honest", Addrs: []string{"192.0.2.1"}, AfterMS: 100}
+	errAt := func(ms int64) DNSProbeResponse { return DNSProbeResponse{Verdict: "error", Rcode: 5, AfterMS: ms} }
+	honestAt := func(ms int64) DNSProbeResponse { return DNSProbeResponse{Verdict: "honest", AfterMS: ms} }
+	for _, c := range []struct {
+		name  string
+		resps []DNSProbeResponse
+		want  int
+	}{
+		{"clean", []DNSProbeResponse{honest}, replayHonest},
+		{"rejected first", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.1"}}, honest}, replayHonest},
+		{"mixed first, one rejected", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.2", "203.0.113.1"}}, honest}, replayHonest},
+		{"unrejected first", []DNSProbeResponse{{Verdict: "poisoned", Addrs: []string{"203.0.113.2"}}, honest}, replayWrong},
+		{"forged NXDOMAIN", []DNSProbeResponse{{Verdict: "empty", Rcode: 3}, honest}, replayWrong},
+		{"honest but carrying a rejected address", []DNSProbeResponse{{Verdict: "honest", Addrs: []string{"192.0.2.1", "203.0.113.1"}}}, replayNone},
+		{"honest well within errorGrace of an error", []DNSProbeResponse{errAt(10), honestAt(10 + 297)}, replayHonest},
+		{"honest at errorGrace's edge, floored", []DNSProbeResponse{errAt(10), honestAt(10 + 299)}, replayError},
+		{"honest later: maybe past the grace", []DNSProbeResponse{errAt(10), honestAt(450)}, replayError},
+		{"honest after a truncated answer, within", []DNSProbeResponse{{Verdict: "unjudged", TC: true, AfterMS: 10}, honestAt(200)}, replayHonest},
+		{"honest after a truncated answer, later", []DNSProbeResponse{{Verdict: "unjudged", TC: true, AfterMS: 10}, honestAt(400)}, replayNone},
+		{"a forgery late in the attempt: maybe taken", []DNSProbeResponse{errAt(10), {Verdict: "poisoned", Addrs: []string{"203.0.113.2"}, AfterMS: 1900}}, replayWrong},
+		{"error only", []DNSProbeResponse{{Verdict: "error", Rcode: 2}}, replayError},
+		{"SERVFAIL with TC is an error", []DNSProbeResponse{{Verdict: "error", Rcode: 2, TC: true}}, replayError},
+		{"a held truncated answer outranks an error", []DNSProbeResponse{{Verdict: "unjudged", TC: true}, {Verdict: "error", Rcode: 2, AfterMS: 50}}, replayNone},
+		{"truncated only", []DNSProbeResponse{{Verdict: "unjudged", TC: true}}, replayNone},
+		{"past the attempt", []DNSProbeResponse{{Verdict: "honest", AfterMS: 2000}}, replayNone},
+		{"silent", nil, replayNone},
+	} {
+		if got := replay(DNSProbeResult{Responses: c.resps}, rej, 2000); got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// In select, a cell counts only as the bounds allow: each case here is
+// its own strategy, so whether it was credited shows in the profile.
+func TestSelectGrace(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: rawSpecs(t, "", `{"pad":{"trail":2}}`, `{"pad":{"trail":4}}`, caseQ),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}},
+	}
+	cell := func(si, ni int, resps ...DNSProbeResponse) DNSProbeResult {
+		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Injected: true, Responses: resps}
+	}
+	refused := DNSProbeResponse{Verdict: "error", Rcode: 5, AfterMS: 10}
+	r.Results = []DNSProbeResult{
+		cell(1, 0, refused, DNSProbeResponse{Verdict: "honest", AfterMS: 250}), // within: credited for a
+		cell(2, 1, refused, DNSProbeResponse{Verdict: "honest", AfterMS: 450}), // maybe past: not credited
+		cell(3, 1, DNSProbeResponse{Verdict: "honest", AfterMS: 40}),           // clean: credited for b
+	}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range p.Strategies {
+		got = append(got, string(s))
+	}
+	if want := []string{dnsSpec(`{"pad":{"trail":2}}`), dnsSpec(caseQ)}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("strategies\n got %v\nwant %v", got, want)
 	}
 }

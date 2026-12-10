@@ -86,8 +86,11 @@ type DNSProbeReport struct {
 	Started time.Time `json:"started"`
 	// Incomplete is set when the probe was cut short: queries it didn't
 	// run are "skipped". SelectDNSProfile refuses such a report.
-	Incomplete bool              `json:"incomplete,omitempty"`
-	QType      uint16            `json:"qtype"`
+	Incomplete bool   `json:"incomplete,omitempty"`
+	QType      uint16 `json:"qtype"`
+	// WaitMS is how long each query was listened to: select can't judge
+	// an attempt longer than it.
+	WaitMS     int64             `json:"wait_ms,omitempty"`
 	Resolvers  []string          `json:"resolvers"`
 	Strategies []json.RawMessage `json:"strategies"`
 	Names      []DNSProbeName    `json:"names"`
@@ -219,7 +222,7 @@ func ProbeDNS(ctx context.Context, cfg DNSProbeConfig) (*DNSProbeReport, error) 
 		}
 		progs[i] = p
 	}
-	rep := &DNSProbeReport{Country: cfg.Country, Started: time.Now().UTC(), QType: cfg.QType, Strategies: cfg.Strategies}
+	rep := &DNSProbeReport{Country: cfg.Country, Started: time.Now().UTC(), QType: cfg.QType, WaitMS: cfg.Wait.Milliseconds(), Strategies: cfg.Strategies}
 	for _, r := range cfg.Resolvers {
 		rep.Resolvers = append(rep.Resolvers, r.String())
 	}
