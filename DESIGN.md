@@ -2348,36 +2348,80 @@ the stack builds the content, a pluggable backend applies the rules.
   a network change, an exchange in flight across it recording nothing. The
   resolvers are the caller's: lantern-box's `dnspool` wraps a client with
   its locale's list, and `interop`'s live test takes them from
-  `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged. G3b3 supplies
-  those lists. A `DNSProfile` is the data for one country: resolvers,
-  strategies (specs, null meaning unshaped) and addresses to reject.
-  `ClientConfig` compiles it into a `DNSClientConfig` whose `Accept` refuses
-  an answer carrying an address in the reject list, so the client keeps
-  listening for the real one. There is no global list: every range an
-  injector answers with is some public name's answer somewhere (loopback for
-  localtest.me and blocklists, 0.0.0.0 and private ranges for nip.io,
-  multicast for IANA's MCAST.NET), so even Iran's 10.10.34.0/24 is in Iran's
-  measured list, and no entry may span more than a /8 of IPv4 or a /32 of
-  IPv6. An injector that forges NXDOMAIN or an empty answer isn't caught
-  this way: an answer without addresses passes. Profiles are measured, not
-  written by hand: `glamour dns probe`, run in-country, sends every test
-  name under every strategy, and unshaped, to every candidate resolver
-  (Soar's per-country lists, passed in as data), and records every response
-  that pairs, not only the first, and when it came. Each is judged against a
-  trusted path, DoH through a proxy out of the country: honest if an address
-  matches the trusted answer's or lies in the same AS (looked up over the
-  same path, from Team Cymru's DNS), poisoned if none does. `glamour dns
-  select` turns a report into a profile: the resolvers that answered
-  honestly, strategies picked greedily to cover the most (resolver, name)
-  pairs, unshaped last if it works anywhere, and as the reject list the
-  addresses all three kinds of evidence hold against: poisoned for two or
-  more unrelated names, never in any trusted answer, and, from in-country,
-  completing no TLS handshake with a valid certificate for any of those
-  names. One differing answer isn't enough, as CDNs and in-ISP caches answer
-  in-country with addresses in other ASes, and an address on the list is
-  refused for every name. G3b4 delivers it: lantern-cloud's per-country DNS
-  section carries the profile, and a lantern-box DNS server type wraps a
-  `DNSClient` as a `dnspool` member.
+  `GLAMOUR_DNS_RESOLVERS`, so it runs in-country unchanged, as does its
+  probe test, with `GLAMOUR_DNS_NAMES`, `GLAMOUR_DOH` and
+  `GLAMOUR_DOH_PROXY`. G3b3 supplies those lists. A `DNSProfile` is the data
+  for one country: resolvers, strategies (specs, null meaning unshaped) and
+  addresses to reject. `ClientConfig` compiles it into a `DNSClientConfig`
+  whose `Accept` refuses an answer carrying an address in the reject list,
+  so the client keeps listening for the real one. There is no global list:
+  every range an injector answers with is some public name's answer
+  somewhere (loopback for localtest.me and blocklists, 0.0.0.0 and private
+  ranges for nip.io, multicast for IANA's MCAST.NET), so even Iran's
+  10.10.34.0/24 is in Iran's measured list, and no entry may span more than
+  a /8 of IPv4 or a /32 of IPv6. An injector that forges NXDOMAIN or an
+  empty answer isn't caught this way: an answer without addresses passes.
+  Profiles are measured, not written by hand: `glamour dns probe`, run
+  in-country, sends every test name under every strategy, and unshaped, to
+  every candidate resolver (Soar's per-country lists, passed in as data),
+  and records every response that pairs, not only the first, and when it
+  came, for the whole wait (ended early only by an answer wholly of the
+  trusted answer's own addresses, as the GFW's injection pool holds real
+  platforms' addresses), judging them after. Each is judged against a
+  trusted path, DoH through a proxy out of the country (HTTPS only, no
+  redirect followed, a truncated, failed or undecodable answer no evidence).
+  An answer is honest if an address is the trusted answer's, or in its /24
+  (/48), or serves the name: a TLS handshake for it, run through the same
+  proxy so the censor can't make a real server look dead, presents a valid
+  certificate. Each address is checked once a probe for each name; the CLI
+  runs no check without `--proxy`, and `DNSTLSCheck` with no transport
+  follows the environment's proxy, which may be none; it gives no answer
+  through an HTTPS proxy (whose own certificate it would check against the
+  name) or a transport that skips verification. It is poisoned if that
+  handshake completes with a certificate that isn't, or every address lies
+  outside the trusted answer's ASes (from Team Cymru's DNS over the same
+  path); one in those ASes but otherwise unconfirmed is only unverified, as
+  forgeries come from big platforms' and CDNs' ASes too. A TLS check that
+  doesn't complete, or an AS lookup that fails, is no evidence either way. A
+  probe cut short returns its report marked incomplete. `glamour dns select`
+  turns a complete report into a profile. It counts an answer as a client
+  would get it, replaying each query's responses in order: an answer
+  carrying a rejected address is refused and listened past; an error rcode
+  (truncated or not), or a truncated answer, which the client holds, starts
+  the client's grace; and the first other answer, honest or not, is the one
+  taken. The grace turns on the client's smoothed round trip, so select uses
+  its bounds, never under 300 ms nor past the attempt (2 s or the probe's
+  wait if shorter, or the timeout select is given, no longer than that wait;
+  the profile records it for the client): an honest answer after the grace
+  starts counts only within 300 ms, where the client surely listens, a
+  truncated answer outranks an error only if it came before the error or
+  within those 300 ms of the grace's start, and a wrong one counts as taken
+  anywhere in the attempt, timed, as the client's attempt is, from before
+  the dial. So select neither credits what a client might not reach nor
+  misses a forgery it might take. The profile holds the resolvers that
+  answered honestly so, and the strategies that did, ranked by the
+  (resolver, name) pairs they answered honestly, ties going to the one with
+  fewer pairs where an error or truncated answer may end the lookup instead
+  (an approximation: a client gives up at a resolver on one error from a
+  strategy recent there, so an erroring strategy ranked first can cost
+  lookups a later one would answer), unshaped last if it answered anywhere.
+  A resolver that gave every strategy a wrong answer (poisoned, or a forged
+  NXDOMAIN or empty answer) for a name lies about it whatever the shape, so
+  it is left out and its lies count against no strategy. A strategy whose
+  wrong answer a client would take at any other resolver kept is left out,
+  as taking one ends a lookup wrongly, its drops worked out afresh until the
+  resolvers kept settle; leaving out a good strategy over a misjudged answer
+  is the safe way to fail, as the client has the others. Beyond that the
+  order isn't tuned to the client's give-up rules: it learns at runtime
+  which strategies answer where, keeping those first. The reject list holds
+  the addresses all three kinds of evidence hold against: poisoned for two
+  or more names, never in any trusted answer, and a completed TLS check
+  showing no valid certificate for any of those names. One differing answer
+  isn't enough, as CDNs and in-ISP caches answer in-country with addresses
+  in other ASes, and an address on the list is refused for every name. G3b4
+  delivers it: lantern-cloud's per-country DNS section carries the profile,
+  and a lantern-box DNS server type wraps a `DNSClient` as a `dnspool`
+  member.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape

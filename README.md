@@ -73,6 +73,9 @@ rule, which reshapes a client's own plaintext DNS queries through a
 to resolvers you choose and learns which strategies each one answers. A
 `DNSProfile` holds one country's resolvers, strategies and poisoned
 addresses, and builds a `DNSClientConfig` whose `Accept` refuses them.
+`glamour dns probe`, run in-country, measures every strategy at every
+candidate resolver against a trusted DoH path (`DoHResolver`, through a
+proxy), and `glamour dns select` turns its report into a profile.
 `defs` names step lists for rules to reuse (§17.3). A def declares its
 `params`, each with a default distribution, and writes `{"param": "n"}`
 wherever a distribution goes; a rule's step

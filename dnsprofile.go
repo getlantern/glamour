@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // DNSProfile is what a DNSClient needs for one country (§17.6): resolvers
@@ -23,6 +24,10 @@ type DNSProfile struct {
 	Strategies []json.RawMessage `json:"strategies,omitempty"`
 	// Reject lists addresses or prefixes whose answers are poisoned.
 	Reject []string `json:"reject,omitempty"`
+	// TimeoutMS is the attempt the strategies were chosen for, in ms;
+	// ClientConfig sets it as the client's Timeout. Zero leaves the
+	// client's default.
+	TimeoutMS int `json:"timeout_ms,omitempty"`
 }
 
 // ParseDNSProfile parses and checks a profile: every resolver and reject
@@ -39,8 +44,10 @@ func ParseDNSProfile(b []byte) (*DNSProfile, error) {
 }
 
 // ClientConfig compiles the profile into a DNSClientConfig, with an Accept
-// that refuses answers carrying a rejected address (DNSAccept).
-// The caller may set the rest: Timeout, Dial, Seed.
+// that refuses answers carrying a rejected address (DNSAccept) and the
+// profile's Timeout. The caller may set the rest: Dial, Seed. A shorter
+// Timeout than the profile's drops answers its strategies were chosen
+// for.
 func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 	var cfg DNSClientConfig
 	if len(p.Resolvers) == 0 {
@@ -54,7 +61,7 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 		cfg.Resolvers = append(cfg.Resolvers, ap)
 	}
 	for i, raw := range p.Strategies {
-		if string(raw) == "null" {
+		if specIdentity(raw) == "null" {
 			cfg.Strategies = append(cfg.Strategies, nil)
 			continue
 		}
@@ -83,8 +90,15 @@ func (p *DNSProfile) ClientConfig() (DNSClientConfig, error) {
 		reject = append(reject, pf)
 	}
 	cfg.Accept = DNSAccept(reject)
+	if p.TimeoutMS < 0 || p.TimeoutMS > int(maxDNSProfileTimeout/time.Millisecond) {
+		return cfg, errors.New("glamour: dns profile: timeout_ms must be 0 to 30000")
+	}
+	cfg.Timeout = time.Duration(p.TimeoutMS) * time.Millisecond
 	return cfg, nil
 }
+
+// maxDNSProfileTimeout bounds a profile's attempt.
+const maxDNSProfileTimeout = 30 * time.Second
 
 // Reject entries are refused for every name, so a profile may not reject
 // more than a /8 of IPv4 or a /32 of IPv6 at once.
