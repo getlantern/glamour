@@ -23,22 +23,16 @@ type DNSSelectOptions struct {
 // SelectDNSProfile turns a probe's report into a profile (§17.6):
 //   - resolvers that gave an honest answer for some name, the ones that
 //     did for the most names first;
-//   - shaped strategies picked greedily, each covering the most (resolver,
-//     name) pairs no earlier pick answered honestly; then, as fallbacks
-//     should the censor learn a shape, every other shaped one that answered
-//     honestly somewhere, the most honest first; then unshaped if it
-//     answered honestly anywhere;
+//   - strategies that answered honestly somewhere, ranked by the
+//     (resolver, name) pairs they answered honestly, unshaped last; any
+//     whose wrong answer a client would take anywhere is left out;
 //   - as the reject list, the addresses all three kinds of evidence hold
 //     against: poisoned for two or more names, in no trusted answer, and
 //     presenting no valid certificate for any of those names over TLS
 //     while some check completed.
 //
-// A (resolver, strategy, name) counts as answered honestly only if a
-// client with that reject list gets the honest answer (replay); one whose
-// wrong answer it would take ends the lookup at that resolver, as does an
-// error rcode or truncated answer from a strategy that answered there (a
-// warm client's recent one), or two error rcodes. It refuses an
-// incomplete report.
+// An answer counts as a client would get it, the query's responses
+// replayed in order (replay). It refuses an incomplete report.
 func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error) {
 	if r.Incomplete {
 		return nil, errors.New("glamour: dns select: the probe was cut short; probe again")
@@ -79,23 +73,24 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 		return nil, errors.New("glamour: dns select: the timeout is longer than the probe listened (its wait)")
 	}
 	tms := timeout.Milliseconds()
-	// Each cell as the client would end it (replay): honest, a wrong
-	// answer it may take, an error rcode, or nothing.
-	honest, errored, wrong, truncated := map[key]bool{}, map[key]bool{}, map[key]bool{}, map[key]bool{}
+	// Each cell as the client would end it (replay). A strategy whose
+	// wrong answer the client would take anywhere is left out: taking it
+	// ends a lookup wrongly, wherever the strategy runs.
+	honest, forgeryProne := map[key]bool{}, map[int]bool{}
 	for _, res := range r.Results {
 		if !inRange(res) {
 			continue
 		}
-		k := key{res.Resolver, res.Strategy, res.Name}
 		switch replay(res, rejected, tms) {
 		case replayHonest:
-			honest[k] = true
+			honest[key{res.Resolver, res.Strategy, res.Name}] = true
 		case replayWrong:
-			wrong[k] = true
-		case replayError:
-			errored[k] = true
-		case replayTruncated:
-			truncated[k] = true
+			forgeryProne[res.Strategy] = true
+		}
+	}
+	for k := range honest {
+		if forgeryProne[k.si] {
+			delete(honest, k)
 		}
 	}
 	// Resolvers: by names answered honestly, then honest cells, then order.
@@ -135,107 +130,13 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	for _, s := range rs {
 		p.Resolvers = append(p.Resolvers, r.Resolvers[s.ri])
 	}
-	// Strategies: a greedy cover of the kept resolvers' (resolver, name)
-	// pairs, shaped first.
-	covered := map[[2]int]bool{}
-	used := map[int]bool{}
-	// A warm client holds a strategy as recent at a resolver once it has
-	// taken any answer from it there, honest or wrong (answeredAt). Then,
-	// per (resolver, name), a pick ends the lookup there (ended): with a
-	// wrong answer the client takes; with an error rcode or a truncated
-	// answer from a strategy recent there, which the client takes as the
-	// name's; or with the errorSwitches-th error rcode (errs). Later picks
-	// don't cover an ended pair. A warm client that has demoted a pick
-	// (failed lately, not answered lately) tries it later than the
-	// profile's order, which select can't see.
-	errs := map[[2]int]int{}
-	answeredAt := map[[2]int]bool{}
-	for k := range honest {
-		answeredAt[[2]int{k.ri, k.si}] = true
-	}
-	for k := range wrong {
-		answeredAt[[2]int{k.ri, k.si}] = true
-	}
-	ended := map[[2]int]bool{}
-	reached := func(ri, si, ni int) bool {
-		return honest[key{ri, si, ni}] && errs[[2]int{ri, ni}] < errorSwitches && !ended[[2]int{ri, ni}]
-	}
-	// ends reports whether pick si ends the uncovered pair (ri, ni)
-	// without covering it.
-	ends := func(ri, si, ni int) bool {
-		k, pair := key{ri, si, ni}, [2]int{ri, ni}
-		switch {
-		case reached(ri, si, ni):
-			return false
-		case wrong[k]:
-			return true
-		case (errored[k] || truncated[k]) && answeredAt[[2]int{ri, si}]:
-			return true
-		case errored[k]:
-			return errs[pair]+1 >= errorSwitches
-		}
-		return false
-	}
-	unshapedAt := map[int]bool{}
-	for si, raw := range r.Strategies {
-		if string(raw) == "null" {
-			unshapedAt[si] = true
-		}
-	}
-	for {
-		// The pick covering the most pairs net of those it ends, which a
-		// later pick might have covered.
-		best, bestScore := -1, 0
-		for si := range r.Strategies {
-			if used[si] || unshapedAt[si] {
-				continue
-			}
-			gain, lost := 0, 0
-			for _, s := range rs {
-				for ni := range r.Names {
-					pair := [2]int{s.ri, ni}
-					if covered[pair] || ended[pair] {
-						continue
-					}
-					if reached(s.ri, si, ni) {
-						gain++
-					} else if ends(s.ri, si, ni) {
-						lost++
-					}
-				}
-			}
-			if gain > 0 && (best < 0 || gain-lost > bestScore) {
-				best, bestScore = si, gain-lost
-			}
-		}
-		if best < 0 {
-			break
-		}
-		used[best] = true
-		p.Strategies = append(p.Strategies, r.Strategies[best])
-		for _, s := range rs {
-			for ni := range r.Names {
-				pair := [2]int{s.ri, ni}
-				switch {
-				case covered[pair] || ended[pair]:
-				case reached(s.ri, best, ni):
-					covered[pair] = true
-				case ends(s.ri, best, ni):
-					ended[pair] = true
-				case errored[key{s.ri, best, ni}]:
-					errs[pair]++
-				}
-			}
-		}
-	}
-	// Then, as fallbacks should the censor learn a shape, every other one
-	// that answered honestly somewhere, the most honest first.
+	// Strategies: ranked by the (resolver, name) pairs they answer
+	// honestly at the kept resolvers, most first, unshaped last. Errors
+	// only cost the client time, and it learns at runtime which answer
+	// where, so the order isn't tuned to its give-up rules.
 	type sscore struct{ si, n int }
-	var rest []sscore
-	for si := range r.Strategies {
-		if used[si] || unshapedAt[si] {
-			continue
-		}
+	var shaped, unshaped []sscore
+	for si, raw := range r.Strategies {
 		n := 0
 		for _, s := range rs {
 			for ni := range r.Names {
@@ -244,26 +145,19 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 				}
 			}
 		}
-		if n > 0 {
-			rest = append(rest, sscore{si, n})
+		switch {
+		case n == 0:
+		case string(raw) == "null":
+			unshaped = append(unshaped, sscore{si, n})
+		default:
+			shaped = append(shaped, sscore{si, n})
 		}
 	}
-	sort.SliceStable(rest, func(a, b int) bool { return rest[a].n > rest[b].n })
-	for _, x := range rest {
+	sort.SliceStable(shaped, func(a, b int) bool { return shaped[a].n > shaped[b].n })
+	for _, x := range shaped {
 		p.Strategies = append(p.Strategies, r.Strategies[x.si])
 	}
-	if func() bool {
-		for si := range unshapedAt {
-			for _, s := range rs {
-				for ni := range r.Names {
-					if honest[key{s.ri, si, ni}] {
-						return true
-					}
-				}
-			}
-		}
-		return false
-	}() {
+	if len(unshaped) > 0 {
 		p.Strategies = append(p.Strategies, json.RawMessage("null"))
 	}
 	p.Reject = reject
@@ -276,7 +170,7 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 const (
 	replayNone      = iota // silence, or only answers the client refuses: it moves on
 	replayHonest           // the client takes an honest answer
-	replayWrong            // the client takes a wrong one: a forged NXDOMAIN, an unrejected forgery
+	replayWrong            // the client takes one judged wrong: a forged NXDOMAIN, an unrejected forgery
 	replayError            // an error rcode, its grace run out: the next strategy
 	replayTruncated        // only a held truncated answer: a warm client returns it, a cold one moves on
 )
@@ -322,8 +216,12 @@ func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int
 		if anyRejected(pr, rejected) {
 			continue
 		}
-		if pr.Verdict != probeVerdictHonest {
+		switch pr.Verdict {
+		case probeVerdictPoisoned, probeVerdictEmpty:
 			return replayWrong
+		case probeVerdictHonest:
+		default:
+			return replayNone // taken, but unverified or unjudged: not credited, not proved wrong
 		}
 		if graceFrom < 0 || pr.AfterMS-graceFrom < sure {
 			return replayHonest
