@@ -274,11 +274,11 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 }
 
 const (
-	replayNone   = iota // silence, or only answers the client refuses: it moves on
-	replayHonest        // the client takes an honest answer
-	replayWrong         // the client takes a wrong one: a forged NXDOMAIN, an unrejected forgery
-	replayError         // an error rcode, its grace run out: the next strategy
-	replayTruncated     // only a held truncated answer: a warm client returns it, a cold one moves on
+	replayNone      = iota // silence, or only answers the client refuses: it moves on
+	replayHonest           // the client takes an honest answer
+	replayWrong            // the client takes a wrong one: a forged NXDOMAIN, an unrejected forgery
+	replayError            // an error rcode, its grace run out: the next strategy
+	replayTruncated        // only a held truncated answer: a warm client returns it, a cold one moves on
 )
 
 // replay is how a client with the reject list ends res, its responses in
