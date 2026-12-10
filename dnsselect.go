@@ -140,6 +140,10 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 	// resolver for that name, so later picks don't cover it; nor do they
 	// after a pick whose wrong answer the client takes (ended).
 	errs := map[[2]int]int{}
+	answeredAt := map[[2]int]bool{} // (resolver, strategy): honest there for some name
+	for k := range honest {
+		answeredAt[[2]int{k.ri, k.si}] = true
+	}
 	ended := map[[2]int]bool{}
 	reached := func(ri, si, ni int) bool {
 		return honest[key{ri, si, ni}] && errs[[2]int{ri, ni}] < errorSwitches && !ended[[2]int{ri, ni}]
@@ -181,6 +185,11 @@ func SelectDNSProfile(r *DNSProbeReport, o DNSSelectOptions) (*DNSProfile, error
 				case reached(s.ri, best, ni):
 					covered[pair] = true
 				case wrong[key{s.ri, best, ni}]:
+					ended[pair] = true
+				case errored[key{s.ri, best, ni}] && answeredAt[[2]int{s.ri, best}]:
+					// An error from a strategy that answered at the resolver,
+					// which a warm client holds as recent there, is the
+					// name's: the client gives up on the resolver at once.
 					ended[pair] = true
 				case errored[key{s.ri, best, ni}]:
 					errs[pair]++

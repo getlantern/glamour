@@ -2401,14 +2401,16 @@ the stack builds the content, a pluggable backend applies the rules.
   misses a forgery it might take. The profile holds the resolvers that
   answered honestly so, strategies picked greedily to cover the most
   (resolver, name) pairs (none credited at a resolver for a name past two
-  earlier picks that drew an error rcode there, or one whose wrong answer
-  the client takes, as it gets no further), then every other shape that
-  answered honestly somewhere as fallbacks, should the censor learn one (the
-  client tries them all within its budget), unshaped last if it works
-  anywhere, and as the reject list the addresses all three kinds of evidence
-  hold against: poisoned for two or more names, never in any trusted answer,
-  and a completed TLS check showing no valid certificate for any of those
-  names. One differing answer isn't enough, as CDNs and in-ISP caches answer
+  earlier picks that drew an error rcode there, or one such pick that
+  answered at the resolver for another name (a warm client holds it as
+  recent there, so its error is the name's), or one whose wrong answer the
+  client takes, as it gets no further), then every other shape that answered
+  honestly somewhere as fallbacks, should the censor learn one (the client
+  tries them all within its budget), unshaped last if it works anywhere, and
+  as the reject list the addresses all three kinds of evidence hold against:
+  poisoned for two or more names, never in any trusted answer, and a
+  completed TLS check showing no valid certificate for any of those names.
+  One differing answer isn't enough, as CDNs and in-ISP caches answer
   in-country with addresses in other ASes, and an address on the list is
   refused for every name. G3b4 delivers it: lantern-cloud's per-country DNS
   section carries the profile, and a lantern-box DNS server type wraps a

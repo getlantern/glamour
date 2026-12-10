@@ -1028,3 +1028,32 @@ func TestProbeDNSTimesTheDial(t *testing.T) {
 		t.Fatalf("%v %+v", err, rep.Results)
 	}
 }
+
+// An error from a strategy that answered at the resolver ends it for that
+// name in a warm client, which holds that strategy as recent there: a
+// later pick's honest answer isn't reached.
+func TestSelectWarmErrorEnds(t *testing.T) {
+	r := &DNSProbeReport{
+		Resolvers:  []string{"192.0.2.10:53"},
+		Strategies: rawSpecs(t, caseQ, `{"pad":{"trail":2}}`, `{"pad":{"trail":8}}`),
+		Names:      []DNSProbeName{{Name: "a"}, {Name: "b"}, {Name: "c"}},
+	}
+	h := func(si, ni int) DNSProbeResult {
+		return DNSProbeResult{Strategy: si, Name: ni, Verdict: "honest", Responses: []DNSProbeResponse{{Verdict: "honest"}}}
+	}
+	e := DNSProbeResult{Strategy: 0, Name: 2, Verdict: "error", Responses: []DNSProbeResponse{{Verdict: "error", Rcode: 2}}}
+	// case: a and b, an error for c; pad 2: c, unreachable after case's
+	// error once case is warm; pad 8: a and b, a fallback ahead of pad 2.
+	r.Results = []DNSProbeResult{h(0, 0), h(0, 1), e, h(1, 2), h(2, 0), h(2, 1)}
+	p, err := SelectDNSProfile(r, DNSSelectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range p.Strategies {
+		got = append(got, string(s))
+	}
+	if want := []string{dnsSpec(caseQ), dnsSpec(`{"pad":{"trail":8}}`), dnsSpec(`{"pad":{"trail":2}}`)}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got %v", got)
+	}
+}
