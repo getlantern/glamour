@@ -653,9 +653,10 @@ func (c countingConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
-// Only the trusted answer's own address, in a whole NOERROR answer, ends
-// the listening early: one merely near it (an injector's can be), or in a
-// truncated answer, doesn't.
+// Only an answer wholly of the trusted answer's own addresses, a whole
+// NOERROR answer, ends the listening early: one merely near them (an
+// injector's can be), one mixed with another address, or a truncated
+// one, doesn't.
 func TestProbeDNSStopsOnExact(t *testing.T) {
 	run := func(mode, trusted string) int32 {
 		f := newFakeResolver(t, mode)
@@ -681,6 +682,9 @@ func TestProbeDNSStopsOnExact(t *testing.T) {
 	}
 	if n := run("tc", "192.0.2.1"); n < 2 {
 		t.Errorf("a truncated answer ended the reading: %d reads", n)
+	}
+	if n := run("mixed", "192.0.2.1"); n < 2 {
+		t.Errorf("a mixed answer ended the reading: %d reads", n)
 	}
 }
 

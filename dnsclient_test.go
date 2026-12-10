@@ -39,6 +39,7 @@ type fakeResolver struct {
 	injectTC                              bool         // a truncated forged answer ahead of the real one
 	tcMulti                               bool         // only a forged truncated answer to a query of more than one question
 	badvers                               bool         // BADVERS, in OPT's extended rcode, to a query with an additional record
+	mixed                                 bool         // an answer of 192.0.2.1 and 203.0.113.9
 	refuseStream                          atomic.Bool  // only REFUSED, five of them 150 ms apart
 	queries                               atomic.Int32
 }
@@ -68,6 +69,7 @@ func newFakeResolver(t *testing.T, mode ...string) *fakeResolver {
 		f.injectTC = f.injectTC || m == "injecttc"
 		f.tcMulti = f.tcMulti || m == "tcmulti"
 		f.badvers = f.badvers || m == "badvers"
+		f.mixed = f.mixed || m == "mixed"
 	}
 	t.Cleanup(func() { pc.Close() })
 	go f.serve()
@@ -120,6 +122,13 @@ func (f *fakeResolver) serve() {
 		}
 		if f.slow {
 			time.Sleep(200 * time.Millisecond)
+		}
+		if f.mixed {
+			r := reply(0, [4]byte{192, 0, 2, 1}, true)
+			r[7] = 2
+			r = append(r, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 9)
+			f.pc.WriteTo(r, from)
+			continue
 		}
 		if f.badvers && binary.BigEndian.Uint16(q[10:]) != 0 {
 			r := reply(0, [4]byte{}, false)

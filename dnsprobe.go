@@ -67,9 +67,9 @@ type DNSProbeConfig struct {
 	// the censor can't interfere: from in-country, a blocked name's real
 	// server can look as dead as a forged address.
 	TLSCheck func(ctx context.Context, addr netip.Addr, name string) DNSTLSResult
-	// Wait is how long each query is listened to, unless the trusted
-	// answer's own address comes first; every response that pairs is
-	// recorded. Zero means 2 s.
+	// Wait is how long each query is listened to, unless an answer
+	// wholly of the trusted answer's own addresses comes first; every
+	// response that pairs is recorded. Zero means 2 s.
 	Wait time.Duration
 	// Parallel bounds the queries in flight. Zero means 16.
 	Parallel int
@@ -273,9 +273,9 @@ func ProbeDNS(ctx context.Context, cfg DNSProbeConfig) (*DNSProbeReport, error) 
 		go func() {
 			defer func() { <-sem; wg.Done() }()
 			res := DNSProbeResult{Resolver: c.ri, Strategy: c.si, Name: c.ni, Verdict: probeVerdictSilent}
-			// Collect for the whole wait, stopping early only on the
-			// trusted answer's own address, then judge: a slow check
-			// mustn't keep a later, real answer from being read.
+			// Collect for the whole wait, stopping early only on an answer
+			// wholly of the trusted answer's own addresses, then judge: a
+			// slow check mustn't keep a later, real answer from being read.
 			resps, err := probeOnce(ctx, cfg, progs[c.si], cfg.Resolvers[c.ri], cfg.Names[c.ni], trusted[c.ni].exact)
 			if err != nil {
 				res.Error = err.Error()
