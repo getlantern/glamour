@@ -207,6 +207,8 @@ func TestProbeJudge(t *testing.T) {
 		{answer(3), nx, "honest"},
 		{answer(0), nx, "empty"}, // no data, for a name that doesn't exist
 		{answer(0, "192.0.2.1"), nx, "poisoned"},
+		{answer(3, "192.0.2.1"), has, "empty"}, // an NXDOMAIN carrying the trusted address: a stub reads not-found
+		{answer(3, "192.0.2.1"), nx, "honest"}, // NXDOMAIN where the name doesn't exist, addresses aside
 		{answer(2), has, "error"},
 		{answer(0, "192.0.2.1"), nil, "unjudged"},
 		{tc, has, "unjudged"},
@@ -349,6 +351,11 @@ func dohServer(t *testing.T, a map[string]string, txt map[string]string) *httpte
 			resp[2] |= 0x02
 		case name == "short.example":
 			resp[7] = 1 // an answer advertised, but missing
+		case name == "badlen.example":
+			resp[7] = 1 // an A record of 3 bytes
+			resp = append(resp, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 3, 192, 0, 2)
+		case name == "5.2.0.192.origin.asn.cymru.com":
+			resp[3], resp[7] = 0x83, 1 // NXDOMAIN advertising an answer it lacks
 		case name == "2.2.0.192.origin.asn.cymru.com":
 			resp[3] = 0x82 // SERVFAIL
 		case name == "3.2.0.192.origin.asn.cymru.com":
@@ -416,12 +423,12 @@ func TestDoHResolver(t *testing.T) {
 	if asns, err := d.ASNs(ctx, netip.MustParseAddr("192.0.2.9")); err != nil || len(asns) != 0 {
 		t.Fatalf("no route (NXDOMAIN): %v %v", asns, err)
 	}
-	for _, a := range []netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3"), netip.MustParseAddr("192.0.2.4"), {}} {
+	for _, a := range []netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3"), netip.MustParseAddr("192.0.2.4"), netip.MustParseAddr("192.0.2.5"), {}} {
 		if asns, err := d.ASNs(ctx, a); err == nil {
 			t.Errorf("%v: a failed AS lookup read as %v", a, asns)
 		}
 	}
-	for _, n := range []string{"redirect.example", "tc.example", "short.example"} {
+	for _, n := range []string{"redirect.example", "tc.example", "short.example", "badlen.example"} {
 		if _, err := d.Lookup(ctx, n, 1); err == nil {
 			t.Errorf("%s: no error", n)
 		}
@@ -935,6 +942,8 @@ func TestReplay(t *testing.T) {
 		{"error only", []DNSProbeResponse{{Verdict: "error", Rcode: 2}}, replayError},
 		{"SERVFAIL with TC is an error", []DNSProbeResponse{{Verdict: "error", Rcode: 2, TC: true}}, replayError},
 		{"a held truncated answer outranks an error", []DNSProbeResponse{{Verdict: "unjudged", TC: true}, {Verdict: "error", Rcode: 2, AfterMS: 50}}, replayNone},
+		{"a truncated answer within the grace outranks the error", []DNSProbeResponse{errAt(10), {Verdict: "unjudged", TC: true, AfterMS: 200}}, replayNone},
+		{"a truncated answer maybe past the grace doesn't", []DNSProbeResponse{errAt(10), {Verdict: "unjudged", TC: true, AfterMS: 400}}, replayError},
 		{"truncated only", []DNSProbeResponse{{Verdict: "unjudged", TC: true}}, replayNone},
 		{"past the attempt", []DNSProbeResponse{{Verdict: "honest", AfterMS: 2000}}, replayNone},
 		{"silent", nil, replayNone},
@@ -997,5 +1006,23 @@ func TestProbeTrustedExact(t *testing.T) {
 	}
 	if (*probeTrusted)(nil).exact(answer(0, "192.0.2.1")) {
 		t.Error("no trusted answer, yet exact")
+	}
+}
+
+// Response times count from before the dial, as the client's attempt
+// does.
+func TestProbeDNSTimesTheDial(t *testing.T) {
+	f := newFakeResolver(t)
+	rep, err := ProbeDNS(context.Background(), DNSProbeConfig{
+		Resolvers: []netip.AddrPort{f.addr()}, Strategies: rawSpecs(t, ""), Names: []string{"a.example"},
+		Trusted: &fakeTrusted{names: map[string][]string{"a.example": {"192.0.2.1"}}}, Wait: time.Second,
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			time.Sleep(150 * time.Millisecond)
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	})
+	if err != nil || len(rep.Results[0].Responses) != 1 || rep.Results[0].Responses[0].AfterMS < 150 {
+		t.Fatalf("%v %+v", err, rep.Results)
 	}
 }

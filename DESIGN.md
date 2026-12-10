@@ -2393,23 +2393,25 @@ the stack builds the content, a pluggable backend applies the rules.
   its bounds, never under 300 ms nor past the attempt (2 s or the probe's
   wait if shorter, or the timeout select is given, no longer than that wait;
   the profile records it for the client): an honest answer after the grace
-  starts counts only within 300 ms, where the client surely listens, and a
-  wrong one as taken anywhere in the attempt. So select neither credits what
-  a client might not reach nor misses a forgery it might take. The profile
-  holds the resolvers that answered honestly so, strategies picked greedily
-  to cover the most (resolver, name) pairs (none credited at a resolver for
-  a name past two earlier picks that drew an error rcode there, or one whose
-  wrong answer the client takes, as it gets no further), then every other
-  shape that answered honestly somewhere as fallbacks, should the censor
-  learn one (the client tries them all within its budget), unshaped last if
-  it works anywhere, and as the reject list the addresses all three kinds of
-  evidence hold against: poisoned for two or more names, never in any
-  trusted answer, and a completed TLS check showing no valid certificate for
-  any of those names. One differing answer isn't enough, as CDNs and in-ISP
-  caches answer in-country with addresses in other ASes, and an address on
-  the list is refused for every name. G3b4 delivers it: lantern-cloud's
-  per-country DNS section carries the profile, and a lantern-box DNS server
-  type wraps a `DNSClient` as a `dnspool` member.
+  starts counts only within 300 ms, where the client surely listens, a
+  truncated answer outranks an error only within those 300 ms too, and a
+  wrong one counts as taken anywhere in the attempt, timed, as the client's
+  attempt is, from before the dial. So select neither credits what a client
+  might not reach nor misses a forgery it might take. The profile holds the
+  resolvers that answered honestly so, strategies picked greedily to cover
+  the most (resolver, name) pairs (none credited at a resolver for a name
+  past two earlier picks that drew an error rcode there, or one whose wrong
+  answer the client takes, as it gets no further), then every other shape
+  that answered honestly somewhere as fallbacks, should the censor learn one
+  (the client tries them all within its budget), unshaped last if it works
+  anywhere, and as the reject list the addresses all three kinds of evidence
+  hold against: poisoned for two or more names, never in any trusted answer,
+  and a completed TLS check showing no valid certificate for any of those
+  names. One differing answer isn't enough, as CDNs and in-ISP caches answer
+  in-country with addresses in other ASes, and an address on the list is
+  refused for every name. G3b4 delivers it: lantern-cloud's per-country DNS
+  section carries the profile, and a lantern-box DNS server type wraps a
+  `DNSClient` as a `dnspool` member.
 - **HTTP.** A request template with mutations: line endings, whitespace,
   header case, order and folding, the request target's form, decoy headers.
   It needs an HTTP/1.1 transport to apply to, which glamour doesn't shape

@@ -143,7 +143,8 @@ type DNSProbeResponse struct {
 	//     none (an honest DNS64 AAAA answer reads so too, but no TLS
 	//     check runs for it, so it is never rejected);
 	//   - empty: no addresses where the trusted answer has some, or a
-	//     different rcode;
+	//     different rcode, or an NXDOMAIN carrying addresses for a name
+	//     that exists;
 	//   - error: an error rcode;
 	//   - unjudged: no trusted answer, or truncated.
 	Verdict string `json:"verdict"`
@@ -335,6 +336,8 @@ func probeOnce(ctx context.Context, cfg DNSProbeConfig, p *Program, r netip.Addr
 	}
 	wctx, cancel := context.WithTimeout(ctx, cfg.Wait)
 	defer cancel()
+	// Timed from before the dial, as the client's attempt is.
+	sent := time.Now()
 	conn, err := cfg.Dial(wctx, "udp", r.String())
 	if err != nil {
 		return nil, err
@@ -344,7 +347,6 @@ func probeOnce(ctx context.Context, cfg DNSProbeConfig, p *Program, r netip.Addr
 	defer closer()
 	deadline, _ := wctx.Deadline()
 	conn.SetDeadline(deadline)
-	sent := time.Now()
 	if _, err := conn.Write(shaped); err != nil {
 		return nil, err
 	}
@@ -529,6 +531,13 @@ func (j *probeJudge) judge(ctx context.Context, r probeResp, t *probeTrusted, na
 	case len(addrs) == 0:
 		pr.Verdict = probeVerdictEmpty
 		if len(t.Addrs) == 0 && pr.Rcode == t.Rcode {
+			pr.Verdict = probeVerdictHonest
+		}
+	case pr.Rcode != 0:
+		// An NXDOMAIN carrying addresses: a stub reads the rcode, so it
+		// doesn't get them; honest only where the name doesn't exist.
+		pr.Verdict = probeVerdictEmpty
+		if pr.Rcode == t.Rcode && len(t.Addrs) == 0 {
 			pr.Verdict = probeVerdictHonest
 		}
 	default:

@@ -99,16 +99,16 @@ func (d *DoHResolver) ASNs(ctx context.Context, a netip.Addr) ([]uint32, error) 
 	if err != nil {
 		return nil, err
 	}
+	txts, err := dnsAnswerTXT(resp)
+	if err != nil {
+		return nil, err
+	}
 	switch rcode := dnsRcode(resp); rcode {
 	case 0:
 	case 3:
 		return nil, nil
 	default:
 		return nil, fmt.Errorf("glamour: doh: AS of %s: rcode %d", a, rcode)
-	}
-	txts, err := dnsAnswerTXT(resp)
-	if err != nil {
-		return nil, err
 	}
 	var out []uint32
 	for _, txt := range txts {
@@ -149,7 +149,7 @@ var errDNSMalformed = errors.New("glamour: doh: a malformed response")
 
 // dnsAnswerTXT returns the TXT answers of a response, each one's strings
 // joined, or an error if its question and answer records can't all be
-// decoded.
+// decoded, an A or AAAA record's data included.
 func dnsAnswerTXT(resp []byte) ([]string, error) {
 	if len(resp) < dnsHeaderLen {
 		return nil, errDNSMalformed
@@ -171,7 +171,7 @@ func dnsAnswerTXT(resp []byte) ([]string, error) {
 		}
 		typ := binary.BigEndian.Uint16(resp[next:])
 		rd, n := next+10, int(binary.BigEndian.Uint16(resp[next+8:]))
-		if rd+n > len(resp) {
+		if rd+n > len(resp) || typ == 1 && n != 4 || typ == 28 && n != 16 {
 			return nil, errDNSMalformed
 		}
 		if typ == 16 {

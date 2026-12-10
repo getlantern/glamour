@@ -266,7 +266,11 @@ func replay(res DNSProbeResult, rejected map[netip.Addr]bool, timeout int64) int
 		errRcode := pr.Rcode != 0 && pr.Rcode != 3
 		if errRcode || pr.TC {
 			sawError = sawError || errRcode
-			held = held || !errRcode
+			// A truncated answer outranks an error only if the client is
+			// surely still listening when it comes.
+			if !errRcode && (graceFrom < 0 || pr.AfterMS-graceFrom < sure) {
+				held = true
+			}
 			if graceFrom < 0 {
 				graceFrom = pr.AfterMS
 			}
