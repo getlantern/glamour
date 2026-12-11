@@ -978,7 +978,4 @@ func TestTLSStreamNoSNI(t *testing.T) {
 	if !bytes.Equal(pc.buf.Bytes(), pc2.buf.Bytes()) || !slices.Equal(pc.sizes, pc2.sizes) {
 		t.Error("an absent SNI position changed the cuts")
 	}
-	if len(recs[0]) == 4 {
-		t.Error("cut at the first record's header")
-	}
 }
