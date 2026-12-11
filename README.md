@@ -336,7 +336,8 @@ list. It checks:
   refuses each shape as expected.
 - Every `tls.client_hello` cut, under crypto/tls and a uTLS Chrome hello,
   against a crypto/tls server: each handshake and request completes, and
-  no record or write cut in the SNI holds the whole name.
+  under uTLS no record or write cut in the SNI holds the whole name (the
+  root module's tests check that under crypto/tls).
 
 The live DNS tests (`-tags live`) ask real resolvers:
 - `GLAMOUR_DNS_RESOLVERS` (default 8.8.8.8 and 1.1.1.1, for tests only:
