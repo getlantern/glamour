@@ -241,8 +241,8 @@ the stack, whichever it is (crypto/tls, uTLS, twiddle). Its actions are:
 
 - `split` (`field: records`): reframe the ClientHello into 2–8 TLS records;
 - `segment`: cut it, after any split, into 2–16 TCP writes, with
-  `delay_ms` between them, setting `TCP_NODELAY` where the connection, or
-  one it wraps by `Upstream()`, offers `SetNoDelay` (at most 200 ms of waits in
+  `delay_ms` between them, trying to set `TCP_NODELAY` where the
+  connection, or one it wraps by `Upstream()`, offers `SetNoDelay` (at most 200 ms of waits in
   all);
 - `choose` between those. A path takes at most one `split` and one
   `segment`.

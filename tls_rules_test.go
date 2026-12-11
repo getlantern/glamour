@@ -791,48 +791,57 @@ func (c *pausingConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// Two SetDeadline calls at once leave the socket's read and write
-// deadlines and the gate agreeing, under both wrappers.
+// Two deadline setters at once leave the socket's read and write
+// deadlines and the gate agreeing, under both wrappers, whichever setters
+// they are.
 func TestDeadlineSetters(t *testing.T) {
 	p, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2}}`)), CompileOptions{})
 	for _, wrapper := range []string{"stream", "conn"} {
-		pc := &pausingConn{paused: make(chan struct{}), release: make(chan struct{})}
-		var w net.Conn
-		var gate *writeGate
-		if wrapper == "stream" {
-			sw, _ := p.WrapStream(pc, Env{})
-			w, gate = sw, &sw.(*tlsStream).writeGate
-		} else {
-			cw, err := p.WrapConn(pc, Env{})
-			if err != nil {
-				t.Fatal(err)
+		for _, first := range []string{"SetDeadline", "SetWriteDeadline"} {
+			pc := &pausingConn{paused: make(chan struct{}), release: make(chan struct{})}
+			var w net.Conn
+			var gate *writeGate
+			if wrapper == "stream" {
+				sw, _ := p.WrapStream(pc, Env{})
+				w, gate = sw, &sw.(*tlsStream).writeGate
+			} else {
+				cw, err := p.WrapConn(pc, Env{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				w, gate = cw, &cw.writeGate
 			}
-			w, gate = cw, &cw.writeGate
-		}
-		short := time.Now().Add(time.Millisecond)
-		done := make(chan struct{})
-		go func() { w.SetDeadline(short); close(done) }()
-		<-pc.paused // the first call has set the read deadline
-		second := make(chan struct{})
-		go func() { w.SetDeadline(time.Time{}); close(second) }()
-		// The second must wait its turn: it never reaches the socket while
-		// the first is mid-way.
-		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			set := w.SetDeadline
+			if first == "SetWriteDeadline" {
+				set = w.SetWriteDeadline
+				pc.rd = time.Time{}
+			}
+			short := time.Now().Add(time.Millisecond)
+			done := make(chan struct{})
+			go func() { set(short); close(done) }()
+			<-pc.paused // the first setter has reached the socket
+			second := make(chan struct{})
+			go func() { w.SetDeadline(time.Time{}); close(second) }()
+			// The second must wait its turn: it never reaches the socket
+			// while the first is mid-way.
+			early := false
+			for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end) && !early; time.Sleep(time.Millisecond) {
+				pc.mu.Lock()
+				early = pc.calls > 1
+				pc.mu.Unlock()
+			}
+			close(pc.release)
+			<-done
+			<-second
+			if early {
+				t.Errorf("%s, %s first: a second setter reached the socket while the first was paused", wrapper, first)
+			}
 			pc.mu.Lock()
-			calls := pc.calls
-			pc.mu.Unlock()
-			if calls > 1 {
-				t.Fatalf("%s: a second setter reached the socket while the first was paused", wrapper)
+			if !pc.rd.Equal(pc.wd) || !gate.writeDeadline().Equal(pc.wd) {
+				t.Errorf("%s, %s first: read %v, write %v, gate %v", wrapper, first, pc.rd, pc.wd, gate.writeDeadline())
 			}
+			pc.mu.Unlock()
 		}
-		close(pc.release)
-		<-done
-		<-second
-		pc.mu.Lock()
-		if !pc.rd.Equal(pc.wd) || !gate.writeDeadline().Equal(pc.wd) {
-			t.Errorf("%s: read %v, write %v, gate %v", wrapper, pc.rd, pc.wd, gate.writeDeadline())
-		}
-		pc.mu.Unlock()
 	}
 }
 

@@ -286,8 +286,8 @@ type SplitSpec struct {
 }
 
 // SegmentSpec cuts a tls.client_hello unit, after any split, into Pieces
-// TCP writes, 2–16, at At's named positions and random others, waiting
-// DelayMS between writes.
+// TCP writes, 2–16, at At's named positions where the ClientHello has them
+// and random others for the rest, waiting DelayMS between writes.
 type SegmentSpec struct {
 	Pieces  *Dist    `json:"pieces"`
 	At      []string `json:"at,omitempty"`

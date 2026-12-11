@@ -2290,12 +2290,14 @@ the stack builds the content, a pluggable backend applies the rules.
     through unshaped. Its steps never change the handshake message, so the
     transcript both sides hash is the same: `split` (`field: records`)
     reframes the message into `pieces` TLS records, 2 to 8, cut at points
-    that include named positions (`tls.sni.middle`, inside the server name;
+    that include, where the hello has them (random others fill in), named
+    positions (`tls.sni.middle`, inside the server name;
     `tls.sni.start`, before the SNI extension; `tls.extensions.start`,
     before the extensions' length, where CircumVolve's record split cuts),
     each record keeping the original record version; `segment` then cuts the
     resulting bytes into `pieces` TCP writes, 2 to 16, at points that
-    include the same named positions, with `TCP_NODELAY` set and a `delay_ms` between
+    include the same named positions, with `TCP_NODELAY` set where the
+    connection allows (best effort) and a `delay_ms` between
     writes, the waits within the 200 ms shaping may hold a write (the
     socket's own I/O follows the connection's deadlines). TLS servers reassemble a
     handshake message across records, and the kernel segments. A path of
