@@ -815,7 +815,16 @@ func TestDeadlineSetters(t *testing.T) {
 		<-pc.paused // the first call has set the read deadline
 		second := make(chan struct{})
 		go func() { w.SetDeadline(time.Time{}); close(second) }()
-		time.Sleep(20 * time.Millisecond) // the second runs, or waits its turn
+		// The second must wait its turn: it never reaches the socket while
+		// the first is mid-way.
+		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			pc.mu.Lock()
+			calls := pc.calls
+			pc.mu.Unlock()
+			if calls > 1 {
+				t.Fatalf("%s: a second setter reached the socket while the first was paused", wrapper)
+			}
+		}
 		close(pc.release)
 		<-done
 		<-second
@@ -880,6 +889,13 @@ func TestTLSStreamReframedTrailingCount(t *testing.T) {
 	w, _ := p.WrapStream(sc, Env{})
 	if n, err := w.Write(in); err == nil || n != len(hello)+6 {
 		t.Errorf("%d, %v", n, err)
+	}
+	// With 20 bytes held from an earlier Write, this one counts the rest.
+	sc = &shortConn{take: len(hello) + 5 + 6}
+	w, _ = p.WrapStream(sc, Env{})
+	w.Write(in[:20])
+	if n, err := w.Write(in[20:]); err == nil || n != len(hello)+6-20 {
+		t.Errorf("after a held prefix: %d, %v", n, err)
 	}
 }
 

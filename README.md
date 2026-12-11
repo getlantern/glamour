@@ -73,9 +73,10 @@ Each rule pairs a trigger with an action tree:
 
 The compiler bounds every tree: 16 rules, 32 steps, depth 4, 8 units out and
 16 injected (a ClientHello: 8 records from a split, 16 writes from a
-segment). Shaping may hold a write for at most 200 ms, counting prelude
-gaps, its rule's gaps and delays, and a timer tick it may have to wait out;
-the socket's own I/O follows the connection's deadlines. A tree applies
+segment). Shaping adds at most 200 ms of waits to one write, counting
+prelude gaps, its rule's gaps and delays, and a timer tick it may have to
+wait out; concurrent writes queue behind each other, and the socket's own
+I/O follows the connection's deadlines. A tree applies
 whole or not at all, and every datagram it injects or copies counts against
 the per-flow budget (a ClientHello's writes have their own cap instead).
 
@@ -240,13 +241,15 @@ the stack, whichever it is (crypto/tls, uTLS, twiddle). Its actions are:
 
 - `split` (`field: records`): reframe the ClientHello into 2–8 TLS records;
 - `segment`: cut it, after any split, into 2–16 TCP writes, with
-  `TCP_NODELAY` set and `delay_ms` between them (at most 200 ms of waits in
+  `delay_ms` between them, setting `TCP_NODELAY` where the connection, or
+  one it wraps by `Upstream()`, offers `SetNoDelay` (at most 200 ms of waits in
   all);
 - `choose` between those. A path takes at most one `split` and one
   `segment`.
 
 Both cut into `pieces` pieces, so at `pieces` − 1 points: the named
-positions `at` gives, and random others. The positions are `tls.sni.middle` (inside the server name),
+positions `at` gives, where the ClientHello has them (one without an SNI
+has no SNI positions), and random others for the rest. The positions are `tls.sni.middle` (inside the server name),
 `tls.sni.start` (before the SNI extension) and `tls.extensions.start`
 (before the extensions' length). For example:
 
