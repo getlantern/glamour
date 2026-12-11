@@ -233,7 +233,7 @@ func Vocab(level int) ([]byte, error) {
 				"blocking_ms_per_write": capGapMS, "initial_growth_bytes": capInitialGrowth,
 				"pings_per_tree": capInitialPings, "defs": capDefs, "params_per_def": capDefParams,
 				"fake_acks_per_tree": 1, "decoys_per_tree": capInitialDecoys,
-				"spec_bytes": capSpecBytes,
+				"spec_bytes":  capSpecBytes,
 				"tls_records": capTLSRecords, "tls_writes": capTLSWrites, "tls_hello_bytes": capTLSHello,
 			},
 		},
