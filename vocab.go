@@ -20,7 +20,7 @@ func decoyFloor(level int) int64 {
 }
 
 // LevelMax is the highest client level this build compiles to.
-const LevelMax = levelDNS
+const LevelMax = levelTLS
 
 // VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
 // a timer event, a trigger predicate, an action, a frame insert adds, a
@@ -50,6 +50,7 @@ type VocabEntry struct {
 const (
 	uDatagram = "quic.datagram"
 	uDNS      = "dns.query"
+	uTLS      = "tls.client_hello"
 	uInitial  = "quic.initial"
 	uTimer    = "periodic_ms"
 )
@@ -59,6 +60,7 @@ var vocabEntries = []VocabEntry{
 	{Name: uInitial, Kind: "unit", Level: levelInitialRules, Doc: "each client QUIC Initial, decrypted to its frames and sealed again; dir out"},
 	{Name: uTimer, Kind: "event", Level: levelRules, Doc: "a timer rule: fires every periodic_ms while the flow carried traffic within while_active_ms, and carries no unit"},
 	{Name: uDNS, Kind: "unit", Level: levelDNS, Doc: "each of the client's own plaintext DNS queries, a stub query of one question and at most an OPT record, which a DNSShaper reshapes; dir out, and p (§17.6)"},
+	{Name: uTLS, Kind: "unit", Level: levelTLS, Doc: "the ClientHello a TLS-over-TCP stack writes first, which WrapStream reframes into records and cuts into TCP writes without changing it, so the handshake transcript holds; dir out, and p (§17.6)"},
 
 	{Name: "flow_start", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "the flow's first unit"},
 	{Name: "client_hello", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "a datagram that may carry a ClientHello (§3.1)"},
@@ -66,7 +68,7 @@ var vocabEntries = []VocabEntry{
 	{Name: "after_idle_ms", Kind: "predicate", Level: levelRules, Units: []string{uDatagram}, Doc: "the unit that resumes a flow idle this long"},
 	{Name: "nth", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial}, Doc: "units whose 1-based position among those QUIC wrote is in [lo, hi]"},
 	{Name: "carries", Kind: "predicate", Level: levelInitialRules, Units: []string{uInitial}, Doc: "client_hello: the Initial holds the ClientHello's complete 4-byte header at stream offset 0"},
-	{Name: "p", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer, uDNS}, Doc: "the percent chance the rule fires; a failed draw passes the unit to the next rule"},
+	{Name: "p", Kind: "predicate", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer, uDNS, uTLS}, Doc: "the percent chance the rule fires; a failed draw passes the unit to the next rule"},
 
 	{Name: "inject", Kind: "action", Level: levelRules, Units: []string{uDatagram, uTimer}, Class: "client_only", Fit: "exact",
 		Bound: "units: count, at most 16 injected per tree; blocking: count × gap_ms, with the rest of the write's, at most 200 ms",
@@ -79,11 +81,14 @@ var vocabEntries = []VocabEntry{
 	{Name: "delay", Kind: "action", Level: levelRules, Units: []string{uDatagram}, Class: "client_only", Fit: "exact",
 		Bound: "blocking: ms, with the rest of the write's, at most 200 ms",
 		Doc:   "holds a unit a rule created, never one QUIC wrote"},
-	{Name: "choose", Kind: "action", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer, uDNS}, Class: "client_only", Fit: "exact",
+	{Name: "choose", Kind: "action", Level: levelRules, Units: []string{uDatagram, uInitial, uTimer, uDNS, uTLS}, Class: "client_only", Fit: "exact",
 		Bound: "its costliest choice", Doc: "runs one of 2–8 step lists, picked by weight; ends its list"},
-	{Name: "split", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
-		Bound: "growth: 5 bytes per CRYPTO frame beyond QUIC's, up to pieces − 1; an SNI cut adds one more only when earlier splits already reach that count; at most 32 bytes per tree",
-		Doc:   "cuts the CRYPTO data into pieces; frames already there count, and an at position adds a cut there"},
+	{Name: "split", Kind: "action", Level: levelInitialRules, Units: []string{uInitial, uTLS}, Class: "client_only", Fit: "exact",
+		Bound: "quic.initial growth: 5 bytes per CRYPTO frame beyond QUIC's, up to pieces − 1; an SNI cut adds one more only when earlier splits already reach that count; at most 32 bytes per tree. tls.client_hello: 2–8 records, 5 bytes of header each",
+		Doc:   "cuts the CRYPTO data into pieces; frames already there count, and an at position adds a cut there. On tls.client_hello (field records), reframes the ClientHello into pieces TLS records, cut at the at positions where it has them and random others for the rest; a path takes one split"},
+	{Name: "segment", Kind: "action", Level: levelTLS, Units: []string{uTLS}, Class: "client_only", Fit: "exact",
+		Bound: "2–16 writes; blocking: (pieces − 1) × delay_ms, at most 200 ms",
+		Doc:   "cuts the ClientHello, after any split, into pieces TCP writes at the at positions where it has them and random others for the rest, waiting delay_ms between them, with TCP_NODELAY set where the connection allows; best effort, as the kernel may coalesce writes. A path takes one segment"},
 	{Name: "reorder", Kind: "action", Level: levelInitialRules, Units: []string{uInitial}, Class: "client_only", Fit: "exact",
 		Bound: "none", Doc: "keeps, reverses or shuffles the CRYPTO frames among their positions, or every frame"},
 	{Name: "insert", Kind: "action", Level: levelInitialRules, Units: []string{uInitial, uDNS},
@@ -120,8 +125,12 @@ var vocabEntries = []VocabEntry{
 	{Name: "header.reserved_bits", Kind: "field", Level: levelEngineRules, Units: []string{uInitial}, Class: "engine",
 		Doc: "the long header's two reserved bits, which a real Initial sends as zero, so the normalizer clears them; tamper takes values 1–3"},
 
-	{Name: "tls.sni.middle", Kind: "position", Level: levelInitialRules, Units: []string{uInitial},
-		Doc: "inside the ClientHello's server_name, when this unit carries it; split.at takes it once"},
+	{Name: "tls.sni.middle", Kind: "position", Level: levelInitialRules, Units: []string{uInitial, uTLS},
+		Doc: "inside the ClientHello's server_name, when this unit carries it; split.at takes it once, and on tls.client_hello segment.at too"},
+	{Name: "tls.sni.start", Kind: "position", Level: levelTLS, Units: []string{uTLS},
+		Doc: "before the ClientHello's server_name extension; split.at and segment.at take it once"},
+	{Name: "tls.extensions.start", Kind: "position", Level: levelTLS, Units: []string{uTLS},
+		Doc: "before the ClientHello's extensions' length; split.at and segment.at take it once"},
 	{Name: "before_crypto", Kind: "position", Level: levelEngineRules, Units: []string{uInitial},
 		Doc: "insert.at: before the first CRYPTO frame, or at the end without one; a decoy's default"},
 	{Name: "after_crypto", Kind: "position", Level: levelEngineRules, Units: []string{uInitial},
@@ -195,6 +204,9 @@ func Vocab(level int) ([]byte, error) {
 	if level >= levelDNS {
 		rules = append(rules, ref("rule_"+uDNS))
 	}
+	if level >= levelTLS {
+		rules = append(rules, ref("rule_"+uTLS))
+	}
 	s := obj{
 		"$schema":     "https://json-schema.org/draft/2020-12/schema",
 		"title":       fmt.Sprintf("glamour rules, glamour_v1.%d", level),
@@ -221,7 +233,8 @@ func Vocab(level int) ([]byte, error) {
 				"blocking_ms_per_write": capGapMS, "initial_growth_bytes": capInitialGrowth,
 				"pings_per_tree": capInitialPings, "defs": capDefs, "params_per_def": capDefParams,
 				"fake_acks_per_tree": 1, "decoys_per_tree": capInitialDecoys,
-				"spec_bytes": capSpecBytes,
+				"spec_bytes":  capSpecBytes,
+				"tls_records": capTLSRecords, "tls_writes": capTLSWrites, "tls_hello_bytes": capTLSHello,
 			},
 		},
 	}
@@ -406,6 +419,9 @@ func (b *vocabBuilder) build(def bool) {
 	if b.has(levelDNS) {
 		lists = append(lists, uDNS)
 	}
+	if b.has(levelTLS) {
+		lists = append(lists, uTLS)
+	}
 	if def {
 		lists = append(lists, "any")
 	}
@@ -511,6 +527,21 @@ func (b *vocabBuilder) build(def bool) {
 		d["pad_dns"+sfx] = b.action("pad", props([]string{"trail"}, obj{"trail": b.dist(1, capDNSTrail, false)}), nil)
 	}
 
+	if b.has(levelTLS) {
+		pos := obj{"enum": slices.Clone(tlsPosNames)}
+		at := obj{"type": "array", "maxItems": len(tlsPosNames), "uniqueItems": true, "items": pos}
+		d["split_tls"+sfx] = b.action("split", props([]string{"field", "pieces"}, obj{
+			"field":  obj{"const": "records"},
+			"pieces": b.dist(2, capTLSRecords, false),
+			"at":     at,
+		}), nil)
+		d["segment"+sfx] = b.action("segment", props([]string{"pieces"}, obj{
+			"pieces":   b.dist(2, capTLSWrites, false),
+			"at":       at,
+			"delay_ms": b.dist(0, capGapMS, false),
+		}), nil)
+	}
+
 	stepsOf := map[string][]string{
 		uDatagram: {"inject", "duplicate", "drop", "delay", "choose_" + uDatagram},
 		uTimer:    {"inject", "choose_" + uTimer},
@@ -522,6 +553,10 @@ func (b *vocabBuilder) build(def bool) {
 	dnsSteps := []string{"insert_dns", "encode_dns", "tamper_dns", "pad_dns"}
 	if b.has(levelDNS) {
 		stepsOf[uDNS] = append(slices.Clone(dnsSteps), "choose_"+uDNS)
+	}
+	tlsSteps := []string{"split_tls", "segment"}
+	if b.has(levelTLS) {
+		stepsOf[uTLS] = append(slices.Clone(tlsSteps), "choose_"+uTLS)
 	}
 	if def {
 		// A def's body has no unit of its own: it takes every action, and
@@ -535,6 +570,9 @@ func (b *vocabBuilder) build(def bool) {
 		}
 		if b.has(levelDNS) {
 			all = append(all, dnsSteps...)
+		}
+		if b.has(levelTLS) {
+			all = append(all, tlsSteps...)
 		}
 		stepsOf["any"] = all
 	}
@@ -708,12 +746,22 @@ func (b *vocabBuilder) triggers() {
 			"p":    p,
 		})
 	}
+	if b.has(levelTLS) {
+		b.defs["on_"+uTLS] = props([]string{"unit", "dir"}, obj{
+			"unit": obj{"const": uTLS, "x-glamour": b.entry(uTLS)},
+			"dir":  out,
+			"p":    p,
+		})
+	}
 	units := []string{uDatagram, uTimer}
 	if b.has(levelInitialRules) {
 		units = append(units, uInitial)
 	}
 	if b.has(levelDNS) {
 		units = append(units, uDNS)
+	}
+	if b.has(levelTLS) {
+		units = append(units, uTLS)
 	}
 	for _, u := range units {
 		b.defs["rule_"+u] = props([]string{"on", "do"}, obj{"on": ref("on_" + u), "do": obj{

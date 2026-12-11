@@ -957,6 +957,7 @@ but never loosen them.
 | Spec JSON size, as written and in canonical form, after defs expand (§17.3) / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
 | Defs per spec / params per def / name length (§17.3) | 16 / 8 / 32 | keeps expansion small; a def's steps count toward its rule's caps |
 | Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
+| Records a `tls.client_hello` `split` makes / TCP writes a `segment` makes / the message shaped (§17.6) | 8 / 16 / 16 KiB | a record split stays a few records; a write cut stays within the blocking cap; any record piece fits one record |
 | quic.initial tree: growth / PINGs / fake ACKs / decoys (§17.2) | 32 bytes / 4 / 1 / 2 | the growth QUIC can be asked to leave; the normalizer's stateless bounds (§3.4) |
 | `delay` per unit; blocking per write, total: the write's prelude `gap_ms`, its rules' gaps and delays, and any timer tick it waits out (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
@@ -1851,7 +1852,8 @@ rules with the same JSON-pointer edits as everything else.
    rewrite's result. Rules match only units built from what the
    transport's own stack wrote: on QUIC, the datagrams and Initials QUIC
    wrote; on TLS over TCP, each message the TLS backend builds (a content
-   unit, item 5) and each socket write the transport makes (`tcp.write`);
+   unit, item 5) and each socket write the transport makes (`tcp.write`,
+   not built yet: G3c1's `segment` cuts only the ClientHello's writes);
    on DNS, each query the resolver sends. Prelude datagrams and units any
    rule injects, copies or segments are never matched, and don't count
    toward `nth` or `every_packets`: `nth` counts what the stack wrote, per
@@ -1883,14 +1885,19 @@ rules with the same JSON-pointer edits as everything else.
    frames and positions and tamper values, onto the Initial as QUIC wrote
    it, so they keep the values the full tree chose. A `choose` draws its branch first; each branch's draws follow.
    Today's `initial` keeps its own draw order (§3.4).
-4. **Budgets.** Every unit a rule creates (`inject`, `duplicate`,
-   `segment`) counts against §5's per-flow budget of 64 datagrams and
-   64 KiB, not only preludes, so no rule turns into a flood.
-5. **Content units.** A content unit such as `tls.client_hello` is never
-   rewritten on the wire: its rules go to the backend that builds the
-   message, before the stack hashes it (§3.4, §17.6). Carriage units
-   (`quic.datagram`, `quic.initial`, `tcp.write`) are rewritten where QUIC
-   or the socket writes them, inside the framing stages (§3.2).
+4. **Budgets.** Every datagram a rule creates (`inject`, `duplicate`)
+   counts against §5's per-flow budget of 64 datagrams and 64 KiB, not
+   only preludes, so no rule turns into a flood. The count is of datagrams
+   before framing, so a copy that fragmentation splits counts once, while
+   the byte budget charges every fragment. A `tls.client_hello`'s
+   `segment` adds no bytes, and its 16-write cap bounds it instead.
+5. **Content units.** A content unit's content is never rewritten on the
+   wire: edits to a `tls.client_hello` go to the backend that builds the
+   message, before the stack hashes it (§3.4, §17.6, G3c2). Its wire steps,
+   `split` into records and `segment` into TCP writes, leave the message
+   as it was hashed, so they run in `prog.WrapStream`, beneath the stack.
+   Carriage units (`quic.datagram`, `quic.initial`) are rewritten where
+   QUIC writes them, inside the framing stages (§3.2).
 6. **Framing.** Framing wraps the units built from what QUIC wrote,
    within the same 1232-byte budget. Injected units bypass it, as prelude
    datagrams do today (§3.1), so a framed server never passes them to
@@ -1989,18 +1996,20 @@ positions alone need that level too but stay `client_only`. `split` never
 cuts a decoy. The Pakistan program adds leading PADDING and
 puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
 range, which `glamour_v1.5` allows (§17.5). A TLS-over-TCP strategy from
-§17.1 needs no new grammar, only the TLS and TCP layers:
+§17.1 needs no new grammar, only the TLS layer. Its wire steps compile
+today (`glamour_v1.9`, §17.6's G3c1):
 
 ```jsonc
 { "on": { "unit": "tls.client_hello", "dir": "out" },
   "do": [
-    { "pad": { "field": "extensions", "before": "server_name", "size": 8192 } },
-    { "split": { "field": "record", "pieces": 2, "at": ["server_name.middle"] } }
-  ] },
-{ "on": { "unit": "tcp.write", "dir": "out", "where": { "nth": 1 } },
-  "do": [{ "segment": { "at": [{ "uniform": [1, 40] }] },
-           "branches": [[], [{ "delay": { "ms": { "uniform": [10, 50] } } }]] }] }
+    { "split": { "field": "records", "pieces": 2, "at": ["tls.sni.middle"] } },
+    { "segment": { "pieces": { "uniform": [2, 4] }, "at": ["tls.sni.start"],
+                   "delay_ms": { "uniform": [10, 50] } } }
+  ] }
 ```
+
+A content edit such as an 8 KiB padding extension before the SNI comes
+with G3c2.
 
 ### 17.3 Extending the grammar
 
@@ -2271,6 +2280,41 @@ the stack builds the content, a pluggable backend applies the rules.
   - splitting the handshake across TLS records applies only to TLS over
     TCP. TLS over QUIC carries the handshake in CRYPTO frames, where
     `crypto.pieces` already cuts it.
+  - **G3c1, the wire layer, comes first:** a `tls.client_hello` unit (dir
+    out, `p`) on a stream wrapper, `prog.WrapStream`, around any
+    TLS-over-TCP connection, beneath whatever stack builds the hello:
+    sing-box's uTLS, samizdat, twiddle or `crypto/tls`. The wrapper holds
+    the first flight until it has the whole ClientHello message (from one
+    TLS handshake record or several, at most 16 KiB), lets every later byte
+    through untouched, and passes a first flight that isn't a ClientHello
+    through unshaped. Its steps never change the handshake message, so the
+    transcript both sides hash is the same: `split` (`field: records`)
+    reframes the message into `pieces` TLS records, 2 to 8, cut at points
+    that include, where the hello has them (random others fill in), named
+    positions (`tls.sni.middle`, inside the server name;
+    `tls.sni.start`, before the SNI extension; `tls.extensions.start`,
+    before the extensions' length, where CircumVolve's record split cuts),
+    each record keeping the original record version; `segment` then cuts the
+    resulting bytes into `pieces` TCP writes, 2 to 16, at points that
+    include the same named positions, with `TCP_NODELAY` set where the
+    connection allows (best effort) and a `delay_ms` between
+    writes, the waits within the 200 ms shaping may hold a write (the
+    socket's own I/O follows the connection's deadlines). TLS servers reassemble a
+    handshake message across records, and the kernel segments. A path of
+    the tree takes at most one `split` and one `segment`, so neither undoes
+    the other. The wrapper draws everything before it writes: each rule's
+    `p` until one fires, that rule's choices and piece counts in tree
+    order, then the record cuts, the write cuts and the gaps. The unit
+    is client_only, needs nothing of the server, and is `glamour_v1.9`. It
+    unifies what samizdat's fragmenter and sing-box's `tls.fragment` and
+    `record_fragment` each do their own way.
+  - **G3c2, content edits** (an SNI trailing dot, a padding extension before
+    the SNI, extension order, unknown extensions), start not from a uTLS
+    preset but from a hello harvested from a real browser, as twiddle does
+    (`getlantern/twiddle`): a synthesised hello goes stale as browsers
+    change, a harvested one can't. Where the stack has no transcript
+    (twiddle), glamour edits the harvested hello's bytes; a stack with one
+    must build the edited hello itself, before hashing it.
 - **DNS.** The `dns.query` unit (`glamour_v1.8`): a client's own plaintext
   DNS query, reshaped before it leaves, so it slips past an on-path
   injector while the resolver it is sent to still answers. Lantern's own
@@ -2473,7 +2517,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. G3c1: the `tls.client_hello` unit's wire layer, on `prog.WrapStream`: records split and TCP writes segmented, at named positions, with delays (`glamour_v1.9`); G3c2: content edits to a harvested hello. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't

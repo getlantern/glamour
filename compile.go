@@ -187,7 +187,10 @@ type Program struct {
 	// see datagrams. initRuleGrowth is the most any of them grows an Initial.
 	initRules []*rule
 	// dnsRules are the rules on dns.query, which a DNSShaper runs (§17.6).
-	dnsRules       []*rule
+	dnsRules []*rule
+	// tlsRules are the rules on tls.client_hello, which WrapStream runs
+	// (§17.6).
+	tlsRules       []*rule
 	engineRules    bool // a quic.initial rule may fake an ACK, add a decoy or tamper
 	initRuleGrowth int
 

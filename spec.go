@@ -165,7 +165,8 @@ type RuleSpec struct {
 // OnSpec is a rule's trigger: a unit with predicates, or the periodic_ms
 // timer event, which carries no unit.
 type OnSpec struct {
-	// Unit is the protocol unit the rule sees: "quic.datagram".
+	// Unit is the protocol unit the rule sees: "quic.datagram",
+	// "quic.initial", "dns.query" or "tls.client_hello".
 	Unit string `json:"unit,omitempty"`
 	// Dir is "out", from client to server. "in" is reserved.
 	Dir   string     `json:"dir,omitempty"`
@@ -225,13 +226,17 @@ type StepSpec struct {
 	Delay     *DelaySpec   `json:"delay,omitempty"`
 	Choose    []ChoiceSpec `json:"choose,omitempty"`
 	// Split, Reorder, Insert, Pad, Encode and Tamper change a quic.initial
-	// unit's frames or header.
+	// unit's frames or header. Insert, Pad, Encode and Tamper also act on a
+	// dns.query unit: its records, trailing bytes, question name and header
+	// (§17.6). Split reframes a tls.client_hello unit into records.
 	Split   *SplitSpec   `json:"split,omitempty"`
 	Reorder *ReorderSpec `json:"reorder,omitempty"`
 	Insert  *InsertSpec  `json:"insert,omitempty"`
 	Pad     *PlaceSpec   `json:"pad,omitempty"`
 	Encode  *EncodeSpec  `json:"encode,omitempty"`
 	Tamper  *TamperSpec  `json:"tamper,omitempty"`
+	// Segment cuts a tls.client_hello unit into TCP writes (§17.6).
+	Segment *SegmentSpec `json:"segment,omitempty"`
 	// Branches are the step lists for a duplicate's outputs, the original
 	// first. The last list also serves any outputs beyond those listed.
 	Branches [][]StepSpec `json:"branches,omitempty"`
@@ -261,11 +266,15 @@ type InjectSpec struct {
 	Set          []BitEdit   `json:"set,omitempty"`
 }
 
-// SplitSpec cuts the CRYPTO data of a quic.initial unit into frames.
+// SplitSpec cuts the CRYPTO data of a quic.initial unit into frames, or a
+// tls.client_hello unit into TLS records.
 type SplitSpec struct {
-	// Field is "crypto".
+	// Field is "crypto" on quic.initial, or "records" on tls.client_hello,
+	// which reframes the ClientHello into Pieces TLS records, 2–8.
 	Field string `json:"field"`
-	// Pieces is how many CRYPTO frames the data ends up in, 1–8. The
+	// Pieces, on tls.client_hello, is how many records the ClientHello is
+	// reframed into, 2–8, replacing the stack's own record boundaries.
+	// On quic.initial it is how many CRYPTO frames the data ends up in, 1–8. The
 	// frames already there count, so a split never merges them; when they
 	// already reach the draw, an SNI cut that lands inside a frame still
 	// adds one more. Each piece keeps its frame's varint widths, which start
@@ -273,8 +282,19 @@ type SplitSpec struct {
 	// the tree doesn't apply.
 	Pieces *Dist `json:"pieces"`
 	// At lists symbolic cut positions: "tls.sni.middle" puts one cut inside
-	// the ClientHello's server_name when this unit carries it.
+	// the ClientHello's server_name when this unit carries it; on
+	// tls.client_hello also "tls.sni.start" (before the SNI extension) and
+	// "tls.extensions.start" (before the extensions' length).
 	At []string `json:"at,omitempty"`
+}
+
+// SegmentSpec cuts a tls.client_hello unit, after any split, into Pieces
+// TCP writes, 2–16, at At's named positions where the ClientHello has them
+// and random others for the rest, waiting DelayMS between writes.
+type SegmentSpec struct {
+	Pieces  *Dist    `json:"pieces"`
+	At      []string `json:"at,omitempty"`
+	DelayMS *Dist    `json:"delay_ms,omitempty"`
 }
 
 // ReorderSpec reorders a quic.initial unit's frames.

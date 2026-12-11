@@ -35,11 +35,54 @@ type Conn struct {
 	udp  bool
 	rbuf []byte
 
+	writeGate
+}
+
+// writeGate tracks a connection's write deadline and closing, so a wait
+// between writes ends at the deadline or on Close.
+type writeGate struct {
 	closed atomic.Bool
 	done   chan struct{} // closed by Close; interrupts gap waits
 	dlMu   sync.Mutex
 	wdl    time.Time     // write deadline (zero for none); keeps its monotonic reading
 	wdlCh  chan struct{} // signalled when the write deadline changes
+	setMu  sync.Mutex    // orders deadline setters, socket and gate together
+}
+
+// setDeadline sets a deadline on the socket with set, then, if the socket
+// took it, as the write deadline here, one setter at a time, so the two
+// never disagree. set sets the write deadline, and the read deadline too
+// for SetDeadline (bothDeadlines).
+func (c *writeGate) setDeadline(t time.Time, set func(time.Time) error) error {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
+	if err := set(t); err != nil {
+		return err
+	}
+	c.setWriteDeadline(t)
+	return nil
+}
+
+// bothDeadlines sets c's read deadline, then its write deadline, so that
+// a setter's error says whether the write deadline took.
+func bothDeadlines(c net.Conn) func(time.Time) error {
+	return func(t time.Time) error {
+		if err := c.SetReadDeadline(t); err != nil {
+			return err
+		}
+		return c.SetWriteDeadline(t)
+	}
+}
+
+func newWriteGate() writeGate {
+	return writeGate{done: make(chan struct{}), wdlCh: make(chan struct{}, 1)}
+}
+
+// shut marks the gate closed, ending any wait.
+func (c *writeGate) shut() {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.done)
+	}
 }
 
 // WrapConn shapes a connected UDP socket for one peer, normally as
@@ -56,7 +99,7 @@ func (p *Program) WrapConn(c net.Conn, e Env) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), done: make(chan struct{}), wdlCh: make(chan struct{}, 1), oversize: isOversize, udp: uc != nil}, nil
+	return &Conn{c: c, clock: clockFn, df: df, f: f, rbuf: make([]byte, capWire+1, capWire+17), writeGate: newWriteGate(), oversize: isOversize, udp: uc != nil}, nil
 }
 
 // DontFragment reports whether the socket underneath drops oversized
@@ -108,7 +151,7 @@ func (c *Conn) send() (int, error) {
 // allows, and returns at once if the connection is closed.
 // A deadline changed during the wait (the usual way to abort a blocked
 // write) takes effect at once.
-func (c *Conn) wait(d time.Duration) error {
+func (c *writeGate) wait(d time.Duration) error {
 	end := time.Now().Add(d)
 	for {
 		left, err := time.Until(end), error(nil)
@@ -244,9 +287,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 func (c *Conn) Close() error {
 	// Close the socket before taking the write lock: a write blocked under
 	// backpressure holds it, and only closing the socket unblocks it.
-	if c.closed.CompareAndSwap(false, true) {
-		close(c.done)
-	}
+	c.shut()
 	err := c.c.Close()
 	c.tmu.Lock()
 	if c.timer != nil {
@@ -260,17 +301,16 @@ func (c *Conn) Close() error {
 func (c *Conn) LocalAddr() net.Addr  { return c.c.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.c.RemoteAddr() }
 func (c *Conn) SetDeadline(t time.Time) error {
-	c.setWriteDeadline(t)
-	return c.c.SetDeadline(t)
+	return c.setDeadline(t, bothDeadlines(c.c))
 }
 
-func (c *Conn) writeDeadline() time.Time {
+func (c *writeGate) writeDeadline() time.Time {
 	c.dlMu.Lock()
 	defer c.dlMu.Unlock()
 	return c.wdl
 }
 
-func (c *Conn) setWriteDeadline(t time.Time) {
+func (c *writeGate) setWriteDeadline(t time.Time) {
 	c.dlMu.Lock()
 	c.wdl = t
 	c.dlMu.Unlock()
@@ -281,8 +321,7 @@ func (c *Conn) setWriteDeadline(t time.Time) {
 }
 func (c *Conn) SetReadDeadline(t time.Time) error { return c.c.SetReadDeadline(t) }
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	c.setWriteDeadline(t)
-	return c.c.SetWriteDeadline(t)
+	return c.setDeadline(t, c.c.SetWriteDeadline)
 }
 
 // findUDPConn unwraps c to the *net.UDPConn underneath, following the
