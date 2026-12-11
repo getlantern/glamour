@@ -153,7 +153,10 @@ func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
 		if len(b)-off-5 < n {
 			// Hold the rest only if the handshake bytes so far can still
 			// begin a ClientHello this wrapper shapes.
-			return nil, true, helloHeaderFits(append(slices.Clone(h.msg), b[off+5:]...))
+			var hdr [4]byte
+			k := copy(hdr[:], h.msg)
+			k += copy(hdr[k:], b[off+5:])
+			return nil, true, helloHeaderFits(hdr[:k])
 		}
 		if len(h.msg) > 0 {
 			h.framing = append(h.framing, len(h.msg))

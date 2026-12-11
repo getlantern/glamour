@@ -348,7 +348,8 @@ func TestTLSStreamFlights(t *testing.T) {
 	// A partial record whose handshake bytes already rule out a ClientHello
 	// we shape goes out at once: another handshake type, or one declaring
 	// more than 16 KiB.
-	for _, part := range [][]byte{{0x16, 3, 1, 0, 100, 2}, {0x16, 3, 1, 0, 100, 1, 0, 0x50, 0}} {
+	for _, part := range [][]byte{{0x16, 3, 1, 0, 100, 2}, {0x16, 3, 1, 0, 100, 1, 0, 0x50, 0},
+		{0x16, 3, 1, 0, 2, 1, 0, 0x16, 3, 1, 0, 100, 0x50, 0}} { // the header across two records
 		w, pc := wrapPipe(t, spec)
 		if n, err := w.Write(part); err != nil || n != len(part) || !bytes.Equal(pc.buf.Bytes(), part) {
 			t.Errorf("%x: held (%d, %v, sent %x)", part, n, err, pc.buf.Bytes())
