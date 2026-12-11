@@ -50,10 +50,11 @@ dial unshaped (§5).
   pinned certificate and refuse to dial without one.
 - **`initial`** (§3.4) rewrites the frames inside the client's own QUIC
   Initials, using the strategies §4.8 collects from CircumVolve.
-- **Framing and templates** (§3.2, §17.3) describe headers field by field.
-  The kinds are consts, random runs, timestamps, tags, lengths, and from
-  later levels masked consts, `hex`, `choice` fields, varint lengths and
-  lengths of the rest.
+- **Framing and templates** (§3.2, §17.3) describe headers field by field,
+  from kinds such as consts, random runs, timestamps, tags, counters,
+  lengths and connection IDs (§17.3 lists them all), and from later levels
+  masked consts, `hex`, `choice` fields, varint lengths and lengths of the
+  rest.
 
 §4.7 summarises what the GFW and Russia's TSPU measurably do to QUIC, and
 which specs and knobs evade each.
@@ -117,7 +118,7 @@ clients whose N is at least `prog.Level()` (§8.4):
 | Level | Adds |
 |---|---|
 | 1 | Everything in §3–§16: framing, preludes, keystreams, padding, fragmentation, `transport`, `initial` |
-| 2 | `rules` on `quic.datagram` |
+| 2 | `rules` on `quic.datagram`, including `periodic_ms` timers, and `defs` |
 | 3 | `quic.initial` rules |
 | 4 | Their engine forms (`insert` ack and crypto, `tamper`), and insert's `before_crypto` and `after_crypto` positions |
 | 5 | Decoy offsets below 8192, which need a `key`: such a decoy carries a keyed tag that only a server from this level checks before stripping it (§3.4) |
@@ -132,7 +133,7 @@ clients whose N is at least `prog.Level()` (§8.4):
 | Spec | Class | What it is |
 |---|---|---|
 | `pre-initial-junk` | client_only | lantern-box `pre_initial_junk` (§4.1) |
-| `quicprelude-default` | client_only | outline-sdk quicprelude default (§4.2); warns, see below |
+| `quicprelude-default` | client_only | outline-sdk quicprelude default (§4.2); compiles with a note, see below |
 | `salamander-compat` | stock_compatible | sing-quic Salamander (§4.3) |
 | `gecko-compat` | stock_compatible | sing-quic Gecko (§4.4) |
 | `utp-bt` | engine | warren utpshape (§4.5) |
@@ -149,7 +150,8 @@ through a `DNSShaper`. Its actions are:
 - `encode` the question name, as 0x20 case or a pointer chain;
 - `insert` a question or an OPT record;
 - `tamper` header flags or counts, never the ID;
-- `pad` trailing bytes.
+- `pad` trailing bytes;
+- `choose` among step lists.
 
 `DNSResponseMatches` pairs a response with the query as the client built it.
 
@@ -164,10 +166,11 @@ resp, err := c.Exchange(ctx, query) // a stub query, shaped and sent over UDP
 **`DNSClient`** sends each query over UDP, shaped by one strategy after
 another, to the resolvers it's given:
 
-- It learns from answers only: a strategy or resolver that answered lately
-  keeps its place.
-- It never refuses a strategy or marks a resolver down, since a censor can
-  forge a refusal, an answer or silence.
+- It keeps the given order, except that a strategy or resolver that failed
+  lately without answering goes last for up to 10 minutes, then is tried
+  again in its place; one that answered lately keeps its place.
+- It never refuses a strategy or marks a resolver down for good, since a
+  censor can forge a refusal, an answer or silence.
 - It outlasts injection: it keeps listening past an answer `Accept` refuses,
   an error rcode, a truncated answer or an ICMP error.
 - A truncated answer comes back as a `*DNSTruncatedError` naming the
@@ -189,27 +192,33 @@ glamour dns probe --resolvers ir.txt,global.txt --names blocked.example,control.
 glamour dns select report.json > profile.json
 ```
 
-**`glamour dns probe`** (`ProbeDNS`) sends every name under every strategy,
-and unshaped, to every resolver. It records each response that pairs, and
+**`glamour dns probe`** (`ProbeDNS`) sends every name under every strategy
+to every resolver; the CLI always adds unshaped as a baseline. It records each response that pairs, and
 when it came, and judges it against a trusted DoH path (`DoHResolver`, with
 origin ASes from Team Cymru's DNS over the same path). The verdicts are:
 
 - **honest:** the trusted answer's address, one in its /24 (/48), or one
-  whose certificate for the name checks out over TLS through the proxy;
+  whose certificate for the name checks out over TLS through the proxy; or,
+  for a name without addresses, the trusted answer's rcode;
 - **unverified:** in the trusted answer's AS only;
-- **poisoned:** an invalid certificate, or every address outside those ASes;
-- **empty, error or unjudged.**
+- **poisoned:** an invalid certificate, every address outside those ASes, or
+  addresses for a name that has none;
+- **empty, error or unjudged**, and a query with no answer is `silent`, one
+  an interrupt cut off `skipped`.
 
 An interrupt writes the report so far, marked incomplete.
 
 **`glamour dns select`** (`SelectDNSProfile`) replays each query as a client
 would and builds the profile:
 
-- **Resolvers:** those that answered honestly. A resolver that lies to every
-  strategy about a name is left out.
+- **Resolvers:** those that answered honestly, most names first, up to
+  `--max-resolvers` (8). A resolver that gives every strategy tried (two or
+  more) a wrong answer for a name lies whatever the shape, so it is left
+  out.
 - **Strategies:** ranked by the (resolver, name) pairs they answered
-  honestly, ties going to fewer errors, unshaped last. A strategy whose
-  forgery a client would take at a kept resolver is left out.
+  honestly, ties going to fewer errors or truncated answers, unshaped last.
+  A strategy whose forgery a client would take at a kept resolver is left
+  out.
 - **Reject list:** addresses poisoned for two or more names, never in a
   trusted answer, and failing a completed TLS check.
 - **Timeout:** `--timeout` is the client's attempt, recorded in the profile.
@@ -226,7 +235,8 @@ go run ./cmd/glamour check my-spec.json         # compile; non-zero exit on erro
 go run ./cmd/glamour hash my-spec.json          # the bandit arm ID
 go run ./cmd/glamour list                       # built-in specs
 go run ./cmd/glamour vocab --level 3            # the rule grammar as a JSON Schema
-go run ./cmd/glamour dns probe ... | dns select ...
+go run ./cmd/glamour dns probe ... > report.json  # measure in-country
+go run ./cmd/glamour dns select report.json       # make a profile
 ```
 
 ## Tests
@@ -292,7 +302,13 @@ The live DNS tests (`-tags live`) ask real resolvers:
 - `GLAMOUR_DOH`, the trusted DoH URL (default Quad9);
 - `GLAMOUR_DOH_PROXY`, through which the TLS checks also run.
 
-Set all four, and they run in-country unchanged.
+`TestDNSProbeLive` reads all four, so with them set it runs in-country
+unchanged. `TestDNSClientLive` reads only the resolvers, and
+`TestDNSStrategiesLive` always asks 8.8.8.8 and 1.1.1.1.
+
+Check the network first: some networks answer every outbound UDP/53 query
+themselves (`dig @192.0.2.1 example.com` gets an answer), so these tests
+then measure the interceptor, not the resolvers they name.
 
 `TestThroughput` there prints the §13 table. On an M-series laptop over
 loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its
