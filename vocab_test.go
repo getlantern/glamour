@@ -482,7 +482,7 @@ func content(c string, size int) func(string) string {
 }
 
 func TestVocabEntriesCompile(t *testing.T) {
-	units := []string{uDatagram, uTimer, uInitial, uDNS}
+	units := []string{uDatagram, uTimer, uInitial, uDNS, uTLS}
 	for _, e := range VocabEntries(LevelMax) {
 		ex, ok := vocabExamples[e.Name]
 		if !ok {

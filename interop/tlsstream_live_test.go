@@ -3,10 +3,11 @@
 package interop
 
 import (
+	"bufio"
 	"crypto/tls"
 	"fmt"
-	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/getlantern/glamour"
 	utls "github.com/metacubex/utls"
+	"golang.org/x/net/http2"
 )
 
 // TestTLSStreamLive completes verified handshakes and a request with real
@@ -48,6 +50,7 @@ func liveTLS(t *testing.T, host, steps, stack string) error {
 	if err != nil {
 		return err
 	}
+	defer raw.Close()
 	var c net.Conn = raw
 	if steps != "" {
 		if c, err = streamProgram(t, steps).WrapStream(raw, glamour.Env{}); err != nil {
@@ -70,30 +73,29 @@ func liveTLS(t *testing.T, host, steps, stack string) error {
 		}
 		tc, alpn = u, u.ConnectionState().NegotiatedProtocol
 	}
-	defer tc.Close()
+	req, _ := http.NewRequest(http.MethodHead, "https://"+host+"/", nil)
+	var resp *http.Response
 	if alpn == "h2" {
-		// A Chrome hello offers h2: the server's first frame is SETTINGS.
-		if _, err := io.WriteString(tc, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"); err != nil {
+		// A Chrome hello offers h2, which real servers pick.
+		cc, err := (&http2.Transport{}).NewClientConn(tc)
+		if err != nil {
 			return err
 		}
-		hdr := make([]byte, 9)
-		if _, err := io.ReadFull(tc, hdr); err != nil {
+		resp, err = cc.RoundTrip(req)
+		if err != nil {
 			return err
 		}
-		if hdr[3] != 4 {
-			return fmt.Errorf("an h2 frame of type %d first, not SETTINGS", hdr[3])
+	} else {
+		if err := req.Write(tc); err != nil {
+			return err
 		}
-		return nil
+		if resp, err = http.ReadResponse(bufio.NewReader(tc), req); err != nil {
+			return err
+		}
 	}
-	if _, err := io.WriteString(tc, "HEAD / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n"); err != nil {
-		return err
-	}
-	buf := make([]byte, 12)
-	if _, err := io.ReadFull(tc, buf); err != nil {
-		return err
-	}
-	if !strings.HasPrefix(string(buf), "HTTP/1.1") {
-		return io.ErrUnexpectedEOF
+	resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("status %s", resp.Status)
 	}
 	return nil
 }

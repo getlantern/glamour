@@ -225,7 +225,8 @@ type StepSpec struct {
 	Delay     *DelaySpec   `json:"delay,omitempty"`
 	Choose    []ChoiceSpec `json:"choose,omitempty"`
 	// Split, Reorder, Insert, Pad, Encode and Tamper change a quic.initial
-	// unit's frames or header.
+	// unit's frames or header, or a dns.query unit's records; Split also
+	// reframes a tls.client_hello unit into records.
 	Split   *SplitSpec   `json:"split,omitempty"`
 	Reorder *ReorderSpec `json:"reorder,omitempty"`
 	Insert  *InsertSpec  `json:"insert,omitempty"`
@@ -263,7 +264,8 @@ type InjectSpec struct {
 	Set          []BitEdit   `json:"set,omitempty"`
 }
 
-// SplitSpec cuts the CRYPTO data of a quic.initial unit into frames.
+// SplitSpec cuts the CRYPTO data of a quic.initial unit into frames, or a
+// tls.client_hello unit into TLS records.
 type SplitSpec struct {
 	// Field is "crypto" on quic.initial, or "records" on tls.client_hello,
 	// which reframes the ClientHello into Pieces TLS records, 2–8.

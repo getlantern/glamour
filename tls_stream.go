@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -20,7 +21,10 @@ func (p *Program) HasTLSRules() bool { return len(p.tlsRules) > 0 }
 // fires decides, and every later byte untouched. The handshake message
 // itself never changes, so the stack's transcript holds, whatever builds
 // it: uTLS, crypto/tls or twiddle. A first flight that isn't a TLS
-// ClientHello, or holds one past 16 KiB, goes out as written. With no
+// ClientHello, or holds one past 16 KiB, goes out as written. A write
+// error while the first flight goes out closes c, and every later Write
+// returns that error: a TLS stack can't resume a ClientHello partly sent.
+// Waits between writes end at the write deadline or on Close. With no
 // tls.client_hello rules it returns c. Env.Seed, when set, makes the cuts
 // deterministic, for tests.
 func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
@@ -33,7 +37,7 @@ func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
 	} else if _, err := rand.Read(s[:]); err != nil {
 		return nil, fmt.Errorf("glamour: seeding the stream: %w", err)
 	}
-	return &tlsStream{Conn: c, p: p, r: newPRNG(s), seed: binary.LittleEndian.Uint64(s[8:])}, nil
+	return &tlsStream{Conn: c, p: p, r: newPRNG(s), seed: binary.LittleEndian.Uint64(s[8:]), writeGate: newWriteGate()}, nil
 }
 
 // tlsStream holds a connection's first flight until it has the ClientHello.
@@ -43,8 +47,10 @@ type tlsStream struct {
 	r    *prng
 	seed uint64
 
+	writeGate
 	mu   sync.Mutex
 	done bool   // the first flight has gone out; write through
+	err  error  // the first flight failed: the stream is over
 	buf  []byte // the first flight so far
 }
 
@@ -54,25 +60,50 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	if s.done {
 		return s.Conn.Write(b)
 	}
+	if s.err != nil {
+		return 0, s.err
+	}
+	if s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if dl := s.writeDeadline(); !dl.IsZero() && time.Until(dl) <= 0 {
+		return 0, os.ErrDeadlineExceeded
+	}
 	s.buf = append(s.buf, b...)
 	h, need, ok := parseHelloFlight(s.buf)
+	var err error
 	switch {
 	case !ok:
 		// Not a ClientHello, or too long: as written.
-		s.done = true
-		if _, err := s.Conn.Write(s.buf); err != nil {
-			return 0, err
-		}
+		_, err = s.Conn.Write(s.buf)
 	case need:
 		return len(b), nil // hold it: the rest of the ClientHello is coming
 	default:
-		s.done = true
-		if err := s.send(h); err != nil {
-			return 0, err
-		}
+		err = s.send(h)
 	}
 	s.buf = nil
+	if err != nil {
+		s.err = err
+		s.Conn.Close()
+		return 0, err
+	}
+	s.done = true
 	return len(b), nil
+}
+
+func (s *tlsStream) Close() error {
+	s.shut()
+	return s.Conn.Close()
+}
+
+func (s *tlsStream) SetDeadline(t time.Time) error {
+	s.setWriteDeadline(t)
+	return s.Conn.SetDeadline(t)
+}
+
+func (s *tlsStream) SetWriteDeadline(t time.Time) error {
+	s.setWriteDeadline(t)
+	return s.Conn.SetWriteDeadline(t)
 }
 
 // helloFlight is a first flight that holds a whole ClientHello.
@@ -91,11 +122,12 @@ func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
 	h = &helloFlight{}
 	off := 0
 	for {
-		if len(b)-off < 5 {
-			return nil, true, len(h.msg) < capTLSHello
-		}
-		if b[off] != 0x16 || b[off+1] != 3 {
+		// A record's type and major version, as far as they've come.
+		if len(b) > off && b[off] != 0x16 || len(b) > off+1 && b[off+1] != 3 {
 			return nil, false, false
+		}
+		if len(b)-off < 5 {
+			return nil, true, true
 		}
 		if off == 0 {
 			h.version = [2]byte{b[1], b[2]}
@@ -104,8 +136,11 @@ func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
 		if n == 0 || n > 1<<14+256 {
 			return nil, false, false
 		}
+		if len(h.msg)+n > capTLSHello+4 {
+			return nil, false, false
+		}
 		if len(b)-off-5 < n {
-			return nil, true, len(h.msg)+n <= capTLSHello+4
+			return nil, true, true
 		}
 		if len(h.msg) > 0 {
 			h.framing = append(h.framing, len(h.msg))
@@ -253,14 +288,14 @@ func (s *tlsStream) send(h *helloFlight) error {
 	}
 	n := int(pl.segment.pieces.sample(s.r, s.seed))
 	writes := cuts(s.r, n, len(flight), at)
-	if nd, ok := s.Conn.(interface{ SetNoDelay(bool) error }); ok {
-		_ = nd.SetNoDelay(true)
-	}
+	setNoDelay(s.Conn)
 	start := 0
 	for i, c := range append(writes, len(stream)) {
 		if i > 0 && pl.segment.delay != nil {
 			if ms := pl.segment.delay.sample(s.r, s.seed); ms > 0 {
-				time.Sleep(time.Duration(ms) * time.Millisecond)
+				if err := s.wait(time.Duration(ms) * time.Millisecond); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := s.Conn.Write(stream[start:c]); err != nil {
@@ -269,4 +304,20 @@ func (s *tlsStream) send(h *helloFlight) error {
 		start = c
 	}
 	return nil
+}
+
+// setNoDelay turns off Nagle on the TCP connection c is or wraps, following
+// the Upstream() convention sing-box wrappers use.
+func setNoDelay(c any) {
+	for range 16 {
+		switch v := c.(type) {
+		case interface{ SetNoDelay(bool) error }:
+			_ = v.SetNoDelay(true)
+			return
+		case interface{ Upstream() any }:
+			c = v.Upstream()
+		default:
+			return
+		}
+	}
 }

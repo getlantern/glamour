@@ -241,8 +241,8 @@ the stack, whichever it is (crypto/tls, uTLS, twiddle). Its actions are:
   `TCP_NODELAY` set and `delay_ms` between them (at most 200 ms in all);
 - `choose` between those.
 
-Both cut at `pieces` points: the named positions `at` gives, and random
-others. The positions are `tls.sni.middle` (inside the server name),
+Both cut into `pieces` pieces, so at `pieces` − 1 points: the named
+positions `at` gives, and random others. The positions are `tls.sni.middle` (inside the server name),
 `tls.sni.start` (before the SNI extension) and `tls.extensions.start`
 (before the extensions' length). For example:
 

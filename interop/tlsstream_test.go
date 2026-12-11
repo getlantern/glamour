@@ -138,6 +138,11 @@ func TestTLSStreamCryptoTLS(t *testing.T) {
 		c.SetDeadline(time.Now().Add(5 * time.Second))
 		if err := c.Handshake(); err != nil {
 			t.Errorf("%s: %v", what, err)
+		} else {
+			io.WriteString(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+			if body, _ := io.ReadAll(c); !bytes.HasSuffix(body, []byte("ok")) {
+				t.Errorf("%s: response %q", what, body)
+			}
 		}
 		c.Close()
 	}

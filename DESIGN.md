@@ -1851,7 +1851,8 @@ rules with the same JSON-pointer edits as everything else.
    rewrite's result. Rules match only units built from what the
    transport's own stack wrote: on QUIC, the datagrams and Initials QUIC
    wrote; on TLS over TCP, each message the TLS backend builds (a content
-   unit, item 5) and each socket write the transport makes (`tcp.write`);
+   unit, item 5) and each socket write the transport makes (`tcp.write`,
+   not built yet: G3c1's `segment` cuts only the ClientHello's writes);
    on DNS, each query the resolver sends. Prelude datagrams and units any
    rule injects, copies or segments are never matched, and don't count
    toward `nth` or `every_packets`: `nth` counts what the stack wrote, per
@@ -1886,11 +1887,13 @@ rules with the same JSON-pointer edits as everything else.
 4. **Budgets.** Every unit a rule creates (`inject`, `duplicate`,
    `segment`) counts against §5's per-flow budget of 64 datagrams and
    64 KiB, not only preludes, so no rule turns into a flood.
-5. **Content units.** A content unit such as `tls.client_hello` is never
-   rewritten on the wire: its rules go to the backend that builds the
-   message, before the stack hashes it (§3.4, §17.6). Carriage units
-   (`quic.datagram`, `quic.initial`, `tcp.write`) are rewritten where QUIC
-   or the socket writes them, inside the framing stages (§3.2).
+5. **Content units.** A content unit's content is never rewritten on the
+   wire: edits to a `tls.client_hello` go to the backend that builds the
+   message, before the stack hashes it (§3.4, §17.6, G3c2). Its wire steps,
+   `split` into records and `segment` into TCP writes, leave the message
+   as it was hashed, so they run in `prog.WrapStream`, beneath the stack.
+   Carriage units (`quic.datagram`, `quic.initial`) are rewritten where
+   QUIC writes them, inside the framing stages (§3.2).
 6. **Framing.** Framing wraps the units built from what QUIC wrote,
    within the same 1232-byte budget. Injected units bypass it, as prelude
    datagrams do today (§3.1), so a framed server never passes them to
@@ -1989,18 +1992,20 @@ positions alone need that level too but stay `client_only`. `split` never
 cuts a decoy. The Pakistan program adds leading PADDING and
 puts its decoy at offset 4096. That is a `pad` step plus a lower `offset`
 range, which `glamour_v1.5` allows (§17.5). A TLS-over-TCP strategy from
-§17.1 needs no new grammar, only the TLS and TCP layers:
+§17.1 needs no new grammar, only the TLS layer. Its wire steps compile
+today (`glamour_v1.9`, §17.6's G3c1):
 
 ```jsonc
 { "on": { "unit": "tls.client_hello", "dir": "out" },
   "do": [
-    { "pad": { "field": "extensions", "before": "server_name", "size": 8192 } },
-    { "split": { "field": "record", "pieces": 2, "at": ["server_name.middle"] } }
-  ] },
-{ "on": { "unit": "tcp.write", "dir": "out", "where": { "nth": 1 } },
-  "do": [{ "segment": { "at": [{ "uniform": [1, 40] }] },
-           "branches": [[], [{ "delay": { "ms": { "uniform": [10, 50] } } }]] }] }
+    { "split": { "field": "records", "pieces": 2, "at": ["tls.sni.middle"] } },
+    { "segment": { "pieces": { "uniform": [2, 4] }, "at": ["tls.sni.start"],
+                   "delay_ms": { "uniform": [10, 50] } } }
+  ] }
 ```
+
+A content edit such as an 8 KiB padding extension before the SNI comes
+with G3c2.
 
 ### 17.3 Extending the grammar
 
@@ -2280,13 +2285,13 @@ the stack builds the content, a pluggable backend applies the rules.
     through untouched, and passes a first flight that isn't a ClientHello
     through unshaped. Its steps never change the handshake message, so the
     transcript both sides hash is the same: `split` (`field: records`)
-    reframes the message into 2 to 8 TLS records, cut at `pieces` points
+    reframes the message into `pieces` TLS records, 2 to 8, cut at points
     that include named positions (`tls.sni.middle`, inside the server name;
     `tls.sni.start`, before the SNI extension; `tls.extensions.start`,
     before the extensions' length, where CircumVolve's record split cuts),
     each record keeping the original record version; `segment` then cuts the
-    resulting bytes into 2 to 16 TCP writes at `pieces` points, the same
-    named positions included, with `TCP_NODELAY` set and a `delay_ms` between
+    resulting bytes into `pieces` TCP writes, 2 to 16, at points that
+    include the same named positions, with `TCP_NODELAY` set and a `delay_ms` between
     writes, within the 200 ms a write may block. TLS servers reassemble a
     handshake message across records, and the kernel segments, so the unit
     is client_only, needs nothing of the server, and is `glamour_v1.9`. It

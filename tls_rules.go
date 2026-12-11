@@ -112,21 +112,28 @@ func (c *treeCompiler) tlsStep(s *StepSpec, at string) (step, error) {
 }
 
 // tlsBound is the most a list's ClientHello writes wait between them, over
-// every path: the last segment on a path is the one that applies.
-func tlsBound(l []step) int64 {
-	var worst int64
+// every path. A path's last segment is the one that applies, and a choose
+// ends its list, as tlsPlan.run walks it.
+func tlsBound(l []step) int64 { return tlsPathBound(l, nil) }
+
+func tlsPathBound(l []step, last *tlsStep) int64 {
 	for i := range l {
 		st := &l[i]
-		switch {
-		case st.kind == sChoose:
+		switch st.kind {
+		case sChoose:
+			var worst int64
 			for _, br := range st.branches {
-				worst = max(worst, tlsBound(br))
+				worst = max(worst, tlsPathBound(br, last))
 			}
-		case st.kind == sSegment && st.tls.delay != nil:
-			worst = max(worst, (st.tls.pieces.hi-1)*st.tls.delay.hi)
+			return worst
+		case sSegment:
+			last = st.tls
 		}
 	}
-	return worst
+	if last == nil || last.delay == nil {
+		return 0
+	}
+	return (last.pieces.hi - 1) * last.delay.hi
 }
 
 // tlsPlan is what a tls.client_hello tree decided: the last split and the

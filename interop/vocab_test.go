@@ -83,6 +83,10 @@ var vocabSeeds = []string{
 	// A dns.query rule, level 8.
 	`{"shaping":1,"rules":[{"on":{"unit":"dns.query","dir":"out","p":50},"do":[{"encode":{"field":"question.name","chain":{"uniform":[1,16]},"via":"answer"}},
 	  {"choose":[{"weight":1,"do":[{"insert":{"record":"question","copy":"pointer","type":255,"count":2}}]},{"weight":2,"do":[{"insert":{"record":"opt","udp_size":4096,"do":true,"options":[{"code":10,"size":8}]}},{"tamper":{"field":"header.flags","op":"or","value":512}},{"pad":{"trail":4}}]}]}]}]}`,
+	// A tls.client_hello rule, level 9, with a parameterised def.
+	`{"shaping":1,"defs":{"cut":{"params":{"n":{"uniform":[2,6]}},"do":[{"segment":{"pieces":{"param":"n"},"at":["tls.sni.middle"],"delay_ms":{"uniform":[0,20]}}}]}},
+	  "rules":[{"on":{"unit":"tls.client_hello","dir":"out","p":80},"do":[{"split":{"field":"records","pieces":{"uniform":[3,8]},"at":["tls.extensions.start","tls.sni.start"]}},
+	  {"choose":[{"weight":1,"do":[{"use":"cut","with":{"n":4}}]},{"weight":1,"do":[]}]}]}]}`,
 	// A level-7 framing header beside a level-2 rule.
 	`{"shaping":1,"framing":{"stages":[{"header":[{"name":"r","bytes":9,"kind":"random"}]}]},
 	  "rules":[{"on":{"unit":"quic.datagram","dir":"out"},"do":[{"duplicate":{}}]}]}`,

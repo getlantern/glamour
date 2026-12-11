@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -237,9 +240,13 @@ func TestTLSStreamUnshaped(t *testing.T) {
 // pipeConn records what's written, for the flight parser.
 type pipeConn struct {
 	net.Conn
-	buf bytes.Buffer
-	n   int
+	buf    bytes.Buffer
+	n      int
+	closed atomic.Bool
 }
+
+func (c *pipeConn) Close() error                     { c.closed.Store(true); return nil }
+func (c *pipeConn) SetWriteDeadline(time.Time) error { return nil }
 
 func (c *pipeConn) Write(b []byte) (int, error) { c.n++; return c.buf.Write(b) }
 
@@ -349,5 +356,168 @@ func TestHelloPositions(t *testing.T) {
 	}
 	if p := helloPositions(m[:30]); p != [3]int{-1, -1, -1} {
 		t.Fatalf("a short message: %v", p)
+	}
+}
+
+// flakyConn fails its writes from the nth on, and turns Nagle off through
+// Upstream().
+type flakyConn struct {
+	pipeConn
+	failAt  int
+	noDelay *noDelayConn
+}
+
+type noDelayConn struct{ set bool }
+
+func (n *noDelayConn) SetNoDelay(b bool) error { n.set = b; return nil }
+
+func (c *flakyConn) Upstream() any { return c.noDelay }
+
+func (c *flakyConn) Write(b []byte) (int, error) {
+	if c.n+1 >= c.failAt {
+		c.n++
+		return 0, io.ErrClosedPipe
+	}
+	return c.pipeConn.Write(b)
+}
+
+func (c *flakyConn) Close() error { c.closed.Store(true); return nil }
+
+func wrapFlaky(t *testing.T, spec string, failAt int) (net.Conn, *flakyConn) {
+	t.Helper()
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &flakyConn{failAt: failAt, noDelay: &noDelayConn{}}
+	seed := [32]byte{3}
+	w, err := p.WrapStream(fc, Env{Seed: &seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, fc
+}
+
+// A write error mid-ClientHello ends the stream: it closes the connection,
+// and later writes fail rather than send a ClientHello's tail.
+func TestTLSStreamWriteError(t *testing.T) {
+	hello := helloBytes(t)
+	w, fc := wrapFlaky(t, tlsSpec(`{"segment":{"pieces":4}}`), 3)
+	w.Write(hello[:20])
+	if n, err := w.Write(hello[20:]); err == nil || n != 0 {
+		t.Fatalf("the failing write: %d, %v", n, err)
+	}
+	if !fc.closed.Load() {
+		t.Error("the connection is still open")
+	}
+	sent := fc.buf.Len()
+	fc.failAt = 1 << 30 // the socket would take a retry now
+	if _, err := w.Write(hello[20:]); err == nil || fc.buf.Len() != sent {
+		t.Errorf("a retry: %v, %d more bytes", err, fc.buf.Len()-sent)
+	}
+	if !fc.noDelay.set {
+		t.Error("Nagle is still on beneath an Upstream() wrapper")
+	}
+}
+
+// A gap between writes ends at Close and at the write deadline, and a held
+// write fails past the deadline.
+func TestTLSStreamWaits(t *testing.T) {
+	hello := helloBytes(t)
+	spec := tlsSpec(`{"segment":{"pieces":2,"delay_ms":200}}`)
+	w, _ := wrapPipe(t, spec)
+	go func() { time.Sleep(20 * time.Millisecond); w.Close() }()
+	start := time.Now()
+	if _, err := w.Write(hello); !errors.Is(err, net.ErrClosed) || time.Since(start) > 150*time.Millisecond {
+		t.Errorf("closed in the gap: %v after %v", err, time.Since(start))
+	}
+	w, _ = wrapPipe(t, spec)
+	w.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+	start = time.Now()
+	if _, err := w.Write(hello); !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) > 150*time.Millisecond {
+		t.Errorf("a deadline in the gap: %v after %v", err, time.Since(start))
+	}
+	w, _ = wrapPipe(t, spec)
+	w.SetWriteDeadline(time.Now().Add(-time.Second))
+	if _, err := w.Write(hello[:10]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("held past the deadline: %v", err)
+	}
+}
+
+// A first byte that can't start a ClientHello goes out at once, and a
+// ClientHello in two records is shaped however it's written.
+func TestTLSStreamFlightBoundaries(t *testing.T) {
+	spec := tlsSpec(`{"split":{"field":"records","pieces":3}}`)
+	w, pc := wrapPipe(t, spec)
+	w.Write([]byte("G"))
+	if pc.buf.String() != "G" {
+		t.Errorf("a one-byte greeting was held: %q", pc.buf.String())
+	}
+	hello := helloBytes(t)
+	msg := hello[5:]
+	two := append([]byte{0x16, 3, 1, 0, 50}, msg[:50]...)
+	two = append(two, 0x16, 3, 1, byte((len(msg)-50)>>8), byte(len(msg)-50))
+	two = append(two, msg[50:]...)
+	for _, at := range []int{len(two), 55, 57, 60} {
+		w, pc := wrapPipe(t, spec)
+		w.Write(two[:at])
+		w.Write(two[at:])
+		recs := records(t, pc.buf.Bytes())
+		if len(recs) != 3 || !bytes.Equal(bytes.Join(recs, nil), msg) {
+			t.Errorf("written to %d then the rest: %d records", at, len(recs))
+		}
+	}
+}
+
+// The first rule that fires decides, and choose takes one branch.
+func TestTLSStreamRuleChoice(t *testing.T) {
+	hello := helloBytes(t)
+	spec := `{"shaping":1,"rules":[{"on":{` + tlsOut + `,"p":0},"do":[{"segment":{"pieces":4}}]},
+		{"on":{` + tlsOut + `},"do":[{"choose":[{"weight":1,"do":[{"split":{"field":"records","pieces":2}}]},{"weight":1,"do":[{"segment":{"pieces":3}}]}]}]}]}`
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i := range 40 {
+		pc := &pipeConn{}
+		seed := [32]byte{byte(i)}
+		w, _ := p.WrapStream(pc, Env{Seed: &seed})
+		w.Write(hello)
+		recs := len(records(t, pc.buf.Bytes()))
+		switch {
+		case recs == 2 && pc.n == 1:
+			seen["split"] = true
+		case recs == 1 && pc.n == 3:
+			seen["segment"] = true
+		default:
+			t.Fatalf("seed %d: %d records in %d writes", i, recs, pc.n)
+		}
+	}
+	if !seen["split"] || !seen["segment"] {
+		t.Errorf("branches taken: %v", seen)
+	}
+	// Two rules that both fire: only the first applies.
+	w2, pc2 := wrapPipe(t, `{"shaping":1,"rules":[{"on":{`+tlsOut+`},"do":[{"split":{"field":"records","pieces":2}}]},{"on":{`+tlsOut+`},"do":[{"segment":{"pieces":3}}]}]}`)
+	w2.Write(hello)
+	if pc2.n != 1 || len(records(t, pc2.buf.Bytes())) != 2 {
+		t.Errorf("the second rule applied too: %d writes", pc2.n)
+	}
+}
+
+// The blocking bound follows each path's last segment.
+func TestTLSBound(t *testing.T) {
+	for steps, want := range map[string]int64{
+		`{"segment":{"pieces":16,"delay_ms":20}},{"segment":{"pieces":2}}`:                                                                    0,
+		`{"segment":{"pieces":5,"delay_ms":20}},{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"segment":{"pieces":2,"delay_ms":10}}]}]}`: 80,
+		`{"choose":[{"weight":1,"do":[{"segment":{"pieces":3,"delay_ms":30}}]},{"weight":1,"do":[]}]}`:                                        60,
+	} {
+		p, err := CompileJSON([]byte(tlsSpec(steps)), CompileOptions{})
+		if err != nil {
+			t.Fatalf("%s: %v", steps, err)
+		}
+		if got := p.tlsRules[0].maxBlockMS; got != want {
+			t.Errorf("%s: %d ms, want %d", steps, got, want)
+		}
 	}
 }
