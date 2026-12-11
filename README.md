@@ -6,12 +6,13 @@ pads or fragments packets and rewrites the client's own Initials, so a QUIC
 transport can look like something else on the wire. For a client's own
 plaintext DNS, it reshapes each query, and it can send them, learn which
 shapes each resolver answers, and measure per country which resolvers and
-shapes get honest answers.
+shapes get honest answers. For TLS over TCP, it cuts the ClientHello into
+records and TCP writes.
 
 The design is in [DESIGN.md](DESIGN.md). This module has the engine (design
 phases 1–2, and the server peer table and masquerade forwarder from phase 3),
-the rule vocabulary CircumVolve evolves specs in (§17), and the DNS layer
-(§17.6). It depends only on the standard library, `x/crypto` and `x/sys`,
+the rule vocabulary CircumVolve evolves specs in (§17), the DNS layer
+and the TLS wire layer (§17.6). It depends only on the standard library, `x/crypto` and `x/sys`,
 and works on its own: the lantern-box, lantern-cloud and radiance
 integrations live in those repos.
 
@@ -125,6 +126,7 @@ clients whose N is at least `prog.Level()` (§8.4):
 | 6 | §17.3's template elements: masked `const`, `hex`, `choice`, `random` runs past 8 bytes, a `length` of the `rest`, `varint` lengths |
 | 7 | The same in the outermost framing header, which the server parses |
 | 8 | `dns.query` rules (below) |
+| 9 | `tls.client_hello` rules (below) |
 
 ### Built-in specs
 
@@ -228,6 +230,35 @@ would and builds the profile:
 
 Select refuses an incomplete report.
 
+## Shaping TLS
+
+A `tls.client_hello` rule (§17.6) cuts the ClientHello a TLS-over-TCP stack
+writes first. `prog.WrapStream(conn, env)` wraps the TCP connection under
+the stack, whichever it is (crypto/tls, uTLS, twiddle). Its actions are:
+
+- `split` (`field: records`): reframe the ClientHello into 2–8 TLS records;
+- `segment`: cut it, after any split, into 2–16 TCP writes, with
+  `TCP_NODELAY` set and `delay_ms` between them (at most 200 ms in all);
+- `choose` between those.
+
+Both cut at `pieces` points: the named positions `at` gives, and random
+others. The positions are `tls.sni.middle` (inside the server name),
+`tls.sni.start` (before the SNI extension) and `tls.extensions.start`
+(before the extensions' length). For example:
+
+```json
+{"on": {"unit": "tls.client_hello", "dir": "out"},
+ "do": [{"split": {"field": "records", "pieces": 2, "at": ["tls.extensions.start"]}},
+        {"segment": {"pieces": 3, "at": ["tls.sni.middle"], "delay_ms": 10}}]}
+```
+
+The handshake message itself never changes, so the transcript both sides
+hash holds, and the server needs nothing: TLS reassembles a message across
+records. The wrapper holds the first flight until it has the whole
+ClientHello, and passes everything after it through untouched. A first
+flight that isn't a ClientHello, or one past 16 KiB, goes out as written.
+Content edits to the hello (G3c2) come later.
+
 ## CLI
 
 ```
@@ -295,6 +326,9 @@ list. It checks:
   canonical JSON (`FuzzVocabSound`).
 - Every `dns.query` strategy against a miekg/dns server, which answers or
   refuses each shape as expected.
+- Every `tls.client_hello` cut, under crypto/tls and a uTLS Chrome hello,
+  against a crypto/tls server: each handshake and request completes, and
+  no record or write cut in the SNI holds the whole name.
 
 The live DNS tests (`-tags live`) ask real resolvers:
 - `GLAMOUR_DNS_RESOLVERS` (default 8.8.8.8 and 1.1.1.1, for tests only:
@@ -310,6 +344,10 @@ unchanged. `TestDNSClientLive` reads only the resolvers, and
 Check the network first: some networks answer every outbound UDP/53 query
 themselves (`dig @192.0.2.1 example.com` gets an answer), so these tests
 then measure the interceptor, not the resolvers they name.
+
+The live TLS test (`-tags live`) runs every cut, under crypto/tls and uTLS
+Chrome, against `GLAMOUR_TLS_HOSTS` (default www.wikipedia.org,
+www.cloudflare.com and example.com), with verified certificates.
 
 `TestThroughput` there prints the §13 table. On an M-series laptop over
 loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its

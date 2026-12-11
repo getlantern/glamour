@@ -112,9 +112,9 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	in := func(action string) map[string]any { return node(t, s, "$defs", action, "properties", action) }
 
 	var on, where, step []string
-	for _, u := range []string{uDatagram, uTimer, uInitial, uDNS} {
+	for _, u := range []string{uDatagram, uTimer, uInitial, uDNS, uTLS} {
 		on = append(on, propNames(d("on_"+u))...)
-		if u != uTimer && u != uDNS {
+		if u != uTimer && u != uDNS && u != uTLS {
 			where = append(where, propNames(node(t, s, "$defs", "on_"+u, "properties", "where"))...)
 		}
 		for _, alt := range d("step_" + u)["oneOf"].([]any) {
@@ -138,7 +138,7 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 		return out
 	}
 	var all []string
-	for _, u := range []string{uDatagram, uTimer, uInitial, uDNS} {
+	for _, u := range []string{uDatagram, uTimer, uInitial, uDNS, uTLS} {
 		all = append(all, actions("step_"+u)...)
 	}
 	sameSet(t, "def step", actions("step_any_in_def"), all)
@@ -149,6 +149,8 @@ func TestVocabCoversSpecTypes(t *testing.T) {
 	sameSet(t, "choose", propNames(node(t, s, "$defs", "choose_"+uDatagram, "properties", "choose", "items")), jsonFields(ChoiceSpec{}))
 	sameSet(t, "split", propNames(in("split")), jsonFields(SplitSpec{}))
 	sameSet(t, "reorder", propNames(in("reorder")), jsonFields(ReorderSpec{}))
+	sameSet(t, "split tls", propNames(node(t, s, "$defs", "split_tls", "properties", "split")), jsonFields(SplitSpec{}))
+	sameSet(t, "segment", propNames(in("segment")), jsonFields(SegmentSpec{}))
 	// quic.initial's and dns.query's forms of an action, together.
 	inDNS := func(action string) map[string]any { return node(t, s, "$defs", action+"_dns", "properties", action) }
 	var insert []string
@@ -293,7 +295,13 @@ var rangeProbes = []struct {
 	{"chain", 1, capDNSChain, `{"on":{` + dnsOut + `},"do":[{"encode":{"field":"question.name","chain":%d}}]}`, false, nil},
 	{"value", 0, 65535, `{"on":{` + dnsOut + `},"do":[{"tamper":{"field":"header.flags","value":%d}}]}`, false, nil},
 	{"trail", 1, capDNSTrail, `{"on":{` + dnsOut + `},"do":[{"pad":{"trail":%d}}]}`, false, nil},
+	// tls.client_hello's.
+	{"pieces", 2, capTLSRecords, `{"on":{` + tlsOut + `},"do":[{"split":{"field":"records","pieces":%d}}]}`, false, nil},
+	{"pieces", 2, capTLSWrites, `{"on":{` + tlsOut + `},"do":[{"segment":{"pieces":%d}}]}`, false, nil},
+	{"delay_ms", 0, capGapMS, `{"on":{` + tlsOut + `},"do":[{"segment":{"pieces":2,"delay_ms":%d}}]}`, false, nil},
 }
+
+const tlsOut = `"unit":"tls.client_hello","dir":"out"`
 
 // Each range the schema gives compiles at its ends and fails just past them,
 // and every range in the schema has a probe.
@@ -375,7 +383,10 @@ var vocabExamples = map[string]func(unit string) string{
 	"choose": func(u string) string {
 		return ruleOn(u, "", `{"choose":[{"weight":1,"do":[`+stepFor(u)+`]},{"weight":2,"do":[]}]}`)
 	},
-	"split":                stepRule(`{"split":{"field":"crypto","pieces":2}}`),
+	"split":                onTLS(stepRule(`{"split":{"field":"crypto","pieces":2}}`), `{"split":{"field":"records","pieces":2}}`),
+	"segment":              stepRule(`{"segment":{"pieces":3,"at":["tls.sni.middle"],"delay_ms":10}}`),
+	"tls.sni.start":        stepRule(`{"split":{"field":"records","pieces":2,"at":["tls.sni.start"]}}`),
+	"tls.extensions.start": stepRule(`{"segment":{"pieces":2,"at":["tls.extensions.start"]}}`),
 	"reorder":              stepRule(`{"reorder":{"field":"crypto","order":"reverse"}}`),
 	"insert":               perUnit(`{"insert":{"frame":"ping"}}`, `{"insert":{"record":"question","copy":"pointer"}}`),
 	"pad":                  perUnit(`{"pad":{"lead":4}}`, `{"pad":{"trail":4}}`),
@@ -384,7 +395,7 @@ var vocabExamples = map[string]func(unit string) string{
 	"opt":                  stepRule(`{"insert":{"record":"opt","udp_size":4096,"do":true,"options":[{"code":10,"size":8}]}}`),
 	"question.name":        stepRule(`{"encode":{"field":"question.name","chain":12,"via":"answer"}}`),
 	"header.dns":           stepRule(`{"tamper":{"field":"header.flags","op":"or","value":512}}`),
-	"tls.sni.middle":       stepRule(`{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}}`),
+	"tls.sni.middle":       onTLS(stepRule(`{"split":{"field":"crypto","pieces":2,"at":["tls.sni.middle"]}}`), `{"split":{"field":"records","pieces":2,"at":["tls.sni.middle"]}}`),
 	"ping":                 stepRule(`{"insert":{"frame":"ping","count":2}}`),
 	"ack":                  stepRule(`{"insert":{"frame":"ack","largest":70000}}`),
 	"crypto":               stepRule(`{"insert":{"frame":"crypto","offset":9000,"size":4}}`),
@@ -418,7 +429,21 @@ func stepFor(u string) string {
 	if u == uDNS {
 		return `{"encode":{"field":"question.name","case":"random"}}`
 	}
+	if u == uTLS {
+		return `{"segment":{"pieces":2}}`
+	}
 	return `{"inject":{"size":30,"content":{"random":{}}}}`
+}
+
+// onTLS is an action's example with another step for tls.client_hello,
+// where the action takes other keys.
+func onTLS(other func(string) string, tls string) func(string) string {
+	return func(u string) string {
+		if u == uTLS {
+			return ruleOn(u, "", tls)
+		}
+		return other(u)
+	}
 }
 
 func where(w string) func(string) string {

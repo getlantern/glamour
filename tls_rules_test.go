@@ -1,0 +1,353 @@
+package glamour
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func tlsSpec(steps string) string {
+	return `{"shaping":1,"rules":[{"on":{` + tlsOut + `},"do":[` + steps + `]}]}`
+}
+
+func TestTLSRulesCompile(t *testing.T) {
+	p, err := CompileJSON([]byte(tlsSpec(`{"split":{"field":"records","pieces":3,"at":["tls.extensions.start","tls.sni.middle"]}},{"segment":{"pieces":{"uniform":[2,4]},"at":["tls.sni.start"],"delay_ms":{"uniform":[5,30]}}}`)), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Level() != levelTLS || !p.HasTLSRules() || p.Class() != ClientOnly {
+		t.Fatalf("level %d class %v", p.Level(), p.Class())
+	}
+	if ex := p.Explain(); !strings.Contains(ex, "split the ClientHello into 3 records, cutting at tls.extensions.start and tls.sni.middle") ||
+		!strings.Contains(ex, "segment the ClientHello into") {
+		t.Errorf("explain:\n%s", ex)
+	}
+	for spec, want := range map[string]string{
+		tlsSpec(`{"split":{"field":"crypto","pieces":2}}`):                                                     "records on tls.client_hello",
+		tlsSpec(`{"split":{"field":"records","pieces":1}}`):                                                    "2–8",
+		tlsSpec(`{"split":{"field":"records","pieces":9}}`):                                                    "2–8",
+		tlsSpec(`{"split":{"field":"records"}}`):                                                               "missing",
+		tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.sni.end"]}}`):                               "not \"tls.sni.end\"",
+		tlsSpec(`{"split":{"field":"records","pieces":3,"at":["tls.sni.start","tls.sni.start"]}}`):             "twice",
+		tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.sni.start","tls.sni.middle"]}}`):            "a piece past each at position",
+		tlsSpec(`{"segment":{"pieces":17}}`):                                                                   "2–16",
+		tlsSpec(`{"segment":{"pieces":2,"delay_ms":201}}`):                                                     "0–200",
+		tlsSpec(`{"segment":{"pieces":16,"delay_ms":20}}`):                                                     "over the 200 ms cap",
+		tlsSpec(`{"pad":{"trail":4}}`):                                                                         "tls.client_hello takes split",
+		tlsSpec(`{"inject":{"size":30,"content":{"random":{}}}}`):                                              "tls.client_hello takes split",
+		`{"shaping":1,"rules":[{"on":{"unit":"tls.client_hello","dir":"out","where":{"nth":[1,1]}},"do":[]}]}`: "dir and p only",
+		`{"shaping":1,"rules":[{"on":{` + iniOut + `},"do":[{"segment":{"pieces":2}}]}]}`:                      "segment acts on tls.client_hello",
+	} {
+		if _, err := CompileJSON([]byte(spec), CompileOptions{}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v, want %q", spec, err, want)
+		}
+	}
+}
+
+// recorder keeps each write a TLS stack (through WrapStream) makes.
+type recorder struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	r.mu.Lock()
+	r.writes = append(r.writes, append([]byte(nil), b...))
+	r.mu.Unlock()
+	return r.Conn.Write(b)
+}
+
+// handshake dials an HTTPS test server for name through spec's WrapStream
+// and fetches a page, returning the writes up to and including the
+// ClientHello's.
+func handshake(t *testing.T, spec, name string) [][]byte {
+	t.Helper()
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") }))
+	srv.StartTLS()
+	defer srv.Close()
+	raw, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{Conn: raw}
+	seed := [32]byte{1}
+	wc, err := p.WrapStream(rec, Env{Seed: &seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	cfg.ServerName = name
+	cfg.InsecureSkipVerify = true // the test certificate is example.com's; the name under test varies
+	c := tls.Client(wc, cfg)
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := c.Handshake(); err != nil {
+		t.Fatalf("handshake through %s: %v", spec, err)
+	}
+	if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(c)
+	if !bytes.HasSuffix(body, []byte("ok")) {
+		t.Fatalf("response %q", body)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return helloWrites(t, rec.writes)
+}
+
+// helloWrites is the writes that carry the ClientHello: those up to the end
+// of its handshake message, whatever records it's in.
+func helloWrites(t *testing.T, writes [][]byte) [][]byte {
+	t.Helper()
+	var flight []byte
+	for i, w := range writes {
+		flight = append(flight, w...)
+		var msg []byte
+		b := flight
+		for len(b) >= 5 && len(b) >= 5+int(binary.BigEndian.Uint16(b[3:])) {
+			n := int(binary.BigEndian.Uint16(b[3:]))
+			msg = append(msg, b[5:5+n]...)
+			b = b[5+n:]
+			if len(msg) >= 4 && len(msg) >= 4+(int(msg[1])<<16|int(msg[2])<<8|int(msg[3])) {
+				if len(b) != 0 {
+					t.Fatalf("a write carries the ClientHello's end and more")
+				}
+				return writes[:i+1]
+			}
+		}
+	}
+	t.Fatal("no whole ClientHello in the writes")
+	return nil
+}
+
+// records parses TLS records out of a byte stream.
+func records(t *testing.T, b []byte) [][]byte {
+	t.Helper()
+	var out [][]byte
+	for len(b) >= 5 {
+		n := int(binary.BigEndian.Uint16(b[3:]))
+		if len(b) < 5+n {
+			t.Fatalf("a short record")
+		}
+		out = append(out, b[5:5+n])
+		b = b[5+n:]
+	}
+	return out
+}
+
+const sniName = "shaping.glamour.example"
+
+func TestTLSStreamSplit(t *testing.T) {
+	for _, at := range []string{`"tls.sni.middle"`, `"tls.sni.start"`, `"tls.extensions.start"`, ``} {
+		w := handshake(t, tlsSpec(`{"split":{"field":"records","pieces":3,"at":[`+at+`]}}`), sniName)
+		flight := bytes.Join(w, nil)
+		recs := records(t, flight)
+		if len(recs) != 3 {
+			t.Fatalf("%s: %d records", at, len(recs))
+		}
+		msg := bytes.Join(recs, nil)
+		pos := helloPositions(msg)
+		switch at {
+		case `"tls.sni.middle"`:
+			for _, r := range recs {
+				if bytes.Contains(r, []byte(sniName)) {
+					t.Errorf("a record holds the whole SNI")
+				}
+			}
+		case `"tls.sni.start"`:
+			if !hasBoundary(recs, pos[posSNIStart]) {
+				t.Errorf("no record starts at the SNI extension")
+			}
+		case `"tls.extensions.start"`:
+			if !hasBoundary(recs, pos[posExtStart]) {
+				t.Errorf("no record starts at the extensions' length")
+			}
+		}
+	}
+}
+
+// hasBoundary reports whether a record starts at message offset m.
+func hasBoundary(recs [][]byte, m int) bool {
+	off := 0
+	for _, r := range recs {
+		if off == m {
+			return true
+		}
+		off += len(r)
+	}
+	return false
+}
+
+func TestTLSStreamSegment(t *testing.T) {
+	start := time.Now()
+	w := handshake(t, tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.extensions.start"]}},{"segment":{"pieces":4,"at":["tls.sni.middle"],"delay_ms":40}}`), sniName)
+	if len(w) != 4 {
+		t.Fatalf("%d writes", len(w))
+	}
+	if el := time.Since(start); el < 120*time.Millisecond {
+		t.Errorf("3 gaps of 40 ms took %v", el)
+	}
+	for _, b := range w {
+		if bytes.Contains(b, []byte(sniName)) {
+			t.Errorf("a write holds the whole SNI")
+		}
+	}
+	if recs := records(t, bytes.Join(w, nil)); len(recs) != 2 {
+		t.Errorf("%d records", len(recs))
+	}
+	// A write cut where a record starts begins with that record's header.
+	w = handshake(t, tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.sni.start"]}},{"segment":{"pieces":2,"at":["tls.sni.start"]}}`), sniName)
+	if len(w) != 2 || w[1][0] != 0x16 || len(records(t, w[1])) != 1 {
+		t.Errorf("the second write doesn't start the second record: %x", w[1][:min(8, len(w[1]))])
+	}
+	// Segments alone keep the stack's own record.
+	w = handshake(t, tlsSpec(`{"segment":{"pieces":3,"at":["tls.sni.middle"]}}`), sniName)
+	if len(w) != 3 || len(records(t, bytes.Join(w, nil))) != 1 {
+		t.Errorf("%d writes", len(w))
+	}
+}
+
+// A rule that doesn't fire, and a tree that changes nothing, send the
+// ClientHello as the stack wrote it.
+func TestTLSStreamUnshaped(t *testing.T) {
+	for _, spec := range []string{
+		`{"shaping":1,"rules":[{"on":{` + tlsOut + `,"p":0},"do":[{"segment":{"pieces":4}}]}]}`,
+		tlsSpec(`{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[]}]}`),
+	} {
+		if w := handshake(t, spec, sniName); len(w) != 1 || len(records(t, w[0])) != 1 {
+			t.Errorf("%s: %d writes", spec, len(w))
+		}
+	}
+}
+
+// pipeConn records what's written, for the flight parser.
+type pipeConn struct {
+	net.Conn
+	buf bytes.Buffer
+	n   int
+}
+
+func (c *pipeConn) Write(b []byte) (int, error) { c.n++; return c.buf.Write(b) }
+
+func wrapPipe(t *testing.T, spec string) (net.Conn, *pipeConn) {
+	t.Helper()
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := &pipeConn{}
+	seed := [32]byte{2}
+	w, err := p.WrapStream(pc, Env{Seed: &seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, pc
+}
+
+// helloBytes is a crypto/tls ClientHello record, captured.
+func helloBytes(t *testing.T) []byte {
+	t.Helper()
+	a, b := net.Pipe()
+	go func() {
+		c := tls.Client(a, &tls.Config{ServerName: sniName, InsecureSkipVerify: true})
+		c.Handshake()
+	}()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(b, buf); err != nil {
+		t.Fatal(err)
+	}
+	rest := make([]byte, binary.BigEndian.Uint16(buf[3:]))
+	if _, err := io.ReadFull(b, rest); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	return append(buf, rest...)
+}
+
+func TestTLSStreamFlights(t *testing.T) {
+	spec := tlsSpec(`{"split":{"field":"records","pieces":2}}`)
+	hello := helloBytes(t)
+	// Written in pieces, it's held until whole, then split.
+	w, pc := wrapPipe(t, spec)
+	for _, chunk := range [][]byte{hello[:3], hello[3:40], hello[40:]} {
+		if n, err := w.Write(chunk); err != nil || n != len(chunk) {
+			t.Fatal(n, err)
+		}
+	}
+	if recs := records(t, pc.buf.Bytes()); len(recs) != 2 || !bytes.Equal(bytes.Join(recs, nil), hello[5:]) {
+		t.Fatalf("%d records", len(recs))
+	}
+	// Later bytes go through untouched.
+	w.Write([]byte("later"))
+	if !bytes.HasSuffix(pc.buf.Bytes(), []byte("later")) {
+		t.Fatal("a later write was held or changed")
+	}
+	// A first flight that isn't a ClientHello goes out as written.
+	for _, first := range [][]byte{[]byte("GET / HTTP/1.1\r\n"), {0x17, 3, 3, 0, 2, 1, 2}, append([]byte{0x16, 3, 1, 0, 4}, 2, 0, 0, 0)} {
+		w, pc := wrapPipe(t, spec)
+		w.Write(first)
+		if !bytes.Equal(pc.buf.Bytes(), first) {
+			t.Errorf("%x: sent %x", first, pc.buf.Bytes())
+		}
+	}
+	// A record holding more than the ClientHello is left as written.
+	more := append([]byte(nil), hello...)
+	more = append(more, 0x14, 0, 0, 0)
+	binary.BigEndian.PutUint16(more[3:], uint16(len(more)-5))
+	w, pc = wrapPipe(t, spec)
+	w.Write(more)
+	if !bytes.Equal(pc.buf.Bytes(), more) {
+		t.Errorf("a record with another message after the ClientHello was changed")
+	}
+	// A ClientHello past 16 KiB goes out as written.
+	big := make([]byte, 0, 20000)
+	big = append(big, 0x16, 3, 1, 0x40, 0x00, 1, 0, 0x4e, 0x20)
+	big = append(big, make([]byte, 0x4000-4)...)
+	w, pc = wrapPipe(t, spec)
+	w.Write(big)
+	if !bytes.Equal(pc.buf.Bytes(), big) {
+		t.Errorf("an oversized ClientHello was held or changed")
+	}
+}
+
+// The stack's ClientHello comes through whole: the records rejoin to it.
+func TestHelloPositions(t *testing.T) {
+	hello := helloBytes(t)
+	m := hello[5:]
+	pos := helloPositions(m)
+	if pos[posExtStart] <= 4+2+32 || pos[posSNIStart] <= pos[posExtStart] || pos[posSNIMiddle] <= pos[posSNIStart] {
+		t.Fatalf("positions %v", pos)
+	}
+	if got := string(m[pos[posSNIStart]+9 : pos[posSNIStart]+9+len(sniName)]); got != sniName {
+		t.Fatalf("the SNI isn't where it was found: %q", got)
+	}
+	if !bytes.Contains(m[pos[posSNIMiddle]:], []byte(sniName[len(sniName)/2:])) {
+		t.Fatal("the middle isn't inside the name")
+	}
+	// The extensions' length, found by hand: past the session ID, cipher
+	// suites and compression methods.
+	off := 4 + 2 + 32
+	off += 1 + int(m[off])
+	off += 2 + int(binary.BigEndian.Uint16(m[off:]))
+	off += 1 + int(m[off])
+	if pos[posExtStart] != off {
+		t.Fatalf("the extensions start at %d, found %d", off, pos[posExtStart])
+	}
+	if p := helloPositions(m[:30]); p != [3]int{-1, -1, -1} {
+		t.Fatalf("a short message: %v", p)
+	}
+}

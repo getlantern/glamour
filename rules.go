@@ -33,6 +33,9 @@ const (
 	// levelDNS adds the dns.query unit, a client's own DNS queries
 	// reshaped (§17.6).
 	levelDNS = 8
+	// levelTLS adds the tls.client_hello unit: a TLS-over-TCP ClientHello
+	// split into records and TCP writes, on a stream (§17.6).
+	levelTLS = 9
 )
 
 const (
@@ -47,9 +50,10 @@ const (
 	sPad
 	sEncode
 	sTamper
+	sSegment
 )
 
-var stepNames = [...]string{"inject", "duplicate", "drop", "delay", "choose", "split", "reorder", "insert", "pad", "encode", "tamper"}
+var stepNames = [...]string{"inject", "duplicate", "drop", "delay", "choose", "split", "reorder", "insert", "pad", "encode", "tamper", "segment"}
 
 // Positions an insert step puts frames at.
 const (
@@ -97,6 +101,7 @@ type step struct {
 	at      uint8 // insert
 
 	dns *dnsStep // a dns.query step
+	tls *tlsStep // a tls.client_hello step
 }
 
 type rule struct {
@@ -104,6 +109,7 @@ type rule struct {
 	index         int  // position in the spec's rules
 	initial       bool // the unit is quic.initial, not quic.datagram
 	dns           bool // the unit is dns.query
+	tls           bool // the unit is tls.client_hello
 	carries       bool // carries: client_hello
 	engine        bool // quic.initial: the tree may fake an ACK, add a decoy or tamper
 	engineLevel   bool // quic.initial: the tree uses levelEngineRules vocabulary
@@ -156,6 +162,11 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 			p.dnsRules = append(p.dnsRules, r)
 			continue
 		}
+		if r.tls {
+			p.level = max(p.level, levelTLS)
+			p.tlsRules = append(p.tlsRules, r)
+			continue
+		}
 		if r.initial {
 			p.level = max(p.level, levelInitialRules)
 			if r.engineLevel {
@@ -202,7 +213,7 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 	if write+tick > int64(p.lim.gapMS) {
 		return fmt.Errorf("rules: a write can block %d ms on its own gaps and delays and %d ms waiting out a timer tick, over the %d ms cap", write, tick, p.lim.gapMS)
 	}
-	for _, l := range [][]*rule{p.rules, p.initRules, p.dnsRules} {
+	for _, l := range [][]*rule{p.rules, p.initRules, p.dnsRules, p.tlsRules} {
 		for i, r := range l {
 			if r.timer || !r.always() {
 				continue
@@ -221,6 +232,9 @@ func (p *Program) compileRules(rs []RuleSpec, nfields *int, nextID func() int) e
 func (r *rule) unitName() string {
 	if r.dns {
 		return "dns.query"
+	}
+	if r.tls {
+		return "tls.client_hello"
 	}
 	if r.initial {
 		return "quic.initial"
@@ -295,10 +309,18 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 		if on.Dir != "out" {
 			return nil, errors.New("on.dir: dns.query is out")
 		}
+	case on.Unit == "tls.client_hello":
+		r.tls = true
+		if on.WhileActiveMS != 0 || on.Where != nil {
+			return nil, errors.New("on: tls.client_hello takes dir and p only")
+		}
+		if on.Dir != "out" {
+			return nil, errors.New("on.dir: tls.client_hello is out")
+		}
 	case on.Unit == "":
 		return nil, errors.New("on: needs a unit or periodic_ms")
 	default:
-		return nil, fmt.Errorf("on.unit: unknown unit %q (this build knows quic.datagram, quic.initial and dns.query)", on.Unit)
+		return nil, fmt.Errorf("on.unit: unknown unit %q (this build knows quic.datagram, quic.initial, dns.query and tls.client_hello)", on.Unit)
 	}
 	if on.P != nil {
 		if r.p, err = compileDist(on.P, "on.p", nextID(), false); err != nil {
@@ -311,12 +333,19 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 	if rs.Do == nil {
 		return nil, errors.New("do: missing")
 	}
-	c := treeCompiler{p: p, nfields: nfields, nextID: nextID, timer: r.timer, initial: r.initial, dns: r.dns}
+	c := treeCompiler{p: p, nfields: nfields, nextID: nextID, timer: r.timer, initial: r.initial, dns: r.dns, tls: r.tls}
 	if r.do, err = c.list(rs.Do, "do", 1, !r.timer); err != nil {
 		return nil, err
 	}
 	if c.steps > capRuleSteps {
 		return nil, fmt.Errorf("do: %d steps, over the cap of %d", c.steps, capRuleSteps)
+	}
+	if r.tls {
+		r.maxBlockMS = tlsBound(r.do)
+		if r.maxBlockMS > int64(p.lim.gapMS) {
+			return nil, fmt.Errorf("do: the ClientHello's writes can wait %d ms between them, over the %d ms cap", r.maxBlockMS, p.lim.gapMS)
+		}
+		return r, nil
 	}
 	if r.dns {
 		g := dnsBound(r.do)
@@ -418,6 +447,7 @@ type treeCompiler struct {
 	timer   bool
 	initial bool
 	dns     bool
+	tls     bool
 	steps   int
 }
 
@@ -482,9 +512,9 @@ func minUnits(l []step) int {
 func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step, error) {
 	var st step
 	n := 0
-	field := s.Split != nil || s.Reorder != nil || s.Insert != nil || s.Pad != nil || s.Encode != nil || s.Tamper != nil
+	field := s.Split != nil || s.Reorder != nil || s.Insert != nil || s.Pad != nil || s.Encode != nil || s.Tamper != nil || s.Segment != nil
 	for _, set := range []bool{s.Inject != nil, s.Duplicate != nil, s.Drop != nil, s.Delay != nil, s.Choose != nil,
-		s.Split != nil, s.Reorder != nil, s.Insert != nil, s.Pad != nil, s.Encode != nil, s.Tamper != nil} {
+		s.Split != nil, s.Reorder != nil, s.Insert != nil, s.Pad != nil, s.Encode != nil, s.Tamper != nil, s.Segment != nil} {
 		if set {
 			n++
 		}
@@ -496,6 +526,12 @@ func (c *treeCompiler) step(s *StepSpec, at string, depth int, real bool) (step,
 		return st, fmt.Errorf("%s: only duplicate takes branches", at)
 	}
 	switch {
+	case c.tls && field:
+		return c.tlsStep(s, at)
+	case c.tls && s.Choose == nil:
+		return st, fmt.Errorf("%s: %w", at, errTLSUnit)
+	case s.Segment != nil:
+		return st, fmt.Errorf("%s: segment acts on tls.client_hello", at)
 	case c.dns && field:
 		return c.dnsStep(s, at)
 	case c.dns && s.Choose == nil:
@@ -917,6 +953,10 @@ func stepsString(l []step) string {
 		s := stepNames[st.kind]
 		if st.dns != nil {
 			parts = append(parts, dnsStepString(st.dns))
+			continue
+		}
+		if st.tls != nil {
+			parts = append(parts, tlsStepString(st))
 			continue
 		}
 		if st.kind >= sSplit {

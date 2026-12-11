@@ -1,0 +1,272 @@
+package glamour
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"slices"
+	"sync"
+	"time"
+)
+
+// HasTLSRules reports whether the spec has tls.client_hello rules.
+func (p *Program) HasTLSRules() bool { return len(p.tlsRules) > 0 }
+
+// WrapStream returns c with the spec's tls.client_hello rules applied to
+// the ClientHello its TLS stack writes first (§17.6): it holds the first
+// flight until it has the whole ClientHello message, then sends it
+// reframed into records and cut into TCP writes as the first rule that
+// fires decides, and every later byte untouched. The handshake message
+// itself never changes, so the stack's transcript holds, whatever builds
+// it: uTLS, crypto/tls or twiddle. A first flight that isn't a TLS
+// ClientHello, or holds one past 16 KiB, goes out as written. With no
+// tls.client_hello rules it returns c. Env.Seed, when set, makes the cuts
+// deterministic, for tests.
+func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
+	if len(p.tlsRules) == 0 {
+		return c, nil
+	}
+	var s [32]byte
+	if env.Seed != nil {
+		s = *env.Seed
+	} else if _, err := rand.Read(s[:]); err != nil {
+		return nil, fmt.Errorf("glamour: seeding the stream: %w", err)
+	}
+	return &tlsStream{Conn: c, p: p, r: newPRNG(s), seed: binary.LittleEndian.Uint64(s[8:])}, nil
+}
+
+// tlsStream holds a connection's first flight until it has the ClientHello.
+type tlsStream struct {
+	net.Conn
+	p    *Program
+	r    *prng
+	seed uint64
+
+	mu   sync.Mutex
+	done bool   // the first flight has gone out; write through
+	buf  []byte // the first flight so far
+}
+
+func (s *tlsStream) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return s.Conn.Write(b)
+	}
+	s.buf = append(s.buf, b...)
+	h, need, ok := parseHelloFlight(s.buf)
+	switch {
+	case !ok:
+		// Not a ClientHello, or too long: as written.
+		s.done = true
+		if _, err := s.Conn.Write(s.buf); err != nil {
+			return 0, err
+		}
+	case need:
+		return len(b), nil // hold it: the rest of the ClientHello is coming
+	default:
+		s.done = true
+		if err := s.send(h); err != nil {
+			return 0, err
+		}
+	}
+	s.buf = nil
+	return len(b), nil
+}
+
+// helloFlight is a first flight that holds a whole ClientHello.
+type helloFlight struct {
+	msg     []byte // the handshake message, its 4-byte header included
+	version [2]byte
+	framing []int  // where the stack's own records cut msg
+	end     int    // the flight's bytes through the ClientHello's last record
+	rest    []byte // bytes after it, sent after it
+}
+
+// parseHelloFlight reads a ClientHello's handshake message out of the TLS
+// records starting b. need says more bytes must come first; !ok means b
+// isn't a ClientHello this wrapper takes.
+func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
+	h = &helloFlight{}
+	off := 0
+	for {
+		if len(b)-off < 5 {
+			return nil, true, len(h.msg) < capTLSHello
+		}
+		if b[off] != 0x16 || b[off+1] != 3 {
+			return nil, false, false
+		}
+		if off == 0 {
+			h.version = [2]byte{b[1], b[2]}
+		}
+		n := int(binary.BigEndian.Uint16(b[off+3:]))
+		if n == 0 || n > 1<<14+256 {
+			return nil, false, false
+		}
+		if len(b)-off-5 < n {
+			return nil, true, len(h.msg)+n <= capTLSHello+4
+		}
+		if len(h.msg) > 0 {
+			h.framing = append(h.framing, len(h.msg))
+		}
+		h.msg = append(h.msg, b[off+5:off+5+n]...)
+		off += 5 + n
+		if len(h.msg) >= 4 {
+			if h.msg[0] != 1 {
+				return nil, false, false // not a ClientHello
+			}
+			total := 4 + (int(h.msg[1])<<16 | int(h.msg[2])<<8 | int(h.msg[3]))
+			if total > capTLSHello+4 {
+				return nil, false, false
+			}
+			if len(h.msg) >= total {
+				if len(h.msg) > total {
+					return nil, false, false // another message in its last record: leave it be
+				}
+				h.end, h.rest = off, b[off:]
+				return h, false, true
+			}
+		}
+	}
+}
+
+// helloPositions finds the named positions in a ClientHello message, as
+// offsets into it; -1 where it lacks one.
+func helloPositions(m []byte) [3]int {
+	pos := [3]int{-1, -1, -1}
+	off := 4 + 2 + 32 // header, legacy_version, random
+	skip := func(lenBytes int) bool {
+		if off+lenBytes > len(m) {
+			return false
+		}
+		n := 0
+		for _, c := range m[off : off+lenBytes] {
+			n = n<<8 | int(c)
+		}
+		off += lenBytes + n
+		return off <= len(m)
+	}
+	if !skip(1) || !skip(2) || !skip(1) || off+2 > len(m) { // session id, cipher suites, compression
+		return pos
+	}
+	pos[posExtStart] = off
+	end := off + 2 + int(binary.BigEndian.Uint16(m[off:]))
+	off += 2
+	for off+4 <= end && end <= len(m) {
+		typ, n := binary.BigEndian.Uint16(m[off:]), int(binary.BigEndian.Uint16(m[off+2:]))
+		if typ == 0 && off+4+n <= end && n >= 5 {
+			pos[posSNIStart] = off
+			// server_name_list: list length, name type, name length, name.
+			if nl := int(binary.BigEndian.Uint16(m[off+7:])); nl >= 2 && off+9+nl <= end {
+				pos[posSNIMiddle] = off + 9 + nl/2
+			}
+			break
+		}
+		off += 4 + n
+	}
+	return pos
+}
+
+// cuts draws n−1 cuts in (0, size): the named positions first, then
+// random others, sorted and distinct. Fewer come back when there isn't
+// room.
+func cuts(r *prng, n, size int, named []int) []int {
+	var out []int
+	for _, c := range named {
+		if c > 0 && c < size && !slices.Contains(out, c) && len(out) < n-1 {
+			out = append(out, c)
+		}
+	}
+	for tries := 0; len(out) < n-1 && tries < 64 && size > 1; tries++ {
+		if c := 1 + int(r.Uint64()%uint64(size-1)); !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// send writes h as the first tls.client_hello rule that fires decides.
+func (s *tlsStream) send(h *helloFlight) error {
+	var pl tlsPlan
+	fired := false
+	for _, r := range s.p.tlsRules {
+		if r.p != nil && int64(s.r.Uint64()%100) >= r.p.sample(s.r, s.seed) {
+			continue
+		}
+		pl.run(r.do, s.r)
+		fired = true
+		break
+	}
+	flight := s.buf[:h.end]
+	if !fired || (pl.split == nil && pl.segment == nil) {
+		_, err := s.Conn.Write(s.buf)
+		return err
+	}
+	pos := helloPositions(h.msg)
+	named := func(at []tlsPos) []int {
+		var out []int
+		for _, p := range at {
+			out = append(out, pos[p])
+		}
+		return out
+	}
+	// Records: the stack's own framing, or the split's.
+	framing := h.framing
+	if pl.split != nil {
+		n := int(pl.split.pieces.sample(s.r, s.seed))
+		framing = cuts(s.r, n, len(h.msg), named(pl.split.at))
+		flight = nil
+		start := 0
+		for _, c := range append(slices.Clone(framing), len(h.msg)) {
+			flight = append(flight, 0x16, h.version[0], h.version[1], byte((c-start)>>8), byte(c-start))
+			flight = append(flight, h.msg[start:c]...)
+			start = c
+		}
+	}
+	stream := append(slices.Clone(flight), h.rest...)
+	if pl.segment == nil {
+		_, err := s.Conn.Write(stream)
+		return err
+	}
+	// A message offset in stream coordinates: past every record header up
+	// to its record's, and before a record's header when it starts one.
+	toStream := func(m int) int {
+		if m < 0 {
+			return -1
+		}
+		k := 0
+		for _, c := range framing {
+			if c <= m {
+				k++
+			}
+		}
+		if slices.Contains(framing, m) {
+			return m + 5*k
+		}
+		return m + 5*(k+1)
+	}
+	var at []int
+	for _, m := range named(pl.segment.at) {
+		at = append(at, toStream(m))
+	}
+	n := int(pl.segment.pieces.sample(s.r, s.seed))
+	writes := cuts(s.r, n, len(flight), at)
+	if nd, ok := s.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nd.SetNoDelay(true)
+	}
+	start := 0
+	for i, c := range append(writes, len(stream)) {
+		if i > 0 && pl.segment.delay != nil {
+			if ms := pl.segment.delay.sample(s.r, s.seed); ms > 0 {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+			}
+		}
+		if _, err := s.Conn.Write(stream[start:c]); err != nil {
+			return err
+		}
+		start = c
+	}
+	return nil
+}

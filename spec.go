@@ -232,6 +232,8 @@ type StepSpec struct {
 	Pad     *PlaceSpec   `json:"pad,omitempty"`
 	Encode  *EncodeSpec  `json:"encode,omitempty"`
 	Tamper  *TamperSpec  `json:"tamper,omitempty"`
+	// Segment cuts a tls.client_hello unit into TCP writes (§17.6).
+	Segment *SegmentSpec `json:"segment,omitempty"`
 	// Branches are the step lists for a duplicate's outputs, the original
 	// first. The last list also serves any outputs beyond those listed.
 	Branches [][]StepSpec `json:"branches,omitempty"`
@@ -263,7 +265,8 @@ type InjectSpec struct {
 
 // SplitSpec cuts the CRYPTO data of a quic.initial unit into frames.
 type SplitSpec struct {
-	// Field is "crypto".
+	// Field is "crypto" on quic.initial, or "records" on tls.client_hello,
+	// which reframes the ClientHello into Pieces TLS records, 2–8.
 	Field string `json:"field"`
 	// Pieces is how many CRYPTO frames the data ends up in, 1–8. The
 	// frames already there count, so a split never merges them; when they
@@ -273,8 +276,19 @@ type SplitSpec struct {
 	// the tree doesn't apply.
 	Pieces *Dist `json:"pieces"`
 	// At lists symbolic cut positions: "tls.sni.middle" puts one cut inside
-	// the ClientHello's server_name when this unit carries it.
+	// the ClientHello's server_name when this unit carries it; on
+	// tls.client_hello also "tls.sni.start" (before the SNI extension) and
+	// "tls.extensions.start" (before the extensions' length).
 	At []string `json:"at,omitempty"`
+}
+
+// SegmentSpec cuts a tls.client_hello unit, after any split, into Pieces
+// TCP writes, 2–16, at At's named positions and random others, waiting
+// DelayMS between writes.
+type SegmentSpec struct {
+	Pieces  *Dist    `json:"pieces"`
+	At      []string `json:"at,omitempty"`
+	DelayMS *Dist    `json:"delay_ms,omitempty"`
 }
 
 // ReorderSpec reorders a quic.initial unit's frames.

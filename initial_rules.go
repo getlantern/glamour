@@ -717,8 +717,8 @@ func initialStepString(st *step) string {
 
 // allRules returns every rule in spec order.
 func (p *Program) allRules() []*rule {
-	all := make([]*rule, 0, len(p.rules)+len(p.initRules)+len(p.dnsRules))
-	all = append(append(append(all, p.rules...), p.initRules...), p.dnsRules...)
+	all := make([]*rule, 0, len(p.rules)+len(p.initRules)+len(p.dnsRules)+len(p.tlsRules))
+	all = append(append(append(append(all, p.rules...), p.initRules...), p.dnsRules...), p.tlsRules...)
 	slices.SortFunc(all, func(a, b *rule) int { return a.index - b.index })
 	return all
 }

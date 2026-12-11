@@ -2286,7 +2286,7 @@ the stack builds the content, a pluggable backend applies the rules.
     before the extensions' length, where CircumVolve's record split cuts),
     each record keeping the original record version; `segment` then cuts the
     resulting bytes into 2 to 16 TCP writes at `pieces` points, the same
-    named positions included, with `TCP_NODELAY` set and a `delay` between
+    named positions included, with `TCP_NODELAY` set and a `delay_ms` between
     writes, within the 200 ms a write may block. TLS servers reassemble a
     handshake message across records, and the kernel segments, so the unit
     is client_only, needs nothing of the server, and is `glamour_v1.9`. It
