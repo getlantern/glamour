@@ -151,21 +151,20 @@ func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
 			return nil, false, false
 		}
 		if len(b)-off-5 < n {
-			return nil, true, true
+			// Hold the rest only if the handshake bytes so far can still
+			// begin a ClientHello this wrapper shapes.
+			return nil, true, helloHeaderFits(append(slices.Clone(h.msg), b[off+5:]...))
 		}
 		if len(h.msg) > 0 {
 			h.framing = append(h.framing, len(h.msg))
 		}
 		h.msg = append(h.msg, b[off+5:off+5+n]...)
 		off += 5 + n
+		if !helloHeaderFits(h.msg) {
+			return nil, false, false
+		}
 		if len(h.msg) >= 4 {
-			if h.msg[0] != 1 {
-				return nil, false, false // not a ClientHello
-			}
 			total := 4 + (int(h.msg[1])<<16 | int(h.msg[2])<<8 | int(h.msg[3]))
-			if total > capTLSHello {
-				return nil, false, false
-			}
 			if len(h.msg) >= total {
 				if len(h.msg) > total {
 					return nil, false, false // another message in its last record: leave it be
@@ -175,6 +174,16 @@ func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
 			}
 		}
 	}
+}
+
+// helloHeaderFits reports whether handshake bytes, as far as they've come,
+// can begin a ClientHello of at most capTLSHello bytes: type 1, and a
+// length within the cap once the header is there.
+func helloHeaderFits(m []byte) bool {
+	if len(m) >= 1 && m[0] != 1 {
+		return false // not a ClientHello
+	}
+	return len(m) < 4 || 4+(int(m[1])<<16|int(m[2])<<8|int(m[3])) <= capTLSHello
 }
 
 // helloPositions finds the named positions in a ClientHello message, as

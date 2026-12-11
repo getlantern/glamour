@@ -345,6 +345,21 @@ func TestTLSStreamFlights(t *testing.T) {
 	if !bytes.Equal(pc.buf.Bytes(), more) {
 		t.Errorf("a record with another message after the ClientHello was changed")
 	}
+	// A partial record whose handshake bytes already rule out a ClientHello
+	// we shape goes out at once: another handshake type, or one declaring
+	// more than 16 KiB.
+	for _, part := range [][]byte{{0x16, 3, 1, 0, 100, 2}, {0x16, 3, 1, 0, 100, 1, 0, 0x50, 0}} {
+		w, pc := wrapPipe(t, spec)
+		if n, err := w.Write(part); err != nil || n != len(part) || !bytes.Equal(pc.buf.Bytes(), part) {
+			t.Errorf("%x: held (%d, %v, sent %x)", part, n, err, pc.buf.Bytes())
+		}
+	}
+	// One that could still be a ClientHello is held.
+	w, pc = wrapPipe(t, spec)
+	w.Write(hello[:12])
+	if pc.buf.Len() != 0 {
+		t.Error("a partial ClientHello went out early")
+	}
 	// A ClientHello past 16 KiB goes out as written.
 	big := make([]byte, 0, 20000)
 	big = append(big, 0x16, 3, 1, 0x40, 0x00, 1, 0, 0x4e, 0x20)
