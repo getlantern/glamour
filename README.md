@@ -200,7 +200,8 @@ origin ASes from Team Cymru's DNS over the same path). The verdicts are:
 - **honest:** the trusted answer's address, one in its /24 (/48), or one
   whose certificate for the name checks out over TLS through the proxy; or,
   for a name without addresses, the trusted answer's rcode;
-- **unverified:** in the trusted answer's AS only;
+- **unverified:** in the trusted answer's AS only, or with no AS evidence
+  at all (a failed lookup, or none for the trusted answer);
 - **poisoned:** an invalid certificate, every address outside those ASes, or
   addresses for a name that has none;
 - **empty, error or unjudged**, and a query with no answer is `silent`, one
