@@ -34,16 +34,18 @@ func TestTLSRulesCompile(t *testing.T) {
 		t.Errorf("explain:\n%s", ex)
 	}
 	for spec, want := range map[string]string{
-		tlsSpec(`{"split":{"field":"crypto","pieces":2}}`):                                                     "records on tls.client_hello",
-		tlsSpec(`{"split":{"field":"records","pieces":1}}`):                                                    "2–8",
-		tlsSpec(`{"split":{"field":"records","pieces":9}}`):                                                    "2–8",
-		tlsSpec(`{"split":{"field":"records"}}`):                                                               "missing",
-		tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.sni.end"]}}`):                               "not \"tls.sni.end\"",
-		tlsSpec(`{"split":{"field":"records","pieces":3,"at":["tls.sni.start","tls.sni.start"]}}`):             "twice",
-		tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.sni.start","tls.sni.middle"]}}`):            "a piece past each at position",
-		tlsSpec(`{"segment":{"pieces":17}}`):                                                                   "2–16",
-		tlsSpec(`{"segment":{"pieces":2,"delay_ms":201}}`):                                                     "0–200",
-		tlsSpec(`{"segment":{"pieces":16,"delay_ms":20}}`):                                                     "over the 200 ms cap",
+		tlsSpec(`{"split":{"field":"crypto","pieces":2}}`):                                          "records on tls.client_hello",
+		tlsSpec(`{"split":{"field":"records","pieces":1}}`):                                         "2–8",
+		tlsSpec(`{"split":{"field":"records","pieces":9}}`):                                         "2–8",
+		tlsSpec(`{"split":{"field":"records"}}`):                                                    "missing",
+		tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.sni.end"]}}`):                    "not \"tls.sni.end\"",
+		tlsSpec(`{"split":{"field":"records","pieces":3,"at":["tls.sni.start","tls.sni.start"]}}`):  "twice",
+		tlsSpec(`{"split":{"field":"records","pieces":2,"at":["tls.sni.start","tls.sni.middle"]}}`): "a piece past each at position",
+		tlsSpec(`{"segment":{"pieces":17}}`):                                                        "2–16",
+		tlsSpec(`{"segment":{"pieces":2,"delay_ms":201}}`):                                          "0–200",
+		tlsSpec(`{"segment":{"pieces":16,"delay_ms":20}}`):                                          "over the 200 ms cap",
+		tlsSpec(`{"segment":{"pieces":16,"delay_ms":20}},{"segment":{"pieces":2}}`):                 "a second segment",
+		tlsSpec(`{"split":{"field":"records","pieces":2}},{"choose":[{"weight":1,"do":[{"split":{"field":"records","pieces":3}}]},{"weight":1,"do":[]}]}`): "a second split",
 		tlsSpec(`{"pad":{"trail":4}}`):                                                                         "tls.client_hello takes split",
 		tlsSpec(`{"inject":{"size":30,"content":{"random":{}}}}`):                                              "tls.client_hello takes split",
 		`{"shaping":1,"rules":[{"on":{"unit":"tls.client_hello","dir":"out","where":{"nth":[1,1]}},"do":[]}]}`: "dir and p only",
@@ -311,6 +313,15 @@ func TestTLSStreamFlights(t *testing.T) {
 			t.Errorf("%x: sent %x", first, pc.buf.Bytes())
 		}
 	}
+	// Records after the ClientHello in the same write follow it untouched.
+	ccs := []byte{0x14, 3, 3, 0, 1, 1}
+	w, pc = wrapPipe(t, spec)
+	if n, err := w.Write(append(append([]byte(nil), hello...), ccs...)); err != nil || n != len(hello)+len(ccs) {
+		t.Fatal(n, err)
+	}
+	if out := pc.buf.Bytes(); !bytes.HasSuffix(out, ccs) || len(records(t, out[:len(out)-len(ccs)])) != 2 {
+		t.Errorf("the trailing record didn't follow the shaped hello: %x", out[max(0, len(out)-12):])
+	}
 	// A record holding more than the ClientHello is left as written.
 	more := append([]byte(nil), hello...)
 	more = append(more, 0x14, 0, 0, 0)
@@ -508,9 +519,8 @@ func TestTLSStreamRuleChoice(t *testing.T) {
 // The blocking bound follows each path's last segment.
 func TestTLSBound(t *testing.T) {
 	for steps, want := range map[string]int64{
-		`{"segment":{"pieces":16,"delay_ms":20}},{"segment":{"pieces":2}}`:                                                                    0,
-		`{"segment":{"pieces":5,"delay_ms":20}},{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"segment":{"pieces":2,"delay_ms":10}}]}]}`: 80,
-		`{"choose":[{"weight":1,"do":[{"segment":{"pieces":3,"delay_ms":30}}]},{"weight":1,"do":[]}]}`:                                        60,
+		`{"split":{"field":"records","pieces":2}},{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"segment":{"pieces":5,"delay_ms":20}}]}]}`: 80,
+		`{"choose":[{"weight":1,"do":[{"segment":{"pieces":3,"delay_ms":30}}]},{"weight":1,"do":[]}]}`:                                          60,
 	} {
 		p, err := CompileJSON([]byte(tlsSpec(steps)), CompileOptions{})
 		if err != nil {
@@ -521,3 +531,128 @@ func TestTLSBound(t *testing.T) {
 		}
 	}
 }
+
+// helloMsg builds a ClientHello message of exactly size bytes, its header
+// included, with sni and a padding extension to fill it.
+func helloMsg(t *testing.T, sni []byte, size int) []byte {
+	t.Helper()
+	body := []byte{3, 3}
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0, 0, 2, 0x13, 1, 1, 0) // no session id, one suite, null compression
+	ext := append([]byte{0, 0, 0, 0}, sni...)
+	binary.BigEndian.PutUint16(ext[2:], uint16(len(sni)))
+	pad := size - 4 - len(body) - 2 - len(ext) - 4
+	ext = append(ext, 0, 21, byte(pad>>8), byte(pad))
+	ext = append(ext, make([]byte, pad)...)
+	body = append(body, byte(len(ext)>>8), byte(len(ext)))
+	body = append(body, ext...)
+	m := append([]byte{1, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	if len(m) != size {
+		t.Fatalf("built %d bytes, not %d", len(m), size)
+	}
+	return m
+}
+
+// serverName is a server_name extension body with the given entries.
+func serverName(entries ...[]byte) []byte {
+	var list []byte
+	for _, e := range entries {
+		list = append(list, e...)
+	}
+	return append([]byte{byte(len(list) >> 8), byte(len(list))}, list...)
+}
+
+func nameEntry(typ byte, name string) []byte {
+	return append([]byte{typ, byte(len(name) >> 8), byte(len(name))}, name...)
+}
+
+// The SNI middle is inside the host name entry, wherever it sits in the
+// list, and absent when there's none.
+func TestHelloPositionsEntries(t *testing.T) {
+	const host = "host.example"
+	m := helloMsg(t, serverName(nameEntry(7, "opaque-entry"), nameEntry(0, host)), 400)
+	p := helloPositions(m)
+	if p[posSNIMiddle] < 0 || !strings.HasPrefix(host[len(host)/2:], string(m[p[posSNIMiddle]:p[posSNIMiddle]+3])) {
+		t.Errorf("the middle isn't in the host name: %d", p[posSNIMiddle])
+	}
+	m = helloMsg(t, serverName(nameEntry(7, "opaque-entry")), 400)
+	if p := helloPositions(m); p[posSNIMiddle] != -1 || p[posSNIStart] < 0 {
+		t.Errorf("no host name: %v", p)
+	}
+}
+
+// A ClientHello of a full record, in two records, is split into records
+// that each fit one; one byte more goes out as written.
+func TestTLSStreamRecordCap(t *testing.T) {
+	spec := tlsSpec(`{"split":{"field":"records","pieces":2}}`)
+	for _, size := range []int{capTLSHello, capTLSHello + 1} {
+		m := helloMsg(t, serverName(nameEntry(0, sniName)), size)
+		in := append([]byte{0x16, 3, 1, 0x30, 0}, m[:0x3000]...)
+		in = append(in, 0x16, 3, 1, byte((size-0x3000)>>8), byte(size-0x3000))
+		in = append(in, m[0x3000:]...)
+		for seed := range 20 {
+			p, _ := CompileJSON([]byte(spec), CompileOptions{})
+			pc := &pipeConn{}
+			sd := [32]byte{byte(seed)}
+			w, _ := p.WrapStream(pc, Env{Seed: &sd})
+			w.Write(in)
+			if size > capTLSHello {
+				// Its first record already declares too long a message.
+				first, rest := in[:5+0x3000], in[5+0x3000:]
+				pc := &pipeConn{}
+				w, _ := p.WrapStream(pc, Env{Seed: &sd})
+				w.Write(first)
+				if !bytes.Equal(pc.buf.Bytes(), first) {
+					t.Fatalf("%d bytes: the first record was held", size)
+				}
+				w.Write(rest)
+				if !bytes.Equal(pc.buf.Bytes(), in) {
+					t.Fatalf("%d bytes: changed", size)
+				}
+				continue
+			}
+			for _, r := range records(t, pc.buf.Bytes()) {
+				if len(r) > 1<<14 {
+					t.Fatalf("seed %d: a %d-byte record", seed, len(r))
+				}
+			}
+		}
+	}
+}
+
+// shortConn takes only part of a write, and refuses deadlines.
+type shortConn struct {
+	pipeConn
+	take int
+}
+
+func (c *shortConn) Write(b []byte) (int, error) {
+	n, _ := c.pipeConn.Write(b[:min(c.take, len(b))])
+	return n, os.ErrDeadlineExceeded
+}
+
+func (c *shortConn) SetWriteDeadline(time.Time) error { return errors.ErrUnsupported }
+
+// A first flight sent as written reports how much of the caller's write
+// went out; a deadline the socket refuses doesn't bind the gaps.
+func TestTLSStreamPartialAndDeadline(t *testing.T) {
+	p, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2,"delay_ms":30}}`)), CompileOptions{})
+	sc := &shortConn{take: 3}
+	w, _ := p.WrapStream(sc, Env{})
+	if n, err := w.Write([]byte("GET / HTTP/1.1")); n != 3 || err == nil {
+		t.Errorf("a partial write: %d, %v", n, err)
+	}
+	pc := &refusingConn{}
+	w, _ = p.WrapStream(pc, Env{})
+	if err := w.SetWriteDeadline(time.Now().Add(time.Millisecond)); err == nil {
+		t.Fatal("the refused deadline was taken")
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, err := w.Write(helloBytes(t)); err != nil {
+		t.Errorf("a refused deadline bound the write: %v", err)
+	}
+}
+
+type refusingConn struct{ pipeConn }
+
+func (c *refusingConn) SetWriteDeadline(time.Time) error { return errors.ErrUnsupported }

@@ -957,6 +957,7 @@ but never loosen them.
 | Spec JSON size, as written and in canonical form, after defs expand (§17.3) / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
 | Defs per spec / params per def / name length (§17.3) | 16 / 8 / 32 | keeps expansion small; a def's steps count toward its rule's caps |
 | Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
+| A `tls.client_hello`'s records / TCP writes / message (§17.6) | 8 / 16 / 16 KiB | a record split stays a few records; a write cut stays within the blocking cap; any record piece fits one record |
 | quic.initial tree: growth / PINGs / fake ACKs / decoys (§17.2) | 32 bytes / 4 / 1 / 2 | the growth QUIC can be asked to leave; the normalizer's stateless bounds (§3.4) |
 | `delay` per unit; blocking per write, total: the write's prelude `gap_ms`, its rules' gaps and delays, and any timer tick it waits out (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
@@ -2293,7 +2294,9 @@ the stack builds the content, a pluggable backend applies the rules.
     resulting bytes into `pieces` TCP writes, 2 to 16, at points that
     include the same named positions, with `TCP_NODELAY` set and a `delay_ms` between
     writes, within the 200 ms a write may block. TLS servers reassemble a
-    handshake message across records, and the kernel segments, so the unit
+    handshake message across records, and the kernel segments. A path of
+    the tree takes at most one `split` and one `segment`, so neither undoes
+    the other, and draws in tree order. The unit
     is client_only, needs nothing of the server, and is `glamour_v1.9`. It
     unifies what samizdat's fragmenter and sing-box's `tls.fragment` and
     `record_fragment` each do their own way.

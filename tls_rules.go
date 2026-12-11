@@ -13,8 +13,9 @@ import (
 const (
 	capTLSRecords = 8
 	capTLSWrites  = 16
-	// capTLSHello bounds the ClientHello message WrapStream holds; a longer
-	// one goes out as the stack wrote it.
+	// capTLSHello bounds the ClientHello message WrapStream shapes, its
+	// header included: one TLS record's plaintext, so any piece a split
+	// cuts fits a record. A longer one goes out as the stack wrote it.
 	capTLSHello = 16384
 )
 
@@ -112,7 +113,7 @@ func (c *treeCompiler) tlsStep(s *StepSpec, at string) (step, error) {
 }
 
 // tlsBound is the most a list's ClientHello writes wait between them, over
-// every path. A path's last segment is the one that applies, and a choose
+// every path. A path has at most one segment (tlsCheckPaths), and a choose
 // ends its list, as tlsPlan.run walks it.
 func tlsBound(l []step) int64 { return tlsPathBound(l, nil) }
 
@@ -136,14 +137,15 @@ func tlsPathBound(l []step, last *tlsStep) int64 {
 	return (last.pieces.hi - 1) * last.delay.hi
 }
 
-// tlsPlan is what a tls.client_hello tree decided: the last split and the
-// last segment on the path it took.
+// tlsPlan is what a tls.client_hello tree decided: the split and the
+// segment on the path it took, at most one of each, and their pieces.
 type tlsPlan struct {
-	split, segment *tlsStep
+	split, segment   *tlsStep
+	splitN, segmentN int
 }
 
-// run walks a step list, choosing as it goes.
-func (pl *tlsPlan) run(l []step, r *prng) {
+// run walks a step list, choosing and drawing in tree order.
+func (pl *tlsPlan) run(l []step, r *prng, seed uint64) {
 	for i := range l {
 		st := &l[i]
 		switch st.kind {
@@ -153,14 +155,42 @@ func (pl *tlsPlan) run(l []step, r *prng) {
 			for ; k < len(st.weights)-1 && v >= st.weights[k]; k++ {
 				v -= st.weights[k]
 			}
-			pl.run(st.branches[k], r)
+			pl.run(st.branches[k], r, seed)
 			return
 		case sSplit:
-			pl.split = st.tls
+			pl.split, pl.splitN = st.tls, int(st.tls.pieces.sample(r, seed))
 		case sSegment:
-			pl.segment = st.tls
+			pl.segment, pl.segmentN = st.tls, int(st.tls.pieces.sample(r, seed))
 		}
 	}
+}
+
+// tlsCheckPaths refuses a second split, or a second segment, on one path
+// of a tree: the second would undo the first.
+func tlsCheckPaths(l []step, split, segment bool) error {
+	for i := range l {
+		st := &l[i]
+		switch st.kind {
+		case sChoose:
+			for _, br := range st.branches {
+				if err := tlsCheckPaths(br, split, segment); err != nil {
+					return err
+				}
+			}
+			return nil
+		case sSplit:
+			if split {
+				return errors.New("do: a second split on one path; a path takes one split and one segment")
+			}
+			split = true
+		case sSegment:
+			if segment {
+				return errors.New("do: a second segment on one path; a path takes one split and one segment")
+			}
+			segment = true
+		}
+	}
+	return nil
 }
 
 // tlsStepString describes a tls.client_hello step, for Explain.

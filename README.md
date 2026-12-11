@@ -72,7 +72,7 @@ Each rule pairs a trigger with an action tree:
   created units only) and `choose` steps.
 
 The compiler bounds every tree: 16 rules, 32 steps, depth 4, 8 units out and
-16 injected. A write may block for at most 200 ms, counting prelude gaps, its
+16 injected (a ClientHello: 8 records and 16 writes). A write may block for at most 200 ms, counting prelude gaps, its
 rule's gaps and delays, and a timer tick it may have to wait out. A tree
 applies whole or not at all, and every unit it creates counts against the
 per-flow budget.
@@ -239,7 +239,8 @@ the stack, whichever it is (crypto/tls, uTLS, twiddle). Its actions are:
 - `split` (`field: records`): reframe the ClientHello into 2–8 TLS records;
 - `segment`: cut it, after any split, into 2–16 TCP writes, with
   `TCP_NODELAY` set and `delay_ms` between them (at most 200 ms in all);
-- `choose` between those.
+- `choose` between those. A path takes at most one `split` and one
+  `segment`.
 
 Both cut into `pieces` pieces, so at `pieces` − 1 points: the named
 positions `at` gives, and random others. The positions are `tls.sni.middle` (inside the server name),
@@ -256,7 +257,8 @@ The handshake message itself never changes, so the transcript both sides
 hash holds, and the server needs nothing: TLS reassembles a message across
 records. The wrapper holds the first flight until it has the whole
 ClientHello, and passes everything after it through untouched. A first
-flight that isn't a ClientHello, or one past 16 KiB, goes out as written.
+flight that isn't a ClientHello, or one past 16 KiB (one record), goes out
+as written.
 Content edits to the hello (G3c2) come later.
 
 ## CLI

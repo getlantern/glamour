@@ -341,6 +341,9 @@ func (p *Program) compileRule(rs *RuleSpec, nfields *int, nextID func() int) (*r
 		return nil, fmt.Errorf("do: %d steps, over the cap of %d", c.steps, capRuleSteps)
 	}
 	if r.tls {
+		if err := tlsCheckPaths(r.do, false, false); err != nil {
+			return nil, err
+		}
 		r.maxBlockMS = tlsBound(r.do)
 		if r.maxBlockMS > int64(p.lim.gapMS) {
 			return nil, fmt.Errorf("do: the ClientHello's writes can wait %d ms between them, over the %d ms cap", r.maxBlockMS, p.lim.gapMS)

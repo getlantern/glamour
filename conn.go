@@ -46,6 +46,20 @@ type writeGate struct {
 	dlMu   sync.Mutex
 	wdl    time.Time     // write deadline (zero for none); keeps its monotonic reading
 	wdlCh  chan struct{} // signalled when the write deadline changes
+	setMu  sync.Mutex    // orders deadline setters, socket and gate together
+}
+
+// setDeadline sets a deadline on the socket with set, then, if the socket
+// took it, as the write deadline here, one setter at a time, so the two
+// never disagree.
+func (c *writeGate) setDeadline(t time.Time, set func(time.Time) error) error {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
+	if err := set(t); err != nil {
+		return err
+	}
+	c.setWriteDeadline(t)
+	return nil
 }
 
 func newWriteGate() writeGate {
@@ -275,8 +289,7 @@ func (c *Conn) Close() error {
 func (c *Conn) LocalAddr() net.Addr  { return c.c.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.c.RemoteAddr() }
 func (c *Conn) SetDeadline(t time.Time) error {
-	c.setWriteDeadline(t)
-	return c.c.SetDeadline(t)
+	return c.setDeadline(t, c.c.SetDeadline)
 }
 
 func (c *writeGate) writeDeadline() time.Time {
@@ -296,8 +309,7 @@ func (c *writeGate) setWriteDeadline(t time.Time) {
 }
 func (c *Conn) SetReadDeadline(t time.Time) error { return c.c.SetReadDeadline(t) }
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	c.setWriteDeadline(t)
-	return c.c.SetWriteDeadline(t)
+	return c.setDeadline(t, c.c.SetWriteDeadline)
 }
 
 // findUDPConn unwraps c to the *net.UDPConn underneath, following the

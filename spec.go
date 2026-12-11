@@ -225,8 +225,9 @@ type StepSpec struct {
 	Delay     *DelaySpec   `json:"delay,omitempty"`
 	Choose    []ChoiceSpec `json:"choose,omitempty"`
 	// Split, Reorder, Insert, Pad, Encode and Tamper change a quic.initial
-	// unit's frames or header, or a dns.query unit's records; Split also
-	// reframes a tls.client_hello unit into records.
+	// unit's frames or header. Insert, Pad, Encode and Tamper also change a
+	// dns.query unit's records, and Split reframes a tls.client_hello unit
+	// into records.
 	Split   *SplitSpec   `json:"split,omitempty"`
 	Reorder *ReorderSpec `json:"reorder,omitempty"`
 	Insert  *InsertSpec  `json:"insert,omitempty"`

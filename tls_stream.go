@@ -72,20 +72,25 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	s.buf = append(s.buf, b...)
 	h, need, ok := parseHelloFlight(s.buf)
 	var err error
+	n := 0 // of b's bytes, how many reached the socket
 	switch {
 	case !ok:
-		// Not a ClientHello, or too long: as written.
-		_, err = s.Conn.Write(s.buf)
+		// Not a ClientHello, or too long: as written. Bytes held before b
+		// went first.
+		var w int
+		w, err = s.Conn.Write(s.buf)
+		n = max(0, w-(len(s.buf)-len(b)))
 	case need:
 		return len(b), nil // hold it: the rest of the ClientHello is coming
 	default:
+		// Reframed, b's bytes don't map onto the stream: none count.
 		err = s.send(h)
 	}
 	s.buf = nil
 	if err != nil {
 		s.err = err
 		s.Conn.Close()
-		return 0, err
+		return n, err
 	}
 	s.done = true
 	return len(b), nil
@@ -97,13 +102,11 @@ func (s *tlsStream) Close() error {
 }
 
 func (s *tlsStream) SetDeadline(t time.Time) error {
-	s.setWriteDeadline(t)
-	return s.Conn.SetDeadline(t)
+	return s.setDeadline(t, s.Conn.SetDeadline)
 }
 
 func (s *tlsStream) SetWriteDeadline(t time.Time) error {
-	s.setWriteDeadline(t)
-	return s.Conn.SetWriteDeadline(t)
+	return s.setDeadline(t, s.Conn.SetWriteDeadline)
 }
 
 // helloFlight is a first flight that holds a whole ClientHello.
@@ -136,7 +139,7 @@ func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
 		if n == 0 || n > 1<<14+256 {
 			return nil, false, false
 		}
-		if len(h.msg)+n > capTLSHello+4 {
+		if len(h.msg)+n > capTLSHello {
 			return nil, false, false
 		}
 		if len(b)-off-5 < n {
@@ -152,7 +155,7 @@ func parseHelloFlight(b []byte) (h *helloFlight, need, ok bool) {
 				return nil, false, false // not a ClientHello
 			}
 			total := 4 + (int(h.msg[1])<<16 | int(h.msg[2])<<8 | int(h.msg[3]))
-			if total > capTLSHello+4 {
+			if total > capTLSHello {
 				return nil, false, false
 			}
 			if len(h.msg) >= total {
@@ -190,11 +193,23 @@ func helloPositions(m []byte) [3]int {
 	off += 2
 	for off+4 <= end && end <= len(m) {
 		typ, n := binary.BigEndian.Uint16(m[off:]), int(binary.BigEndian.Uint16(m[off+2:]))
-		if typ == 0 && off+4+n <= end && n >= 5 {
+		if typ == 0 && off+4+n <= end && n >= 2 {
 			pos[posSNIStart] = off
-			// server_name_list: list length, name type, name length, name.
-			if nl := int(binary.BigEndian.Uint16(m[off+7:])); nl >= 2 && off+9+nl <= end {
-				pos[posSNIMiddle] = off + 9 + nl/2
+			// server_name_list: its length, then entries of a type, a
+			// length and a name. The host name is the type-0 entry.
+			lend := off + 6 + int(binary.BigEndian.Uint16(m[off+4:]))
+			for e := off + 6; lend <= off+4+n && e+3 <= lend; {
+				nl := int(binary.BigEndian.Uint16(m[e+1:]))
+				if e+3+nl > lend {
+					break
+				}
+				if m[e] == 0 {
+					if nl >= 2 {
+						pos[posSNIMiddle] = e + 3 + nl/2
+					}
+					break
+				}
+				e += 3 + nl
 			}
 			break
 		}
@@ -230,7 +245,7 @@ func (s *tlsStream) send(h *helloFlight) error {
 		if r.p != nil && int64(s.r.Uint64()%100) >= r.p.sample(s.r, s.seed) {
 			continue
 		}
-		pl.run(r.do, s.r)
+		pl.run(r.do, s.r, s.seed)
 		fired = true
 		break
 	}
@@ -250,8 +265,7 @@ func (s *tlsStream) send(h *helloFlight) error {
 	// Records: the stack's own framing, or the split's.
 	framing := h.framing
 	if pl.split != nil {
-		n := int(pl.split.pieces.sample(s.r, s.seed))
-		framing = cuts(s.r, n, len(h.msg), named(pl.split.at))
+		framing = cuts(s.r, pl.splitN, len(h.msg), named(pl.split.at))
 		flight = nil
 		start := 0
 		for _, c := range append(slices.Clone(framing), len(h.msg)) {
@@ -286,8 +300,7 @@ func (s *tlsStream) send(h *helloFlight) error {
 	for _, m := range named(pl.segment.at) {
 		at = append(at, toStream(m))
 	}
-	n := int(pl.segment.pieces.sample(s.r, s.seed))
-	writes := cuts(s.r, n, len(flight), at)
+	writes := cuts(s.r, pl.segmentN, len(flight), at)
 	setNoDelay(s.Conn)
 	start := 0
 	for i, c := range append(writes, len(stream)) {
