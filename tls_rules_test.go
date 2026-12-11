@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -252,13 +253,18 @@ type pipeConn struct {
 	net.Conn
 	buf    bytes.Buffer
 	n      int
+	sizes  []int
 	closed atomic.Bool
 }
 
 func (c *pipeConn) Close() error                     { c.closed.Store(true); return nil }
 func (c *pipeConn) SetWriteDeadline(time.Time) error { return nil }
 
-func (c *pipeConn) Write(b []byte) (int, error) { c.n++; return c.buf.Write(b) }
+func (c *pipeConn) Write(b []byte) (int, error) {
+	c.n++
+	c.sizes = append(c.sizes, len(b))
+	return c.buf.Write(b)
+}
 
 func wrapPipe(t *testing.T, spec string) (net.Conn, *pipeConn) {
 	t.Helper()
@@ -939,6 +945,9 @@ func TestDeadlineSides(t *testing.T) {
 		}
 		t1, t2 := time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)
 		w.SetDeadline(t1)
+		if !pc.rd.Equal(t1) || !pc.wd.Equal(t1) || !gate.writeDeadline().Equal(t1) {
+			t.Errorf("%s, SetDeadline: read %v, write %v, gate %v", wrapper, pc.rd, pc.wd, gate.writeDeadline())
+		}
 		w.SetWriteDeadline(t2)
 		if !pc.rd.Equal(t1) || !pc.wd.Equal(t2) || !gate.writeDeadline().Equal(t2) {
 			t.Errorf("%s: read %v, write %v, gate %v", wrapper, pc.rd, pc.wd, gate.writeDeadline())
@@ -961,5 +970,15 @@ func TestTLSStreamNoSNI(t *testing.T) {
 	recs := records(t, pc.buf.Bytes())
 	if len(recs) != 3 || pc.n != 3 || !bytes.Equal(bytes.Join(recs, nil), m) {
 		t.Errorf("%d records in %d writes", len(recs), pc.n)
+	}
+	// The absent positions take no cut of their own: the same seed with no
+	// at lists cuts the same.
+	w2, pc2 := wrapPipe(t, tlsSpec(`{"split":{"field":"records","pieces":3}},{"segment":{"pieces":3}}`))
+	w2.Write(in)
+	if !bytes.Equal(pc.buf.Bytes(), pc2.buf.Bytes()) || !slices.Equal(pc.sizes, pc2.sizes) {
+		t.Error("an absent SNI position changed the cuts")
+	}
+	if len(recs[0]) == 4 {
+		t.Error("cut at the first record's header")
 	}
 }

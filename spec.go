@@ -165,7 +165,8 @@ type RuleSpec struct {
 // OnSpec is a rule's trigger: a unit with predicates, or the periodic_ms
 // timer event, which carries no unit.
 type OnSpec struct {
-	// Unit is the protocol unit the rule sees: "quic.datagram".
+	// Unit is the protocol unit the rule sees: "quic.datagram",
+	// "quic.initial", "dns.query" or "tls.client_hello".
 	Unit string `json:"unit,omitempty"`
 	// Dir is "out", from client to server. "in" is reserved.
 	Dir   string     `json:"dir,omitempty"`
