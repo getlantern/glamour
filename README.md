@@ -72,7 +72,8 @@ Each rule pairs a trigger with an action tree:
   created units only) and `choose` steps.
 
 The compiler bounds every tree: 16 rules, 32 steps, depth 4, 8 units out and
-16 injected (a ClientHello: 8 records and 16 writes). A write may block for at most 200 ms, counting prelude gaps, its
+16 injected (a ClientHello: 8 records from a split, 16 writes from a
+segment). A write may block for at most 200 ms, counting prelude gaps, its
 rule's gaps and delays, and a timer tick it may have to wait out. A tree
 applies whole or not at all, and every unit it creates counts against the
 per-flow budget.

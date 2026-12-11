@@ -289,7 +289,10 @@ func (c *Conn) Close() error {
 func (c *Conn) LocalAddr() net.Addr  { return c.c.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.c.RemoteAddr() }
 func (c *Conn) SetDeadline(t time.Time) error {
-	return c.setDeadline(t, c.c.SetDeadline)
+	if err := c.c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.setDeadline(t, c.c.SetWriteDeadline)
 }
 
 func (c *writeGate) writeDeadline() time.Time {

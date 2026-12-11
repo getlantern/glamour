@@ -957,7 +957,7 @@ but never loosen them.
 | Spec JSON size, as written and in canonical form, after defs expand (§17.3) / fields / stages / prelude rules | 16 KiB / 32 / 4 / 8 | keeps the parser and compiler cheap |
 | Defs per spec / params per def / name length (§17.3) | 16 / 8 / 32 | keeps expansion small; a def's steps count toward its rule's caps |
 | Rules per spec / steps per tree / tree depth / outputs per unit, not counting `inject`, which follows the prelude cap (§17.2) | 16 / 32 / 4 / 8 | keeps compiling and per-packet work bounded |
-| A `tls.client_hello`'s records / TCP writes / message (§17.6) | 8 / 16 / 16 KiB | a record split stays a few records; a write cut stays within the blocking cap; any record piece fits one record |
+| Records a `tls.client_hello` `split` makes / TCP writes a `segment` makes / the message shaped (§17.6) | 8 / 16 / 16 KiB | a record split stays a few records; a write cut stays within the blocking cap; any record piece fits one record |
 | quic.initial tree: growth / PINGs / fake ACKs / decoys (§17.2) | 32 bytes / 4 / 1 / 2 | the growth QUIC can be asked to leave; the normalizer's stateless bounds (§3.4) |
 | `delay` per unit; blocking per write, total: the write's prelude `gap_ms`, its rules' gaps and delays, and any timer tick it waits out (§17.2) | 200 ms; 200 ms | it stalls quic-go's send loop or the TCP stream |
 | Prelude datagrams per trigger | 16 | quicprelude `MaxRepeat` |
@@ -1885,9 +1885,10 @@ rules with the same JSON-pointer edits as everything else.
    frames and positions and tamper values, onto the Initial as QUIC wrote
    it, so they keep the values the full tree chose. A `choose` draws its branch first; each branch's draws follow.
    Today's `initial` keeps its own draw order (§3.4).
-4. **Budgets.** Every unit a rule creates (`inject`, `duplicate`,
-   `segment`) counts against §5's per-flow budget of 64 datagrams and
-   64 KiB, not only preludes, so no rule turns into a flood.
+4. **Budgets.** Every datagram a rule creates (`inject`, `duplicate`)
+   counts against §5's per-flow budget of 64 datagrams and 64 KiB, not
+   only preludes, so no rule turns into a flood. A `tls.client_hello`'s
+   `segment` adds no bytes, and its 16-write cap bounds it instead.
 5. **Content units.** A content unit's content is never rewritten on the
    wire: edits to a `tls.client_hello` go to the backend that builds the
    message, before the stack hashes it (§3.4, §17.6, G3c2). Its wire steps,
@@ -2296,7 +2297,9 @@ the stack builds the content, a pluggable backend applies the rules.
     writes, within the 200 ms a write may block. TLS servers reassemble a
     handshake message across records, and the kernel segments. A path of
     the tree takes at most one `split` and one `segment`, so neither undoes
-    the other, and draws in tree order. The unit
+    the other. The wrapper draws everything before it writes: each rule's
+    `p` until one fires, that rule's choices and piece counts in tree
+    order, then the record cuts, the write cuts and the gaps. The unit
     is client_only, needs nothing of the server, and is `glamour_v1.9`. It
     unifies what samizdat's fragmenter and sing-box's `tls.fragment` and
     `record_fragment` each do their own way.

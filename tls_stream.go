@@ -83,8 +83,13 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	case need:
 		return len(b), nil // hold it: the rest of the ClientHello is coming
 	default:
+		var w int
+		var reframed bool
+		w, reframed, err = s.send(h)
+		if !reframed {
+			n = max(0, w-(len(s.buf)-len(b)))
+		}
 		// Reframed, b's bytes don't map onto the stream: none count.
-		err = s.send(h)
 	}
 	s.buf = nil
 	if err != nil {
@@ -102,7 +107,10 @@ func (s *tlsStream) Close() error {
 }
 
 func (s *tlsStream) SetDeadline(t time.Time) error {
-	return s.setDeadline(t, s.Conn.SetDeadline)
+	if err := s.Conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return s.setDeadline(t, s.Conn.SetWriteDeadline)
 }
 
 func (s *tlsStream) SetWriteDeadline(t time.Time) error {
@@ -237,22 +245,20 @@ func cuts(r *prng, n, size int, named []int) []int {
 	return out
 }
 
-// send writes h as the first tls.client_hello rule that fires decides.
-func (s *tlsStream) send(h *helloFlight) error {
+// send writes h as the first tls.client_hello rule that fires decides. It
+// draws everything before it writes, in this order: each rule's p until
+// one fires, that rule's choices and piece counts in tree order, then the
+// record cuts, the write cuts and the gaps between writes. It returns the
+// bytes that reached the socket and whether the hello was reframed, so
+// that they no longer map onto the caller's.
+func (s *tlsStream) send(h *helloFlight) (written int, reframed bool, err error) {
 	var pl tlsPlan
-	fired := false
 	for _, r := range s.p.tlsRules {
 		if r.p != nil && int64(s.r.Uint64()%100) >= r.p.sample(s.r, s.seed) {
 			continue
 		}
 		pl.run(r.do, s.r, s.seed)
-		fired = true
 		break
-	}
-	flight := s.buf[:h.end]
-	if !fired || (pl.split == nil && pl.segment == nil) {
-		_, err := s.Conn.Write(s.buf)
-		return err
 	}
 	pos := helloPositions(h.msg)
 	named := func(at []tlsPos) []int {
@@ -263,7 +269,7 @@ func (s *tlsStream) send(h *helloFlight) error {
 		return out
 	}
 	// Records: the stack's own framing, or the split's.
-	framing := h.framing
+	flight, framing := s.buf[:h.end], h.framing
 	if pl.split != nil {
 		framing = cuts(s.r, pl.splitN, len(h.msg), named(pl.split.at))
 		flight = nil
@@ -275,48 +281,56 @@ func (s *tlsStream) send(h *helloFlight) error {
 		}
 	}
 	stream := append(slices.Clone(flight), h.rest...)
-	if pl.segment == nil {
-		_, err := s.Conn.Write(stream)
-		return err
-	}
-	// A message offset in stream coordinates: past every record header up
-	// to its record's, and before a record's header when it starts one.
-	toStream := func(m int) int {
-		if m < 0 {
-			return -1
-		}
-		k := 0
-		for _, c := range framing {
-			if c <= m {
-				k++
+	// Writes: one, or the segment's, with their gaps.
+	var writes []int
+	var gaps []time.Duration
+	if pl.segment != nil {
+		// A message offset in stream coordinates: past every record header
+		// up to its record's, and before a record's header when it starts
+		// one.
+		toStream := func(m int) int {
+			if m < 0 {
+				return -1
 			}
-		}
-		if slices.Contains(framing, m) {
-			return m + 5*k
-		}
-		return m + 5*(k+1)
-	}
-	var at []int
-	for _, m := range named(pl.segment.at) {
-		at = append(at, toStream(m))
-	}
-	writes := cuts(s.r, pl.segmentN, len(flight), at)
-	setNoDelay(s.Conn)
-	start := 0
-	for i, c := range append(writes, len(stream)) {
-		if i > 0 && pl.segment.delay != nil {
-			if ms := pl.segment.delay.sample(s.r, s.seed); ms > 0 {
-				if err := s.wait(time.Duration(ms) * time.Millisecond); err != nil {
-					return err
+			k := 0
+			for _, c := range framing {
+				if c <= m {
+					k++
 				}
 			}
+			if slices.Contains(framing, m) {
+				return m + 5*k
+			}
+			return m + 5*(k+1)
 		}
-		if _, err := s.Conn.Write(stream[start:c]); err != nil {
-			return err
+		var at []int
+		for _, m := range named(pl.segment.at) {
+			at = append(at, toStream(m))
+		}
+		writes = cuts(s.r, pl.segmentN, len(flight), at)
+		if pl.segment.delay != nil {
+			for range writes {
+				gaps = append(gaps, time.Duration(pl.segment.delay.sample(s.r, s.seed))*time.Millisecond)
+			}
+		}
+		setNoDelay(s.Conn)
+	}
+	reframed = pl.split != nil
+	start := 0
+	for i, c := range append(writes, len(stream)) {
+		if i > 0 && i <= len(gaps) && gaps[i-1] > 0 {
+			if err := s.wait(gaps[i-1]); err != nil {
+				return written, reframed, err
+			}
+		}
+		n, err := s.Conn.Write(stream[start:c])
+		written += n
+		if err != nil {
+			return written, reframed, err
 		}
 		start = c
 	}
-	return nil
+	return written, reframed, nil
 }
 
 // setNoDelay turns off Nagle on the TCP connection c is or wraps, following

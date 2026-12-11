@@ -45,13 +45,21 @@ func TestTLSRulesCompile(t *testing.T) {
 		tlsSpec(`{"segment":{"pieces":2,"delay_ms":201}}`):                                          "0–200",
 		tlsSpec(`{"segment":{"pieces":16,"delay_ms":20}}`):                                          "over the 200 ms cap",
 		tlsSpec(`{"segment":{"pieces":16,"delay_ms":20}},{"segment":{"pieces":2}}`):                 "a second segment",
-		tlsSpec(`{"split":{"field":"records","pieces":2}},{"choose":[{"weight":1,"do":[{"split":{"field":"records","pieces":3}}]},{"weight":1,"do":[]}]}`): "a second split",
+		tlsSpec(`{"split":{"field":"records","pieces":2}},{"choose":[{"weight":1,"do":[{"split":{"field":"records","pieces":3}}]},{"weight":1,"do":[]}]}`):                                                  "a second split",
+		tlsSpec(`{"choose":[{"weight":1,"do":[{"split":{"field":"records","pieces":2}},{"segment":{"pieces":2}}]},{"weight":1,"do":[{"split":{"field":"records","pieces":3}},{"segment":{"pieces":4}}]}]}`): "",
 		tlsSpec(`{"pad":{"trail":4}}`):                                                                         "tls.client_hello takes split",
 		tlsSpec(`{"inject":{"size":30,"content":{"random":{}}}}`):                                              "tls.client_hello takes split",
 		`{"shaping":1,"rules":[{"on":{"unit":"tls.client_hello","dir":"out","where":{"nth":[1,1]}},"do":[]}]}`: "dir and p only",
 		`{"shaping":1,"rules":[{"on":{` + iniOut + `},"do":[{"segment":{"pieces":2}}]}]}`:                      "segment acts on tls.client_hello",
 	} {
-		if _, err := CompileJSON([]byte(spec), CompileOptions{}); err == nil || !strings.Contains(err.Error(), want) {
+		_, err := CompileJSON([]byte(spec), CompileOptions{})
+		if want == "" { // one of each per sibling branch compiles
+			if err != nil {
+				t.Errorf("%s: %v", spec, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: got %v, want %q", spec, err, want)
 		}
 	}
@@ -415,8 +423,10 @@ func TestTLSStreamWriteError(t *testing.T) {
 	hello := helloBytes(t)
 	w, fc := wrapFlaky(t, tlsSpec(`{"segment":{"pieces":4}}`), 3)
 	w.Write(hello[:20])
-	if n, err := w.Write(hello[20:]); err == nil || n != 0 {
-		t.Fatalf("the failing write: %d, %v", n, err)
+	// Segmenting keeps the caller's bytes, so the count is those of the
+	// write's that went out before the failure: all but the 20 held.
+	if n, err := w.Write(hello[20:]); err == nil || n != fc.buf.Len()-20 || n == 0 {
+		t.Fatalf("the failing write: %d of %d sent, %v", n, fc.buf.Len(), err)
 	}
 	if !fc.closed.Load() {
 		t.Error("the connection is still open")
@@ -595,7 +605,10 @@ func TestTLSStreamRecordCap(t *testing.T) {
 			pc := &pipeConn{}
 			sd := [32]byte{byte(seed)}
 			w, _ := p.WrapStream(pc, Env{Seed: &sd})
-			w.Write(in)
+			n, err := w.Write(in)
+			if err != nil || n != len(in) {
+				t.Fatal(n, err)
+			}
 			if size > capTLSHello {
 				// Its first record already declares too long a message.
 				first, rest := in[:5+0x3000], in[5+0x3000:]
@@ -611,7 +624,11 @@ func TestTLSStreamRecordCap(t *testing.T) {
 				}
 				continue
 			}
-			for _, r := range records(t, pc.buf.Bytes()) {
+			recs := records(t, pc.buf.Bytes())
+			if len(recs) != 2 || !bytes.Equal(bytes.Join(recs, nil), m) || len(recs[0]) == 0x3000 {
+				t.Fatalf("seed %d: %d records, the first %d bytes", seed, len(recs), len(recs[0]))
+			}
+			for _, r := range recs {
 				if len(r) > 1<<14 {
 					t.Fatalf("seed %d: a %d-byte record", seed, len(r))
 				}
@@ -656,3 +673,98 @@ func TestTLSStreamPartialAndDeadline(t *testing.T) {
 type refusingConn struct{ pipeConn }
 
 func (c *refusingConn) SetWriteDeadline(time.Time) error { return errors.ErrUnsupported }
+
+// A reframed hello's failed write counts none of the caller's bytes.
+func TestTLSStreamWriteErrorReframed(t *testing.T) {
+	hello := helloBytes(t)
+	w, fc := wrapFlaky(t, tlsSpec(`{"split":{"field":"records","pieces":2}},{"segment":{"pieces":4}}`), 3)
+	if n, err := w.Write(hello); err == nil || n != 0 || fc.buf.Len() == 0 {
+		t.Fatalf("%d, %v, %d bytes out", n, err, fc.buf.Len())
+	}
+}
+
+// The wrapper draws p, then the tree's choices and piece counts in tree
+// order, then the cuts.
+func TestTLSStreamDrawOrder(t *testing.T) {
+	spec := tlsSpec(`{"split":{"field":"records","pieces":{"uniform":[2,8]}}},{"choose":[{"weight":1,"do":[]},{"weight":1,"do":[{"segment":{"pieces":{"uniform":[2,16]}}}]}]}`)
+	p, err := CompileJSON([]byte(spec), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := helloBytes(t)
+	split, choose := p.tlsRules[0].do[0].tls.pieces, &p.tlsRules[0].do[1]
+	for i := range 30 {
+		sd := [32]byte{byte(i), 9}
+		seed := binary.LittleEndian.Uint64(sd[8:])
+		r := newPRNG(sd)
+		wantRecs := int(split.sample(r, seed))
+		branch := r.Uint64() % uint64(choose.wsum)
+		wantWrites := 1
+		if branch >= uint64(choose.weights[0]) {
+			wantWrites = int(choose.branches[1][0].tls.pieces.sample(r, seed))
+		}
+		pc := &pipeConn{}
+		w, _ := p.WrapStream(pc, Env{Seed: &sd})
+		w.Write(hello)
+		if recs := len(records(t, pc.buf.Bytes())); recs != wantRecs || pc.n != wantWrites {
+			t.Fatalf("seed %d: %d records in %d writes, want %d in %d", i, recs, pc.n, wantRecs, wantWrites)
+		}
+	}
+}
+
+// pausingConn records its write deadline, and pauses in the first setter
+// after taking it, until released.
+type pausingConn struct {
+	pipeConn
+	mu      sync.Mutex
+	dl      time.Time
+	calls   int
+	paused  chan struct{}
+	release chan struct{}
+}
+
+func (c *pausingConn) SetReadDeadline(time.Time) error { return nil }
+func (c *pausingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.dl, c.calls = t, c.calls+1
+	first := c.calls == 1
+	c.mu.Unlock()
+	if first {
+		close(c.paused)
+		<-c.release
+	}
+	return nil
+}
+
+// Two deadline setters at once leave the gate and the socket agreeing.
+func TestTLSStreamDeadlineSetters(t *testing.T) {
+	p, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2}}`)), CompileOptions{})
+	pc := &pausingConn{paused: make(chan struct{}), release: make(chan struct{})}
+	w, _ := p.WrapStream(pc, Env{})
+	ts := w.(*tlsStream)
+	short := time.Now().Add(time.Millisecond)
+	done := make(chan struct{})
+	go func() { w.SetWriteDeadline(short); close(done) }()
+	<-pc.paused
+	second := make(chan struct{})
+	go func() { w.SetDeadline(time.Time{}); close(second) }()
+	time.Sleep(20 * time.Millisecond) // the second setter runs, or waits its turn
+	close(pc.release)
+	<-done
+	<-second
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if got := ts.writeDeadline(); !got.Equal(pc.dl) {
+		t.Errorf("the gate has %v, the socket %v", got, pc.dl)
+	}
+}
+
+// The level-9 vocabulary publishes the TLS caps.
+func TestVocabTLSCaps(t *testing.T) {
+	caps := node(t, vocabSchema(t, LevelMax), "x-glamour", "caps")
+	for k, v := range map[string]int{"tls_records": capTLSRecords, "tls_writes": capTLSWrites, "tls_hello_bytes": capTLSHello} {
+		if got, ok := caps[k].(float64); !ok || int(got) != v {
+			t.Errorf("caps.%s = %v, want %d", k, caps[k], v)
+		}
+	}
+}
