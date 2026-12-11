@@ -1,16 +1,21 @@
 # glamour
 
-Declarative packet shaping for QUIC transports: one engine, driven by a
-versioned JSON spec, that injects datagrams, adds headers, applies a
-keystream, and pads or fragments packets, so a QUIC transport can look like
-something else on the wire.
+Declarative traffic shaping, driven by a versioned JSON spec. For QUIC
+transports, one engine injects datagrams, adds headers, applies a keystream,
+pads or fragments packets and rewrites the client's own Initials, so a QUIC
+transport can look like something else on the wire. For a client's own
+plaintext DNS, it reshapes each query, and it can send them, learn which
+shapes each resolver answers, and measure per country which resolvers and
+shapes get honest answers.
 
-The design is in [DESIGN.md](DESIGN.md). This module implements the engine
-(design phases 1–2, plus the server peer table and masquerade forwarder from
-phase 3). The lantern-box, lantern-cloud and radiance integrations live in
-those repos.
+The design is in [DESIGN.md](DESIGN.md). This module has the engine (design
+phases 1–2, and the server peer table and masquerade forwarder from phase 3),
+the rule vocabulary CircumVolve evolves specs in (§17), and the DNS layer
+(§17.6). It depends only on the standard library, `x/crypto` and `x/sys`,
+and works on its own: the lantern-box, lantern-cloud and radiance
+integrations live in those repos.
 
-## Using it
+## Shaping QUIC
 
 ```go
 prog, err := glamour.CompileJSON(specJSON, glamour.CompileOptions{})
@@ -27,83 +32,108 @@ pc, err := prog.WrapPacketConn(udpListener, glamour.Env{Key: routeKey, Role: gla
 opts.Shaper = &glamour.Shaper{Program: prog}
 ```
 
-Specs can also carry every hysteria2 and QUIC knob (windows, idle timeout,
-keepalive, initial packet size, Brutal rates, BBR profile, hop interval,
-Chrome parrot, QUIC versions, client source ports, an SNI transform) in a
-`transport` section (§3.3), so tuning a track needs no client release. The
-SNI transform (`tls.sni`: `punycode_hex`, `punycode_keyword` or `none`) is
-applied with `Transport.ServerName`, and whenever it changes the name,
-`Transport.RequirePin` tells the client to verify the server by a pinned
-certificate and refuse to dial without one. §4.7 summarises what the
-GFW and Russia's TSPU measurably do to QUIC, and which specs and knobs evade
-each. An `initial` section (§3.4) rewrites the frames inside the client's
-own QUIC Initials, the strategies §4.8 collects from CircumVolve.
-A `rules` list (§17.2) holds Geneva-style rules, the form CircumVolve will
-emit: each pairs a trigger (a unit such as `quic.datagram` with predicates
-like `flow_start`, `nth`, `every_packets` and a percent chance `p`, or a
-`periodic_ms` timer) with an action tree of `inject`, `duplicate`, `drop`,
-`delay` (on created units only) and `choose` steps. The compiler bounds
-every tree (16 rules, 32 steps, depth 4, 8 units out, 16 injected). In a
-spec with rules, a write may block for at most 200 ms, counting prelude gaps, its rule's gaps
-and delays, and a timer tick it may have to wait out. A tree applies whole
-or not at all, and every unit it creates counts against the per-flow
-budget.
-A rule on `quic.initial` (with the predicates `carries: client_hello` and
-`nth`) rewrites each client Initial it fires on in the order its steps say:
-`split` the CRYPTO data into pieces (optionally cutting inside the SNI),
-`reorder` CRYPTO frames or all frames, `insert` PINGs, `pad` PADDING
-between frames and `encode` CRYPTO varints wider. Datagram rules then see
-the rewritten Initial. Such a spec can't also have an `initial` section or
-framing, and a tree that doesn't fit the room QUIC left goes out as QUIC
-wrote it. Engine class, `insert` also adds a fake ACK (`frame: ack`) or a
-decoy CRYPTO frame past the ClientHello (`frame: crypto`), and `tamper`
-sets the header's reserved bits, as `initial`'s engine operations do and
-within their bounds; the server's normalizer undoes them.
-A spec with rules needs `glamour_v1.2`, one with `quic.initial` rules
-`glamour_v1.3`, and one with their engine forms, or with insert's
-`before_crypto` and `after_crypto` positions, `glamour_v1.4`. A decoy
-offset below 8192 (as `initial` or a rule) needs `glamour_v1.5` and a
-`key`: such a decoy carries a keyed tag, which only a server from then on
-checks before stripping it (§3.4). A template using §17.3's newer elements
-(a masked `const`, `hex`, `choice`, a `random` run past 8 bytes, a
-`length` of the `rest`, or a `varint` length) needs `glamour_v1.6`, and a
-framing whose outermost header uses them `glamour_v1.7`. A `dns.query`
-rule, which reshapes a client's own plaintext DNS queries through a
-`DNSShaper`, needs `glamour_v1.8`. `DNSClient` sends such queries over UDP
-to resolvers you choose and learns which strategies each one answers. A
-`DNSProfile` holds one country's resolvers, strategies and poisoned
-addresses, and builds a `DNSClientConfig` whose `Accept` refuses them.
-`glamour dns probe`, run in-country, measures every strategy at every
-candidate resolver against a trusted DoH path (`DoHResolver`, through a
-proxy), and `glamour dns select` turns its report into a profile.
-`defs` names step lists for rules to reuse (§17.3). A def declares its
-`params`, each with a default distribution, and writes `{"param": "n"}`
-wherever a distribution goes; a rule's step
-`{"use": "name", "with": {"n": 3}}` expands it in place. A def can't use
-another def, and the expansion counts toward the caps (16 defs, 8 params
-each, and the 16 KiB spec size). `Compile` expands defs before hashing, so
-`prog.CanonicalJSON()` holds neither `defs` nor `use`, a spec and its
-expansion share one hash and level, and defs need no newer client. Send
-clients `prog.CanonicalJSON()`, never the spec as written: a client that
-predates defs can't parse them. A def no rule uses is refused, since its
-steps would go unchecked.
-`glamour vocab [--level N]` (and `glamour.Vocab`) prints the rule grammar
-at a client level as a JSON Schema, with each entry's level, units, class
-and bound, for CircumVolve to mutate over and lantern-cloud to validate
-with (§17.3).
-`prog.Transport(df)` returns the values to apply over
-hysteria2's `ClientOptions`/`ServiceOptions`.
-
 If a spec fails to compile, the outbound should be built dead
 (`glamour.Dead{Err: err}`) rather than failing sing-box, and it must never
 dial unshaped (§5).
 
-Built-in specs (`glamour.Builtin(name)`, files in [`specs/`](specs)):
+### Specs
+
+- **`transport`** (§3.3) carries every hysteria2 and QUIC knob: windows, idle
+  timeout, keepalive, initial packet size, Brutal rates, BBR profile, hop
+  interval, Chrome parrot, QUIC versions, client source ports and an SNI
+  transform. So tuning a track needs no client release.
+  `prog.Transport(df)` returns the values to apply over hysteria2's
+  `ClientOptions`/`ServiceOptions`.
+- **The SNI transform** (`tls.sni`: `punycode_hex`, `punycode_keyword` or
+  `none`) is applied with `Transport.ServerName`. Whenever it changes the
+  name, `Transport.RequirePin` tells the client to verify the server by a
+  pinned certificate and refuse to dial without one.
+- **`initial`** (§3.4) rewrites the frames inside the client's own QUIC
+  Initials, using the strategies §4.8 collects from CircumVolve.
+- **Framing and templates** (§3.2, §17.3) describe headers field by field,
+  from kinds such as consts, random runs, timestamps, tags, counters,
+  lengths and connection IDs (§17.3 lists them all), and from later levels
+  masked consts, `hex`, `choice` fields, varint lengths and lengths of the
+  rest.
+
+§4.7 summarises what the GFW and Russia's TSPU measurably do to QUIC, and
+which specs and knobs evade each.
+
+### Rules
+
+A `rules` list (§17.2) holds Geneva-style rules, the form CircumVolve emits.
+Each rule pairs a trigger with an action tree:
+
+- **The trigger** is a unit, such as `quic.datagram`, with predicates like
+  `flow_start`, `nth`, `every_packets` and a percent chance `p`, or a
+  `periodic_ms` timer.
+- **The action tree** is made of `inject`, `duplicate`, `drop`, `delay` (on
+  created units only) and `choose` steps.
+
+The compiler bounds every tree: 16 rules, 32 steps, depth 4, 8 units out and
+16 injected. A write may block for at most 200 ms, counting prelude gaps, its
+rule's gaps and delays, and a timer tick it may have to wait out. A tree
+applies whole or not at all, and every unit it creates counts against the
+per-flow budget.
+
+A rule on `quic.initial` (predicates `carries: client_hello` and `nth`)
+rewrites each client Initial it fires on, in the order its steps say:
+
+- `split` the CRYPTO data into pieces, optionally cutting inside the SNI;
+- `reorder` CRYPTO frames, or all frames;
+- `insert` PINGs;
+- `pad` PADDING between frames;
+- `encode` CRYPTO varints wider.
+
+Datagram rules then see the rewritten Initial. Such a spec can't also have an
+`initial` section or framing, and a tree that doesn't fit the room QUIC left
+goes out as QUIC wrote it. In engine class, `insert` also adds a fake ACK
+(`frame: ack`) or a decoy CRYPTO frame past the ClientHello (`frame:
+crypto`), and `tamper` sets the header's reserved bits; the server's
+normalizer undoes them.
+
+`defs` names step lists for rules to reuse (§17.3). A def declares its
+`params`, each with a default distribution, and writes `{"param": "n"}`
+wherever a distribution goes. A rule's step `{"use": "name", "with": {"n":
+3}}` expands it in place.
+
+- A def can't use another def, and the expansion counts toward the caps: 16
+  defs, 8 params each, and the 16 KiB spec size.
+- `Compile` expands defs before hashing, so `prog.CanonicalJSON()` holds
+  neither `defs` nor `use`, a spec and its expansion share one hash and
+  level, and defs need no newer client.
+- Send clients `prog.CanonicalJSON()`, never the spec as written: a client
+  that predates defs can't parse them.
+- A def no rule uses is refused, since its steps would go unchecked.
+
+`glamour vocab [--level N]` (and `glamour.Vocab`) prints the rule grammar at
+a client level as a JSON Schema, with each entry's level, units, class and
+bound, for CircumVolve to mutate over and lantern-cloud to validate with.
+
+### Capability levels
+
+A client advertises `glamour_v1.N`, and lantern-cloud assigns a spec only to
+clients whose N is at least `prog.Level()` (§8.4):
+
+| Level | Adds |
+|---|---|
+| 1 | Everything in §3–§16: framing, preludes, keystreams, padding, fragmentation, `transport`, `initial` |
+| 2 | `rules` on `quic.datagram`, including `periodic_ms` timers, and `defs` |
+| 3 | `quic.initial` rules |
+| 4 | Their engine forms (`insert` ack and crypto, `tamper`), and insert's `before_crypto` and `after_crypto` positions |
+| 5 | Decoy offsets below 8192, which need a `key`: such a decoy carries a keyed tag that only a server from this level checks before stripping it (§3.4) |
+| 6 | §17.3's template elements: masked `const`, `hex`, `choice`, `random` runs past 8 bytes, a `length` of the `rest`, `varint` lengths |
+| 7 | The same in the outermost framing header, which the server parses |
+| 8 | `dns.query` rules (below) |
+
+### Built-in specs
+
+`glamour.Builtin(name)`, with the files in [`specs/`](specs):
 
 | Spec | Class | What it is |
 |---|---|---|
 | `pre-initial-junk` | client_only | lantern-box `pre_initial_junk` (§4.1) |
-| `quicprelude-default` | client_only | outline-sdk quicprelude default (§4.2); warns, see below |
+| `quicprelude-default` | client_only | outline-sdk quicprelude default (§4.2); compiles with a note, see below |
 | `salamander-compat` | stock_compatible | sing-quic Salamander (§4.3) |
 | `gecko-compat` | stock_compatible | sing-quic Gecko (§4.4) |
 | `utp-bt` | engine | warren utpshape (§4.5) |
@@ -112,30 +142,122 @@ Built-in specs (`glamour.Builtin(name)`, files in [`specs/`](specs)):
 | `initial-split` | client_only | ClientHello cut into shuffled CRYPTO frames with PINGs, inside the client's own Initial (§3.4) |
 | `initial-decoy` | engine | fake ACK and decoy CRYPTO frame ahead of the ClientHello; the server undoes them (§3.4, §4.8) |
 
-The CLI prints what a spec compiles to:
+## Shaping DNS
+
+A `dns.query` rule (§17.6) reshapes a client's own plaintext DNS queries
+through a `DNSShaper`. Its actions are:
+
+- `encode` the question name, as 0x20 case or a pointer chain;
+- `insert` a question or an OPT record;
+- `tamper` header flags or counts, never the ID;
+- `pad` trailing bytes;
+- `choose` among step lists.
+
+`DNSResponseMatches` pairs a response with the query as the client built it.
+
+```go
+// A country's profile: its resolvers, strategies and poisoned addresses.
+p, err := glamour.ParseDNSProfile(profileJSON)
+cfg, err := p.ClientConfig() // Accept refuses the profile's reject list
+c, err := glamour.NewDNSClient(cfg)
+resp, err := c.Exchange(ctx, query) // a stub query, shaped and sent over UDP
+```
+
+**`DNSClient`** sends each query over UDP, shaped by one strategy after
+another, to the resolvers it's given:
+
+- It keeps the given order, except that a strategy or resolver that failed
+  lately without answering goes last for up to 10 minutes, then is tried
+  again in its place; one that answered lately keeps its place.
+- It never refuses a strategy or marks a resolver down for good, since a
+  censor can forge a refusal, an answer or silence.
+- It outlasts injection: it keeps listening past an answer `Accept` refuses,
+  an error rcode, a truncated answer or an ICMP error.
+- A truncated answer comes back as a `*DNSTruncatedError` naming the
+  resolver, for the caller to retry over TCP.
+
+**`DNSProfile`** holds one country's resolvers, strategies (specs with
+`dns.query` rules, `null` meaning unshaped) and reject list, plus the attempt
+timeout they were chosen for. There is no global reject list: every address
+range is some public name's honest answer somewhere.
+
+Profiles are measured in-country, not written by hand:
 
 ```
-go run ./cmd/glamour explain builtin:utp-bt
-go run ./cmd/glamour check my-spec.json
-go run ./cmd/glamour vocab --level 3
+# In-country, over Soar's per-country resolver lists; the trusted DoH path
+# and the TLS checks go out through --proxy (without it, no TLS checks run,
+# so no address can be rejected).
+glamour dns probe --resolvers ir.txt,global.txt --names blocked.example,control.example \
+    --strategies strategies.json --proxy socks5://out-of-country:1080 --country IR > report.json
+glamour dns select report.json > profile.json
+```
+
+**`glamour dns probe`** (`ProbeDNS`) sends every name under every strategy
+to every resolver; the CLI always adds unshaped as a baseline. It records each response that pairs, and
+when it came, and judges it against a trusted DoH path (`DoHResolver`, with
+origin ASes from Team Cymru's DNS over the same path). The verdicts are:
+
+- **honest:** the trusted answer's address, one in its /24 (/48), or one
+  whose certificate for the name checks out over TLS through the proxy; or,
+  for a name without addresses, the trusted answer's rcode;
+- **unverified:** in the trusted answer's AS only, or with no AS evidence
+  at all (a failed lookup, or none for the trusted answer);
+- **poisoned:** an invalid certificate, every address outside those ASes, or
+  addresses for a name that has none;
+- **empty, error or unjudged**, and a query with no answer is `silent`, one
+  an interrupt cut off `skipped`.
+
+An interrupt writes the report so far, marked incomplete.
+
+**`glamour dns select`** (`SelectDNSProfile`) replays each query as a client
+would and builds the profile:
+
+- **Resolvers:** those that answered honestly, most names first, up to
+  `--max-resolvers` (8). A resolver that gives every strategy tried (two or
+  more) a wrong answer for a name lies whatever the shape, so it is left
+  out.
+- **Strategies:** ranked by the (resolver, name) pairs they answered
+  honestly, ties going to fewer errors or truncated answers, unshaped last.
+  A strategy whose forgery a client would take at a kept resolver is left
+  out.
+- **Reject list:** addresses poisoned for two or more names, never in a
+  trusted answer, and failing a completed TLS check.
+- **Timeout:** `--timeout` is the client's attempt, recorded in the profile.
+  It defaults to 2 s, or the probe's `--wait` if shorter, and can't exceed
+  the wait.
+
+Select refuses an incomplete report.
+
+## CLI
+
+```
+go run ./cmd/glamour explain builtin:utp-bt     # properties and compiled ops
+go run ./cmd/glamour check my-spec.json         # compile; non-zero exit on error
+go run ./cmd/glamour hash my-spec.json          # the bandit arm ID
+go run ./cmd/glamour list                       # built-in specs
+go run ./cmd/glamour vocab --level 3            # the rule grammar as a JSON Schema
+go run ./cmd/glamour dns probe ... > report.json  # measure in-country
+go run ./cmd/glamour dns select report.json       # make a profile
 ```
 
 ## Tests
 
 ```
-go test ./...                       # unit, property, socket, masquerade tests
+go test ./...                       # unit, property, socket, masquerade, DNS tests
 go test -fuzz FuzzCompile -fuzztime 1m .
 go test -fuzz FuzzDecode -fuzztime 1m .
-(cd interop && go test ./...)       # against warren utpshape, sing-quic, hysteria2
+(cd interop && go test ./...)       # against warren utpshape, sing-quic, hysteria2, miekg/dns
 (cd interop && go test -fuzz FuzzVocabSound -fuzztime 1m .)
+(cd interop && go test -tags live -run DNS .)  # real resolvers and DoH; see below
 ```
 
-`interop/` is a separate module so glamour depends only on the standard
-library, `x/crypto` and `x/sys`. It checks:
+`interop/` is a separate module, so glamour itself keeps its short dependency
+list. It checks:
 
 - `utp-bt` against `utpshape` in both roles, including a lost SYN.
 - `salamander-compat` and `gecko-compat` against sing-quic's own conns.
-- Full hysteria2 through warren's `hy2.Options.Shaper` for every framing spec.
+- Full hysteria2 through warren's `hy2.Options.Shaper` for every framing
+  spec.
 - Stock Salamander and utpshape servers against glamour clients, and the
   reverse.
 - `initial-split` against a stock quic-go server, for QUIC v1 and v2, with
@@ -148,16 +270,16 @@ library, `x/crypto` and `x/sys`. It checks:
   handshake.
 - `initial` PADDING placement and widened CRYPTO varints against a stock
   quic-go server for QUIC v1 and v2, with quic-go's ClientHello scrambling
-  on (its default: many CRYPTO frames, no PADDING) and off: every first
-  Initial is rewritten and every handshake and echo completes.
+  on (its default: many CRYPTO frames, no PADDING) and off. Every first
+  Initial is rewritten, and every handshake and echo completes.
 - `tls.sni` `none`, `punycode_hex` and `punycode_keyword` against a quic-go
-  server with a known certificate: the real name never appears in the first Initial (a control
-  dial with the real name shows it there), a correct SPKI pin connects and a
-  wrong one fails.
+  server with a known certificate. The real name never appears in the first
+  Initial (a control dial with the real name shows it there), a correct SPKI
+  pin connects, and a wrong one fails.
 - Preludes against a stock hysteria2 server: junk draws no reply, and the
   quicprelude default draws Version Negotiation, which is the §4.2 finding.
-- Rules that inject, duplicate and delay, drop and fire on a timer, against a
-  stock quic-go server for QUIC v1 and v2: every handshake and 36 KB echo
+- Rules that inject, duplicate and delay, drop and fire on a timer, against
+  a stock quic-go server for QUIC v1 and v2. Every handshake and 36 KB echo
   completes.
 - `quic.initial` rules' engine forms (a fake ACK, a decoy, the reserved
   bits, and all three among client_only steps) against a stock quic-go
@@ -165,15 +287,32 @@ library, `x/crypto` and `x/sys`. It checks:
   normalizer lets every handshake complete over QUIC v1 and v2.
 - `quic.initial` rules that split, reorder, pad and re-encode the first
   Initial, with a datagram rule injecting before it, against a stock quic-go
-  server for QUIC v1 and v2: every handshake and echo completes, and an
+  server for QUIC v1 and v2. Every handshake and echo completes, and an
   independent decryptor finds the first Initial cut into CRYPTO pieces.
 - The `glamour vocab` schemas against the JSON Schema 2020-12 metaschema,
-  with an independent validator: every spec with rules that compiles is
+  with an independent validator. Every spec with rules that compiles is
   valid at its level and above and invalid below, marshalled and as its
   canonical JSON (`FuzzVocabSound`).
+- Every `dns.query` strategy against a miekg/dns server, which answers or
+  refuses each shape as expected.
+
+The live DNS tests (`-tags live`) ask real resolvers:
+- `GLAMOUR_DNS_RESOLVERS` (default 8.8.8.8 and 1.1.1.1, for tests only:
+  assume them blocked in censored countries);
+- `GLAMOUR_DNS_NAMES`;
+- `GLAMOUR_DOH`, the trusted DoH URL (default Quad9);
+- `GLAMOUR_DOH_PROXY`, through which the TLS checks also run.
+
+`TestDNSProbeLive` reads all four, so with them set it runs in-country
+unchanged. `TestDNSClientLive` reads only the resolvers, and
+`TestDNSStrategiesLive` always asks 8.8.8.8 and 1.1.1.1.
+
+Check the network first: some networks answer every outbound UDP/53 query
+themselves (`dig @192.0.2.1 example.com` gets an answer), so these tests
+then measure the interceptor, not the resolvers they name.
 
 `TestThroughput` there prints the §13 table. On an M-series laptop over
 loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its
 Salamander beats sing-quic's (≈121 vs ≈105 MB/s). Encode and decode are
-allocation-free for every spec except fragment reassembly and the rewrite
-of a client's Initials, which allocates only while handling an Initial.
+allocation-free for every spec except fragment reassembly and the rewrite of
+a client's Initials, which allocates only while handling an Initial.
