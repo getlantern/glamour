@@ -2271,6 +2271,34 @@ the stack builds the content, a pluggable backend applies the rules.
   - splitting the handshake across TLS records applies only to TLS over
     TCP. TLS over QUIC carries the handshake in CRYPTO frames, where
     `crypto.pieces` already cuts it.
+  - **G3c1, the wire layer, comes first:** a `tls.client_hello` unit (dir
+    out, `p`) on a stream wrapper, `prog.WrapStream`, around any
+    TLS-over-TCP connection, beneath whatever stack builds the hello:
+    sing-box's uTLS, samizdat, twiddle or `crypto/tls`. The wrapper holds
+    the first flight until it has the whole ClientHello message (from one
+    TLS handshake record or several, at most 16 KiB), lets every later byte
+    through untouched, and passes a first flight that isn't a ClientHello
+    through unshaped. Its steps never change the handshake message, so the
+    transcript both sides hash is the same: `split` (`field: records`)
+    reframes the message into 2 to 8 TLS records, cut at `pieces` points
+    that include named positions (`tls.sni.middle`, inside the server name;
+    `tls.sni.start`, before the SNI extension; `tls.extensions.start`,
+    before the extensions' length, where CircumVolve's record split cuts),
+    each record keeping the original record version; `segment` then cuts the
+    resulting bytes into 2 to 16 TCP writes at `pieces` points, the same
+    named positions included, with `TCP_NODELAY` set and a `delay` between
+    writes, within the 200 ms a write may block. TLS servers reassemble a
+    handshake message across records, and the kernel segments, so the unit
+    is client_only, needs nothing of the server, and is `glamour_v1.9`. It
+    unifies what samizdat's fragmenter and sing-box's `tls.fragment` and
+    `record_fragment` each do their own way.
+  - **G3c2, content edits** (an SNI trailing dot, a padding extension before
+    the SNI, extension order, unknown extensions), start not from a uTLS
+    preset but from a hello harvested from a real browser, as twiddle does
+    (`getlantern/twiddle`): a synthesised hello goes stale as browsers
+    change, a harvested one can't. Where the stack has no transcript
+    (twiddle), glamour edits the harvested hello's bytes; a stack with one
+    must build the edited hello itself, before hashing it.
 - **DNS.** The `dns.query` unit (`glamour_v1.8`): a client's own plaintext
   DNS query, reshaped before it leaves, so it slips past an on-path
   injector while the resolver it is sent to still answers. Lantern's own
@@ -2473,7 +2501,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 |---|---|
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
-| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
+| G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. G3c1: the `tls.client_hello` unit's wire layer, on `prog.WrapStream`: records split and TCP writes segmented, at named positions, with delays (`glamour_v1.9`); G3c2: content edits to a harvested hello. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
