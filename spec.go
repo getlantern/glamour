@@ -271,7 +271,9 @@ type SplitSpec struct {
 	// Field is "crypto" on quic.initial, or "records" on tls.client_hello,
 	// which reframes the ClientHello into Pieces TLS records, 2–8.
 	Field string `json:"field"`
-	// Pieces is how many CRYPTO frames the data ends up in, 1–8. The
+	// Pieces, on tls.client_hello, is how many records the ClientHello is
+	// reframed into, 2–8, replacing the stack's own record boundaries.
+	// On quic.initial it is how many CRYPTO frames the data ends up in, 1–8. The
 	// frames already there count, so a split never merges them; when they
 	// already reach the draw, an SNI cut that lands inside a frame still
 	// adds one more. Each piece keeps its frame's varint widths, which start

@@ -549,8 +549,11 @@ func helloMsg(t *testing.T, sni []byte, size int) []byte {
 	body := []byte{3, 3}
 	body = append(body, make([]byte, 32)...)    // random
 	body = append(body, 0, 0, 2, 0x13, 1, 1, 0) // no session id, one suite, null compression
-	ext := append([]byte{0, 0, 0, 0}, sni...)
-	binary.BigEndian.PutUint16(ext[2:], uint16(len(sni)))
+	var ext []byte
+	if sni != nil { // nil: no server_name extension
+		ext = append([]byte{0, 0, 0, 0}, sni...)
+		binary.BigEndian.PutUint16(ext[2:], uint16(len(sni)))
+	}
 	pad := size - 4 - len(body) - 2 - len(ext) - 4
 	ext = append(ext, 0, 21, byte(pad>>8), byte(pad))
 	ext = append(ext, make([]byte, pad)...)
@@ -915,5 +918,48 @@ func TestVocabTLSCaps(t *testing.T) {
 		if got, ok := caps[k].(float64); !ok || int(got) != v {
 			t.Errorf("caps.%s = %v, want %d", k, caps[k], v)
 		}
+	}
+}
+
+// SetDeadline sets both deadlines and SetWriteDeadline only the write one,
+// on the socket, with the gate following the write side, in both wrappers.
+func TestDeadlineSides(t *testing.T) {
+	p, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2}}`)), CompileOptions{})
+	for _, wrapper := range []string{"stream", "conn"} {
+		pc := &pausingConn{paused: make(chan struct{}), release: make(chan struct{})}
+		close(pc.release)
+		var w net.Conn
+		var gate *writeGate
+		if wrapper == "stream" {
+			sw, _ := p.WrapStream(pc, Env{})
+			w, gate = sw, &sw.(*tlsStream).writeGate
+		} else {
+			cw, _ := p.WrapConn(pc, Env{})
+			w, gate = cw, &cw.writeGate
+		}
+		t1, t2 := time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)
+		w.SetDeadline(t1)
+		w.SetWriteDeadline(t2)
+		if !pc.rd.Equal(t1) || !pc.wd.Equal(t2) || !gate.writeDeadline().Equal(t2) {
+			t.Errorf("%s: read %v, write %v, gate %v", wrapper, pc.rd, pc.wd, gate.writeDeadline())
+		}
+	}
+}
+
+// A ClientHello with no SNI, as on a dial by IP, is still cut as asked,
+// random cuts standing in for the SNI positions.
+func TestTLSStreamNoSNI(t *testing.T) {
+	m := helloMsg(t, nil, 300)
+	if p := helloPositions(m); p[posSNIStart] != -1 || p[posSNIMiddle] != -1 || p[posExtStart] < 0 {
+		t.Fatalf("positions %v", p)
+	}
+	in := append([]byte{0x16, 3, 1, byte(len(m) >> 8), byte(len(m))}, m...)
+	w, pc := wrapPipe(t, tlsSpec(`{"split":{"field":"records","pieces":3,"at":["tls.sni.middle"]}},{"segment":{"pieces":3,"at":["tls.sni.start"]}}`))
+	if n, err := w.Write(in); err != nil || n != len(in) {
+		t.Fatal(n, err)
+	}
+	recs := records(t, pc.buf.Bytes())
+	if len(recs) != 3 || pc.n != 3 || !bytes.Equal(bytes.Join(recs, nil), m) {
+		t.Errorf("%d records in %d writes", len(recs), pc.n)
 	}
 }
