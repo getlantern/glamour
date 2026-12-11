@@ -1887,7 +1887,9 @@ rules with the same JSON-pointer edits as everything else.
    Today's `initial` keeps its own draw order (§3.4).
 4. **Budgets.** Every datagram a rule creates (`inject`, `duplicate`)
    counts against §5's per-flow budget of 64 datagrams and 64 KiB, not
-   only preludes, so no rule turns into a flood. A `tls.client_hello`'s
+   only preludes, so no rule turns into a flood. The count is of datagrams
+   before framing, so a copy that fragmentation splits counts once, while
+   the byte budget charges every fragment. A `tls.client_hello`'s
    `segment` adds no bytes, and its 16-write cap bounds it instead.
 5. **Content units.** A content unit's content is never rewritten on the
    wire: edits to a `tls.client_hello` go to the backend that builds the
@@ -2294,7 +2296,8 @@ the stack builds the content, a pluggable backend applies the rules.
     each record keeping the original record version; `segment` then cuts the
     resulting bytes into `pieces` TCP writes, 2 to 16, at points that
     include the same named positions, with `TCP_NODELAY` set and a `delay_ms` between
-    writes, within the 200 ms a write may block. TLS servers reassemble a
+    writes, the waits within the 200 ms shaping may hold a write (the
+    socket's own I/O follows the connection's deadlines). TLS servers reassemble a
     handshake message across records, and the kernel segments. A path of
     the tree takes at most one `split` and one `segment`, so neither undoes
     the other. The wrapper draws everything before it writes: each rule's

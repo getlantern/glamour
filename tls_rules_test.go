@@ -712,50 +712,174 @@ func TestTLSStreamDrawOrder(t *testing.T) {
 	}
 }
 
-// pausingConn records its write deadline, and pauses in the first setter
+// snapConn keeps a stream's random state when the first write starts.
+type snapConn struct {
+	pipeConn
+	s    *tlsStream
+	snap []byte
+}
+
+func (c *snapConn) Write(b []byte) (int, error) {
+	if c.snap == nil {
+		c.snap, _ = c.s.r.c.MarshalBinary()
+	}
+	return c.pipeConn.Write(b)
+}
+
+// Every draw, gaps included, is made before the first write.
+func TestTLSStreamDrawsBeforeWriting(t *testing.T) {
+	spec := tlsSpec(`{"split":{"field":"records","pieces":{"uniform":[2,8]}}},{"segment":{"pieces":{"uniform":[2,6]},"delay_ms":{"uniform":[0,1]}}}`)
+	p, _ := CompileJSON([]byte(spec), CompileOptions{})
+	hello := helloBytes(t)
+	msg := len(hello) - 5
+	split, seg := p.tlsRules[0].do[0].tls, p.tlsRules[0].do[1].tls
+	for i := range 10 {
+		sd := [32]byte{byte(i), 7}
+		seed := binary.LittleEndian.Uint64(sd[8:])
+		r := newPRNG(sd)
+		splitN, segN := int(split.pieces.sample(r, seed)), int(seg.pieces.sample(r, seed))
+		recs := len(cuts(r, splitN, msg, nil)) + 1
+		for range cuts(r, segN, msg+5*recs, nil) {
+			seg.delay.sample(r, seed)
+		}
+		want, _ := r.c.MarshalBinary()
+		sc := &snapConn{}
+		w, _ := p.WrapStream(sc, Env{Seed: &sd})
+		sc.s = w.(*tlsStream)
+		w.Write(hello)
+		if !bytes.Equal(sc.snap, want) {
+			t.Fatalf("seed %d: draws remained when the first write began", i)
+		}
+	}
+}
+
+// pausingConn records its deadlines, and pauses in the first setter call,
 // after taking it, until released.
 type pausingConn struct {
 	pipeConn
 	mu      sync.Mutex
-	dl      time.Time
+	rd, wd  time.Time
 	calls   int
 	paused  chan struct{}
 	release chan struct{}
 }
 
-func (c *pausingConn) SetReadDeadline(time.Time) error { return nil }
-func (c *pausingConn) SetWriteDeadline(t time.Time) error {
+func (c *pausingConn) pause() {
 	c.mu.Lock()
-	c.dl, c.calls = t, c.calls+1
+	c.calls++
 	first := c.calls == 1
 	c.mu.Unlock()
 	if first {
 		close(c.paused)
 		<-c.release
 	}
+}
+
+func (c *pausingConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.rd = t
+	c.mu.Unlock()
+	c.pause()
 	return nil
 }
 
-// Two deadline setters at once leave the gate and the socket agreeing.
-func TestTLSStreamDeadlineSetters(t *testing.T) {
+func (c *pausingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.wd = t
+	c.mu.Unlock()
+	c.pause()
+	return nil
+}
+
+// Two SetDeadline calls at once leave the socket's read and write
+// deadlines and the gate agreeing, under both wrappers.
+func TestDeadlineSetters(t *testing.T) {
 	p, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2}}`)), CompileOptions{})
-	pc := &pausingConn{paused: make(chan struct{}), release: make(chan struct{})}
-	w, _ := p.WrapStream(pc, Env{})
-	ts := w.(*tlsStream)
-	short := time.Now().Add(time.Millisecond)
-	done := make(chan struct{})
-	go func() { w.SetWriteDeadline(short); close(done) }()
-	<-pc.paused
-	second := make(chan struct{})
-	go func() { w.SetDeadline(time.Time{}); close(second) }()
-	time.Sleep(20 * time.Millisecond) // the second setter runs, or waits its turn
-	close(pc.release)
-	<-done
-	<-second
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
-	if got := ts.writeDeadline(); !got.Equal(pc.dl) {
-		t.Errorf("the gate has %v, the socket %v", got, pc.dl)
+	for _, wrapper := range []string{"stream", "conn"} {
+		pc := &pausingConn{paused: make(chan struct{}), release: make(chan struct{})}
+		var w net.Conn
+		var gate *writeGate
+		if wrapper == "stream" {
+			sw, _ := p.WrapStream(pc, Env{})
+			w, gate = sw, &sw.(*tlsStream).writeGate
+		} else {
+			cw, err := p.WrapConn(pc, Env{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, gate = cw, &cw.writeGate
+		}
+		short := time.Now().Add(time.Millisecond)
+		done := make(chan struct{})
+		go func() { w.SetDeadline(short); close(done) }()
+		<-pc.paused // the first call has set the read deadline
+		second := make(chan struct{})
+		go func() { w.SetDeadline(time.Time{}); close(second) }()
+		time.Sleep(20 * time.Millisecond) // the second runs, or waits its turn
+		close(pc.release)
+		<-done
+		<-second
+		pc.mu.Lock()
+		if !pc.rd.Equal(pc.wd) || !gate.writeDeadline().Equal(pc.wd) {
+			t.Errorf("%s: read %v, write %v, gate %v", wrapper, pc.rd, pc.wd, gate.writeDeadline())
+		}
+		pc.mu.Unlock()
+	}
+}
+
+// halfConn takes half of its failing write, then reports the error.
+type halfConn struct {
+	pipeConn
+	failAt int
+}
+
+func (c *halfConn) Write(b []byte) (int, error) {
+	if c.n+1 >= c.failAt {
+		n, _ := c.pipeConn.Write(b[:len(b)/2])
+		return n, io.ErrClosedPipe
+	}
+	return c.pipeConn.Write(b)
+}
+
+// A failed write counts the caller's bytes that went out, including those
+// the failing socket write took, less those an earlier Write held; for a
+// reframed hello, those after it once it's all out.
+func TestTLSStreamWriteCounts(t *testing.T) {
+	hello := helloBytes(t)
+	ccs := []byte{0x14, 3, 3, 0, 1, 1, 0x17, 3, 3, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8}
+	in := append(append([]byte(nil), hello...), ccs...)
+	for _, c := range []struct {
+		name, spec string
+		failAt     int
+		want       func(sent int) int
+	}{
+		{"unshaped", `{"shaping":1,"rules":[{"on":{` + tlsOut + `,"p":0},"do":[{"segment":{"pieces":2}}]}]}`, 1, func(sent int) int { return sent - 20 }},
+		{"segmented", tlsSpec(`{"segment":{"pieces":3}}`), 3, func(sent int) int { return sent - 20 }},
+		// One write, which fails halfway through the reframed hello:
+		// none of the caller's bytes count.
+		{"reframed", tlsSpec(`{"split":{"field":"records","pieces":2}}`), 1, func(int) int { return 0 }},
+	} {
+		p, _ := CompileJSON([]byte(c.spec), CompileOptions{})
+		hc := &halfConn{failAt: c.failAt}
+		w, _ := p.WrapStream(hc, Env{})
+		w.Write(in[:20])
+		n, err := w.Write(in[20:])
+		if err == nil || n != c.want(hc.buf.Len()) {
+			t.Errorf("%s: %d, %v; %d bytes out", c.name, n, err, hc.buf.Len())
+		}
+	}
+}
+
+// Once a reframed hello is all out, the trailing bytes after it count.
+func TestTLSStreamReframedTrailingCount(t *testing.T) {
+	hello := helloBytes(t)
+	trail := []byte{0x17, 3, 3, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8}
+	in := append(append([]byte(nil), hello...), trail...)
+	p, _ := CompileJSON([]byte(tlsSpec(`{"split":{"field":"records","pieces":2}}`)), CompileOptions{})
+	sc := &shortConn{take: len(hello) + 5 + 6} // the hello, one more header, and 6 trailing bytes
+	w, _ := p.WrapStream(sc, Env{})
+	if n, err := w.Write(in); err == nil || n != len(hello)+6 {
+		t.Errorf("%d, %v", n, err)
 	}
 }
 

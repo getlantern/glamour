@@ -83,13 +83,16 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	case need:
 		return len(b), nil // hold it: the rest of the ClientHello is coming
 	default:
-		var w int
-		var reframed bool
-		w, reframed, err = s.send(h)
-		if !reframed {
+		var w, hello int
+		w, hello, err = s.send(h)
+		switch {
+		case hello < 0:
 			n = max(0, w-(len(s.buf)-len(b)))
+		case w >= hello:
+			// Reframed, the hello counts once it's all out, then the
+			// bytes after it.
+			n = max(0, h.end+w-hello-(len(s.buf)-len(b)))
 		}
-		// Reframed, b's bytes don't map onto the stream: none count.
 	}
 	s.buf = nil
 	if err != nil {
@@ -107,10 +110,7 @@ func (s *tlsStream) Close() error {
 }
 
 func (s *tlsStream) SetDeadline(t time.Time) error {
-	if err := s.Conn.SetReadDeadline(t); err != nil {
-		return err
-	}
-	return s.setDeadline(t, s.Conn.SetWriteDeadline)
+	return s.setDeadline(t, bothDeadlines(s.Conn))
 }
 
 func (s *tlsStream) SetWriteDeadline(t time.Time) error {
@@ -249,9 +249,10 @@ func cuts(r *prng, n, size int, named []int) []int {
 // draws everything before it writes, in this order: each rule's p until
 // one fires, that rule's choices and piece counts in tree order, then the
 // record cuts, the write cuts and the gaps between writes. It returns the
-// bytes that reached the socket and whether the hello was reframed, so
-// that they no longer map onto the caller's.
-func (s *tlsStream) send(h *helloFlight) (written int, reframed bool, err error) {
+// bytes that reached the socket and, when it reframed the hello, so that
+// they no longer map onto the caller's, the reframed hello's length; -1
+// when it didn't.
+func (s *tlsStream) send(h *helloFlight) (written, hello int, err error) {
 	var pl tlsPlan
 	for _, r := range s.p.tlsRules {
 		if r.p != nil && int64(s.r.Uint64()%100) >= r.p.sample(s.r, s.seed) {
@@ -315,22 +316,25 @@ func (s *tlsStream) send(h *helloFlight) (written int, reframed bool, err error)
 		}
 		setNoDelay(s.Conn)
 	}
-	reframed = pl.split != nil
+	hello = -1
+	if pl.split != nil {
+		hello = len(flight)
+	}
 	start := 0
 	for i, c := range append(writes, len(stream)) {
 		if i > 0 && i <= len(gaps) && gaps[i-1] > 0 {
 			if err := s.wait(gaps[i-1]); err != nil {
-				return written, reframed, err
+				return written, hello, err
 			}
 		}
 		n, err := s.Conn.Write(stream[start:c])
 		written += n
 		if err != nil {
-			return written, reframed, err
+			return written, hello, err
 		}
 		start = c
 	}
-	return written, reframed, nil
+	return written, hello, nil
 }
 
 // setNoDelay turns off Nagle on the TCP connection c is or wraps, following

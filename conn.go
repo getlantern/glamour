@@ -51,7 +51,8 @@ type writeGate struct {
 
 // setDeadline sets a deadline on the socket with set, then, if the socket
 // took it, as the write deadline here, one setter at a time, so the two
-// never disagree.
+// never disagree. set sets the write deadline, and the read deadline too
+// for SetDeadline (bothDeadlines).
 func (c *writeGate) setDeadline(t time.Time, set func(time.Time) error) error {
 	c.setMu.Lock()
 	defer c.setMu.Unlock()
@@ -60,6 +61,17 @@ func (c *writeGate) setDeadline(t time.Time, set func(time.Time) error) error {
 	}
 	c.setWriteDeadline(t)
 	return nil
+}
+
+// bothDeadlines sets c's read deadline, then its write deadline, so that
+// a setter's error says whether the write deadline took.
+func bothDeadlines(c net.Conn) func(time.Time) error {
+	return func(t time.Time) error {
+		if err := c.SetReadDeadline(t); err != nil {
+			return err
+		}
+		return c.SetWriteDeadline(t)
+	}
 }
 
 func newWriteGate() writeGate {
@@ -289,10 +301,7 @@ func (c *Conn) Close() error {
 func (c *Conn) LocalAddr() net.Addr  { return c.c.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.c.RemoteAddr() }
 func (c *Conn) SetDeadline(t time.Time) error {
-	if err := c.c.SetReadDeadline(t); err != nil {
-		return err
-	}
-	return c.setDeadline(t, c.c.SetWriteDeadline)
+	return c.setDeadline(t, bothDeadlines(c.c))
 }
 
 func (c *writeGate) writeDeadline() time.Time {
