@@ -1189,9 +1189,16 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 	hc := &halfCloser{}
 	w, _ = p.WrapStream(hc, Env{})
 	w.(closeWriter).CloseWrite()
+	if _, err := w.Write(hello); err == nil || hc.buf.Len() != 0 {
+		t.Errorf("a Write after the half-close: %v, %d bytes out", err, hc.buf.Len())
+	}
+
+	hc = &halfCloser{}
+	w, _ = p.WrapStream(hc, Env{})
 	w.Write(prefix)
-	if hc.buf.Len() != len(prefix) {
-		t.Errorf("a Write after the half-close was held: %d bytes out", hc.buf.Len())
+	w.SetWriteDeadline(time.Now().Add(-time.Second))
+	if err := w.(closeWriter).CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) || hc.buf.Len() != 0 || hc.closed.Load() {
+		t.Errorf("past the deadline: %v, %d bytes out, closed %v", err, hc.buf.Len(), hc.closed.Load())
 	}
 
 	hc = &halfCloser{failHalfCl: true}

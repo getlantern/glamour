@@ -114,9 +114,6 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// Close closes the connection. A first flight still held is dropped: Close
-// does no I/O, since it is how a Write blocked in a gap ends, and a TLS
-// stack doesn't close part way through its ClientHello.
 func (s *tlsStream) Close() error {
 	s.shut()
 	return s.Conn.Close()
@@ -129,7 +126,8 @@ type halfCloseStream struct{ *tlsStream }
 // first, as written, since no more of it is coming. If that send, or the
 // half-close after it, fails, the stream ends as a failed Write ends it:
 // the connection is closed and the error returned. A half-close that fails
-// with nothing held changes nothing. Once the first flight is out, it never
+// with nothing held changes nothing, and one past the write deadline sends
+// nothing and returns os.ErrDeadlineExceeded. Once the first flight is out, it never
 // waits for a Write.
 func (s halfCloseStream) CloseWrite() error {
 	if s.closed.Load() {
@@ -137,9 +135,13 @@ func (s halfCloseStream) CloseWrite() error {
 	}
 	cw := s.Conn.(interface{ CloseWrite() error })
 	// Once the first flight is out, Write doesn't hold s.mu, so this lock
-	// waits at most for the first flight's own writes.
+	// waits at most for the first flight's own writes and the gaps between
+	// them, which the compiler caps at 200 ms.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -147,6 +149,9 @@ func (s halfCloseStream) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	held := len(s.buf) > 0
+	if dl := s.writeDeadline(); held && !dl.IsZero() && time.Until(dl) <= 0 {
+		return os.ErrDeadlineExceeded
+	}
 	if held {
 		if _, err := s.Conn.Write(s.buf); err != nil {
 			return s.fail(err)
@@ -159,7 +164,11 @@ func (s halfCloseStream) CloseWrite() error {
 		}
 		return err
 	}
-	s.done.Store(true)
+	if held {
+		s.done.Store(true) // the first flight went out
+	} else {
+		s.err = net.ErrClosed // nothing more may be written, shaped or not
+	}
 	return nil
 }
 
