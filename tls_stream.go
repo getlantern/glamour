@@ -71,6 +71,9 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.wclosed.Load() {
+		return 0, net.ErrClosed
+	}
 	if s.done.Load() {
 		return s.Conn.Write(b)
 	}
@@ -133,8 +136,8 @@ type halfCloseStream struct{ *tlsStream }
 // and the write deadline past, it sends nothing and returns
 // os.ErrDeadlineExceeded, keeping the flight. A half-close that fails with
 // nothing held changes nothing. Once half-closed, every Write fails with
-// net.ErrClosed, and CloseWrite again does nothing. Once the first flight is out, it never
-// waits for a Write.
+// net.ErrClosed, and CloseWrite again does nothing. Once the first flight
+// is out, it never waits for a Write.
 func (s halfCloseStream) CloseWrite() error {
 	if s.closed.Load() {
 		return net.ErrClosed
@@ -154,10 +157,7 @@ func (s halfCloseStream) CloseWrite() error {
 	if s.err != nil {
 		return s.err
 	}
-	if s.done.Load() {
-		return cw.CloseWrite()
-	}
-	held := len(s.buf) > 0
+	held := !s.done.Load() && len(s.buf) > 0
 	if dl := s.writeDeadline(); held && !dl.IsZero() && time.Until(dl) <= 0 {
 		return os.ErrDeadlineExceeded
 	}

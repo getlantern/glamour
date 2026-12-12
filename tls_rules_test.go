@@ -1188,7 +1188,8 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 	}
 	close(bc.release)
 
-	for _, first := range [][]byte{nil, prefix} {
+	// Nothing written, a held prefix, and a first flight already out.
+	for _, first := range [][]byte{nil, prefix, append([]byte("x"), hello...)} {
 		hc := &halfCloser{}
 		w, _ := p.WrapStream(hc, Env{})
 		w.Write(first)
