@@ -327,17 +327,8 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 // findUDPConn unwraps c to the *net.UDPConn underneath, following the
 // Upstream() convention sing-box wrappers use.
 func findUDPConn(c any) *net.UDPConn {
-	for range 16 {
-		switch v := c.(type) {
-		case *net.UDPConn:
-			return v
-		case interface{ Upstream() any }:
-			c = v.Upstream()
-		default:
-			return nil
-		}
-	}
-	return nil
+	uc, _ := under[*net.UDPConn](c)
+	return uc
 }
 
 // SetDontFragment sets the Don't Fragment bit on c, so oversized datagrams

@@ -771,7 +771,7 @@ func TestTLSStreamDrawsBeforeWriting(t *testing.T) {
 		want, _ := r.c.MarshalBinary()
 		sc := &snapConn{}
 		w, _ := p.WrapStream(sc, Env{Seed: &sd})
-		sc.s = w.(*tlsStream)
+		sc.s = asTLSStream(w)
 		w.Write(hello)
 		if !bytes.Equal(sc.snap, want) {
 			t.Fatalf("seed %d: draws remained when the first write began", i)
@@ -829,7 +829,7 @@ func TestDeadlineSetters(t *testing.T) {
 			var gate *writeGate
 			if wrapper == "stream" {
 				sw, _ := p.WrapStream(pc, Env{})
-				w, gate = sw, &sw.(*tlsStream).writeGate
+				w, gate = sw, &asTLSStream(sw).writeGate
 			} else {
 				cw, err := p.WrapConn(pc, Env{})
 				if err != nil {
@@ -955,7 +955,7 @@ func TestDeadlineSides(t *testing.T) {
 		var gate *writeGate
 		if wrapper == "stream" {
 			sw, _ := p.WrapStream(pc, Env{})
-			w, gate = sw, &sw.(*tlsStream).writeGate
+			w, gate = sw, &asTLSStream(sw).writeGate
 		} else {
 			cw, _ := p.WrapConn(pc, Env{})
 			w, gate = cw, &cw.writeGate
@@ -1100,6 +1100,7 @@ func TestTLSStreamHalfCloseTCP(t *testing.T) {
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
+			close(got)
 			return
 		}
 		defer c.Close()
@@ -1120,10 +1121,94 @@ func TestTLSStreamHalfCloseTCP(t *testing.T) {
 	if err := w.(closeWriter).CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
-	if b := <-got; !bytes.Equal(b, prefix) {
+	var b []byte
+	select {
+	case b = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer read nothing")
+	}
+	if !bytes.Equal(b, prefix) {
 		t.Errorf("the peer read %x", b)
 	}
 	if reply, _ := io.ReadAll(w); string(reply) != "reply" {
 		t.Errorf("reply %q", reply)
+	}
+}
+
+// asTLSStream is the *tlsStream WrapStream returned, with or without
+// CloseWrite.
+func asTLSStream(c net.Conn) *tlsStream {
+	if h, ok := c.(halfCloseStream); ok {
+		return h.tlsStream
+	}
+	return c.(*tlsStream)
+}
+
+// blockingHalfCloser blocks writes after the first until released.
+type blockingHalfCloser struct {
+	halfCloser
+	writes  atomic.Int32
+	release chan struct{}
+}
+
+func (c *blockingHalfCloser) Write(b []byte) (int, error) {
+	if c.writes.Add(1) > 1 {
+		<-c.release
+	}
+	return len(b), nil
+}
+
+// Once the first flight is out, CloseWrite doesn't wait for a Write
+// blocked on the socket. After a half-close, a Write goes to the socket,
+// not into a held first flight. A half-close that fails after sending held
+// bytes ends the stream, and CloseWrite after Close reports net.ErrClosed.
+func TestTLSStreamHalfCloseStates(t *testing.T) {
+	p, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2}}`)), CompileOptions{})
+	hello := helloBytes(t)
+	prefix := hello[:12]
+
+	bc := &blockingHalfCloser{release: make(chan struct{})}
+	w, _ := p.WrapStream(bc, Env{})
+	w.Write(append([]byte("x"), hello...)) // not a ClientHello: out at once
+	go w.Write([]byte("blocked"))
+	for bc.writes.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	done := make(chan error, 1)
+	go func() { done <- w.(closeWriter).CloseWrite() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("CloseWrite waited for a blocked Write")
+	}
+	close(bc.release)
+
+	hc := &halfCloser{}
+	w, _ = p.WrapStream(hc, Env{})
+	w.(closeWriter).CloseWrite()
+	w.Write(prefix)
+	if hc.buf.Len() != len(prefix) {
+		t.Errorf("a Write after the half-close was held: %d bytes out", hc.buf.Len())
+	}
+
+	hc = &halfCloser{failHalfCl: true}
+	w, _ = p.WrapStream(hc, Env{})
+	w.Write(prefix)
+	if err := w.(closeWriter).CloseWrite(); err == nil || !hc.closed.Load() {
+		t.Errorf("a failed half-close after a send: %v, closed %v", err, hc.closed.Load())
+	}
+	if _, err := w.Write(hello[12:]); err == nil {
+		t.Error("a Write after the stream ended")
+	}
+
+	hc = &halfCloser{}
+	w, _ = p.WrapStream(hc, Env{})
+	w.Write(prefix)
+	w.Close()
+	if err := w.(closeWriter).CloseWrite(); !errors.Is(err, net.ErrClosed) || hc.buf.Len() != 0 {
+		t.Errorf("after Close: %v, %d bytes out", err, hc.buf.Len())
 	}
 }

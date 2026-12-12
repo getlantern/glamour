@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,9 +28,8 @@ func (p *Program) HasTLSRules() bool { return len(p.tlsRules) > 0 }
 // Waits between writes end at the write deadline or on Close. The result
 // has CloseWrite exactly when c does: c's own method, not one reached
 // through Upstream(), since only the caller knows whether that is the
-// connection's write side. With no
-// tls.client_hello rules it returns c. Env.Seed, when set, makes the cuts
-// deterministic, for tests.
+// connection's write side. With no tls.client_hello rules it returns c.
+// Env.Seed, when set, makes the cuts deterministic, for tests.
 func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
 	if len(p.tlsRules) == 0 {
 		return c, nil
@@ -56,15 +56,18 @@ type tlsStream struct {
 
 	writeGate
 	mu   sync.Mutex
-	done bool   // the first flight has gone out; write through
-	err  error  // the first flight failed: the stream is over
-	buf  []byte // the first flight so far
+	done atomic.Bool // the first flight has gone out; write through, unlocked
+	err  error       // the first flight failed: the stream is over
+	buf  []byte      // the first flight so far
 }
 
 func (s *tlsStream) Write(b []byte) (int, error) {
+	if s.done.Load() {
+		return s.Conn.Write(b)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.done {
+	if s.done.Load() {
 		return s.Conn.Write(b)
 	}
 	if s.err != nil {
@@ -107,7 +110,7 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 		s.Conn.Close()
 		return n, err
 	}
-	s.done = true
+	s.done.Store(true)
 	return len(b), nil
 }
 
@@ -123,24 +126,49 @@ func (s *tlsStream) Close() error {
 type halfCloseStream struct{ *tlsStream }
 
 // CloseWrite half-closes the connection: a first flight still held goes out
-// first, as written, since no more of it is coming. If that write fails, the
-// stream ends as a failed Write ends it: the connection is closed, and the
-// error is returned.
+// first, as written, since no more of it is coming. If that send, or the
+// half-close after it, fails, the stream ends as a failed Write ends it:
+// the connection is closed and the error returned. A half-close that fails
+// with nothing held changes nothing. Once the first flight is out, it never
+// waits for a Write.
 func (s halfCloseStream) CloseWrite() error {
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	cw := s.Conn.(interface{ CloseWrite() error })
+	// Once the first flight is out, Write doesn't hold s.mu, so this lock
+	// waits at most for the first flight's own writes.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return s.err
 	}
-	if !s.done && len(s.buf) > 0 {
-		if _, err := s.Conn.Write(s.buf); err != nil {
-			s.err = err
-			s.Conn.Close()
-			return err
-		}
-		s.buf, s.done = nil, true
+	if s.done.Load() {
+		return cw.CloseWrite()
 	}
-	return s.Conn.(interface{ CloseWrite() error }).CloseWrite()
+	held := len(s.buf) > 0
+	if held {
+		if _, err := s.Conn.Write(s.buf); err != nil {
+			return s.fail(err)
+		}
+		s.buf = nil
+	}
+	if err := cw.CloseWrite(); err != nil {
+		if held {
+			return s.fail(err)
+		}
+		return err
+	}
+	s.done.Store(true)
+	return nil
+}
+
+// fail ends the stream with err: the connection is closed, and every later
+// Write returns err. s.mu is held.
+func (s *tlsStream) fail(err error) error {
+	s.err = err
+	s.Conn.Close()
+	return err
 }
 
 func (s *tlsStream) SetDeadline(t time.Time) error {
