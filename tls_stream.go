@@ -140,9 +140,10 @@ type halfCloseStream struct{ *tlsStream }
 // the connection is closed and the error returned. With a first flight held
 // and the write deadline past, it sends nothing and returns
 // os.ErrDeadlineExceeded, keeping the flight. A half-close that fails with
-// nothing held changes nothing. Once half-closed, every Write fails with
-// net.ErrClosed, and CloseWrite again does nothing. Once the first flight
-// is out, it never waits for a Write.
+// nothing held changes nothing. A Write that starts after a half-close
+// fails with net.ErrClosed, and a second CloseWrite does nothing; a Write
+// already under way gets what the socket returns. Once the first flight is
+// out, CloseWrite never waits for a Write.
 func (s halfCloseStream) CloseWrite() error {
 	if s.closed.Load() {
 		return net.ErrClosed
@@ -172,15 +173,14 @@ func (s halfCloseStream) CloseWrite() error {
 		}
 		s.buf = nil
 	}
-	// Set first, so no Write slips through to a socket half-closing.
-	s.wclosed.Store(true)
 	if err := cw.CloseWrite(); err != nil {
-		s.wclosed.Store(false)
 		if held {
-			return s.fail(err)
+			return s.fail(err) // the flight went out, but the stream is over
 		}
 		return err
 	}
+	s.done.Store(true)
+	s.wclosed.Store(true)
 	return nil
 }
 

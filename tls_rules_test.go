@@ -1144,15 +1144,17 @@ func asTLSStream(c net.Conn) *tlsStream {
 	return c.(*tlsStream)
 }
 
-// blockingHalfCloser blocks writes after the first until released.
+// blockingHalfCloser blocks writes past the first blockAfter (1 if zero)
+// until released.
 type blockingHalfCloser struct {
 	halfCloser
-	writes  atomic.Int32
-	release chan struct{}
+	blockAfter int32
+	writes     atomic.Int32
+	release    chan struct{}
 }
 
 func (c *blockingHalfCloser) Write(b []byte) (int, error) {
-	if c.writes.Add(1) > 1 {
+	if c.writes.Add(1) > max(c.blockAfter, 1) {
 		<-c.release
 	}
 	return len(b), nil
@@ -1185,6 +1187,32 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Error("CloseWrite waited for a blocked Write")
+	}
+	close(bc.release)
+
+	// A Write that queued on the lock while the first flight went out, in
+	// two writes with a gap, then blocks on the socket: CloseWrite doesn't
+	// wait for it either.
+	gp, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2,"delay_ms":100}}`)), CompileOptions{})
+	bc = &blockingHalfCloser{blockAfter: 2, release: make(chan struct{})}
+	w, _ = gp.WrapStream(bc, Env{})
+	go w.Write(hello)
+	for bc.writes.Load() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	go w.Write([]byte("queued")) // waits on the lock through the gap
+	for bc.writes.Load() < 3 {
+		time.Sleep(time.Millisecond)
+	}
+	done = make(chan error, 1)
+	go func() { done <- w.(closeWriter).CloseWrite() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("CloseWrite waited for a Write that queued during the first flight")
 	}
 	close(bc.release)
 
