@@ -1256,7 +1256,7 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 	if err := w.(closeWriter).CloseWrite(); err == nil {
 		t.Fatal("the half-close didn't fail")
 	}
-	if _, err := w.Write([]byte("more")); err != nil || hc.closed.Load() {
+	if _, err := w.Write([]byte("more")); err != nil || hc.closed.Load() || !bytes.HasSuffix(hc.buf.Bytes(), []byte("more")) {
 		t.Errorf("a Write after a failed half-close: %v, closed %v", err, hc.closed.Load())
 	}
 

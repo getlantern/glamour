@@ -266,7 +266,8 @@ ClientHello, and passes everything after it through untouched. A first
 flight that isn't a ClientHello, or one past 16 KiB (one record), goes out
 as written. The wrapped connection has `CloseWrite` exactly when the one
 it wraps does, itself; it sends a first flight still held, as written,
-then half-closes, after which a `Write` fails with `net.ErrClosed`.
+then half-closes, after which a `Write` that starts fails with
+`net.ErrClosed`.
 Past the write deadline it sends nothing and returns
 `os.ErrDeadlineExceeded`, keeping a held flight for a retry. `Close` does
 no I/O, so a first flight still held is dropped.
