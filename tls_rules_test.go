@@ -1188,18 +1188,20 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 	}
 	close(bc.release)
 
-	// Nothing written, a held prefix, and a first flight already out.
-	for _, first := range [][]byte{nil, prefix, append([]byte("x"), hello...)} {
+	for _, c := range []struct {
+		name  string
+		first []byte
+	}{{"nothing written", nil}, {"a prefix held", prefix}, {"the first flight out", append([]byte("x"), hello...)}} {
 		hc := &halfCloser{}
 		w, _ := p.WrapStream(hc, Env{})
-		w.Write(first)
+		w.Write(c.first)
 		w.(closeWriter).CloseWrite()
 		out := hc.buf.Len()
 		if _, err := w.Write(hello); !errors.Is(err, net.ErrClosed) || hc.buf.Len() != out {
-			t.Errorf("held %d: a Write after the half-close: %v", len(first), err)
+			t.Errorf("%s: a Write after the half-close: %v", c.name, err)
 		}
 		if err := w.(closeWriter).CloseWrite(); err != nil || slices.Index(hc.log, "closewrite") != len(hc.log)-1 {
-			t.Errorf("held %d: a second CloseWrite: %v, %v", len(first), err, hc.log)
+			t.Errorf("%s: a second CloseWrite: %v, %v", c.name, err, hc.log)
 		}
 	}
 

@@ -70,13 +70,18 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 		return s.Conn.Write(b)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Re-checked under the lock: a CloseWrite or the first flight may have
+	// finished while this waited. Past the first flight, nothing writes
+	// under s.mu, so a CloseWrite never waits for such a Write.
 	if s.wclosed.Load() {
+		s.mu.Unlock()
 		return 0, net.ErrClosed
 	}
 	if s.done.Load() {
+		s.mu.Unlock()
 		return s.Conn.Write(b)
 	}
+	defer s.mu.Unlock()
 	if s.err != nil {
 		return 0, s.err
 	}
@@ -167,13 +172,15 @@ func (s halfCloseStream) CloseWrite() error {
 		}
 		s.buf = nil
 	}
+	// Set first, so no Write slips through to a socket half-closing.
+	s.wclosed.Store(true)
 	if err := cw.CloseWrite(); err != nil {
+		s.wclosed.Store(false)
 		if held {
 			return s.fail(err)
 		}
 		return err
 	}
-	s.wclosed.Store(true)
 	return nil
 }
 
