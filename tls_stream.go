@@ -55,13 +55,17 @@ type tlsStream struct {
 	seed uint64
 
 	writeGate
-	mu   sync.Mutex
-	done atomic.Bool // the first flight has gone out; write through, unlocked
-	err  error       // the first flight failed: the stream is over
-	buf  []byte      // the first flight so far
+	mu      sync.Mutex
+	done    atomic.Bool // the first flight has gone out; write through, unlocked
+	wclosed atomic.Bool // half-closed: every Write fails with net.ErrClosed
+	err     error       // the first flight failed: the stream is over
+	buf     []byte      // the first flight so far
 }
 
 func (s *tlsStream) Write(b []byte) (int, error) {
+	if s.wclosed.Load() {
+		return 0, net.ErrClosed
+	}
 	if s.done.Load() {
 		return s.Conn.Write(b)
 	}
@@ -125,22 +129,27 @@ type halfCloseStream struct{ *tlsStream }
 // CloseWrite half-closes the connection: a first flight still held goes out
 // first, as written, since no more of it is coming. If that send, or the
 // half-close after it, fails, the stream ends as a failed Write ends it:
-// the connection is closed and the error returned. A half-close that fails
-// with nothing held changes nothing, and one past the write deadline sends
-// nothing and returns os.ErrDeadlineExceeded. Once the first flight is out, it never
+// the connection is closed and the error returned. With a first flight held
+// and the write deadline past, it sends nothing and returns
+// os.ErrDeadlineExceeded, keeping the flight. A half-close that fails with
+// nothing held changes nothing. Once half-closed, every Write fails with
+// net.ErrClosed, and CloseWrite again does nothing. Once the first flight is out, it never
 // waits for a Write.
 func (s halfCloseStream) CloseWrite() error {
 	if s.closed.Load() {
 		return net.ErrClosed
 	}
 	cw := s.Conn.(interface{ CloseWrite() error })
-	// Once the first flight is out, Write doesn't hold s.mu, so this lock
-	// waits at most for the first flight's own writes and the gaps between
-	// them, which the compiler caps at 200 ms.
+	// Once the first flight is out, Write doesn't hold s.mu. Until then this
+	// waits for the first flight's writes, which the write deadline or Close
+	// bounds, and the gaps between them, which the compiler caps at 200 ms.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
 		return net.ErrClosed
+	}
+	if s.wclosed.Load() {
+		return nil
 	}
 	if s.err != nil {
 		return s.err
@@ -164,11 +173,7 @@ func (s halfCloseStream) CloseWrite() error {
 		}
 		return err
 	}
-	if held {
-		s.done.Store(true) // the first flight went out
-	} else {
-		s.err = net.ErrClosed // nothing more may be written, shaped or not
-	}
+	s.wclosed.Store(true)
 	return nil
 }
 

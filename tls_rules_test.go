@@ -1159,9 +1159,11 @@ func (c *blockingHalfCloser) Write(b []byte) (int, error) {
 }
 
 // Once the first flight is out, CloseWrite doesn't wait for a Write
-// blocked on the socket. After a half-close, a Write goes to the socket,
-// not into a held first flight. A half-close that fails after sending held
-// bytes ends the stream, and CloseWrite after Close reports net.ErrClosed.
+// blocked on the socket. After a half-close, a Write fails with
+// net.ErrClosed and a second CloseWrite does nothing, held bytes or not.
+// Past the write deadline, CloseWrite keeps a held flight for a later
+// try. A half-close that fails after sending held bytes ends the stream,
+// and CloseWrite after Close reports net.ErrClosed.
 func TestTLSStreamHalfCloseStates(t *testing.T) {
 	p, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2}}`)), CompileOptions{})
 	hello := helloBytes(t)
@@ -1186,19 +1188,30 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 	}
 	close(bc.release)
 
-	hc := &halfCloser{}
-	w, _ = p.WrapStream(hc, Env{})
-	w.(closeWriter).CloseWrite()
-	if _, err := w.Write(hello); err == nil || hc.buf.Len() != 0 {
-		t.Errorf("a Write after the half-close: %v, %d bytes out", err, hc.buf.Len())
+	for _, first := range [][]byte{nil, prefix} {
+		hc := &halfCloser{}
+		w, _ := p.WrapStream(hc, Env{})
+		w.Write(first)
+		w.(closeWriter).CloseWrite()
+		out := hc.buf.Len()
+		if _, err := w.Write(hello); !errors.Is(err, net.ErrClosed) || hc.buf.Len() != out {
+			t.Errorf("held %d: a Write after the half-close: %v", len(first), err)
+		}
+		if err := w.(closeWriter).CloseWrite(); err != nil || slices.Index(hc.log, "closewrite") != len(hc.log)-1 {
+			t.Errorf("held %d: a second CloseWrite: %v, %v", len(first), err, hc.log)
+		}
 	}
 
-	hc = &halfCloser{}
+	hc := &halfCloser{}
 	w, _ = p.WrapStream(hc, Env{})
 	w.Write(prefix)
 	w.SetWriteDeadline(time.Now().Add(-time.Second))
-	if err := w.(closeWriter).CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) || hc.buf.Len() != 0 || hc.closed.Load() {
-		t.Errorf("past the deadline: %v, %d bytes out, closed %v", err, hc.buf.Len(), hc.closed.Load())
+	if err := w.(closeWriter).CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) || len(hc.log) != 0 || hc.closed.Load() {
+		t.Errorf("past the deadline: %v, %v, closed %v", err, hc.log, hc.closed.Load())
+	}
+	w.SetWriteDeadline(time.Time{})
+	if err := w.(closeWriter).CloseWrite(); err != nil || !bytes.Equal(hc.buf.Bytes(), prefix) {
+		t.Errorf("a retry: %v, sent %x", err, hc.buf.Bytes())
 	}
 
 	hc = &halfCloser{failHalfCl: true}
