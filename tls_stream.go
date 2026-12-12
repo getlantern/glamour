@@ -57,7 +57,7 @@ type tlsStream struct {
 	writeGate
 	mu      sync.Mutex
 	done    atomic.Bool // the first flight has gone out; write through, unlocked
-	wclosed atomic.Bool // half-closed: every Write fails with net.ErrClosed
+	wclosed atomic.Bool // half-closed: a Write starting now fails with net.ErrClosed
 	err     error       // the first flight failed: the stream is over
 	buf     []byte      // the first flight so far
 }
@@ -142,7 +142,8 @@ type halfCloseStream struct{ *tlsStream }
 // os.ErrDeadlineExceeded, keeping the flight. A half-close that fails with
 // nothing held changes nothing. A Write that starts after a half-close
 // fails with net.ErrClosed, and a second CloseWrite does nothing; a Write
-// already under way gets what the socket returns. Once the first flight is
+// already under way, or overlapping the half-close, gets what the socket
+// returns. Once the first flight is
 // out, CloseWrite never waits for a Write.
 func (s halfCloseStream) CloseWrite() error {
 	if s.closed.Load() {
@@ -175,11 +176,10 @@ func (s halfCloseStream) CloseWrite() error {
 	}
 	if err := cw.CloseWrite(); err != nil {
 		if held {
-			return s.fail(err) // the flight went out, but the stream is over
+			return s.fail(err)
 		}
 		return err
 	}
-	s.done.Store(true)
 	s.wclosed.Store(true)
 	return nil
 }

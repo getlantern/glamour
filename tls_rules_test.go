@@ -1193,7 +1193,10 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 	// A Write that queued on the lock while the first flight went out, in
 	// two writes with a gap, then blocks on the socket: CloseWrite doesn't
 	// wait for it either.
-	gp, _ := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2,"delay_ms":100}}`)), CompileOptions{})
+	gp, err := CompileJSON([]byte(tlsSpec(`{"segment":{"pieces":2,"delay_ms":200}}`)), CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	bc = &blockingHalfCloser{blockAfter: 2, release: make(chan struct{})}
 	w, _ = gp.WrapStream(bc, Env{})
 	go w.Write(hello)
@@ -1243,6 +1246,18 @@ func TestTLSStreamHalfCloseStates(t *testing.T) {
 	w.SetWriteDeadline(time.Time{})
 	if err := w.(closeWriter).CloseWrite(); err != nil || !bytes.Equal(hc.buf.Bytes(), prefix) {
 		t.Errorf("a retry: %v, sent %x", err, hc.buf.Bytes())
+	}
+
+	// A half-close that fails once the first flight is out leaves the
+	// stream writable.
+	hc = &halfCloser{failHalfCl: true}
+	w, _ = p.WrapStream(hc, Env{})
+	w.Write(append([]byte("x"), hello...))
+	if err := w.(closeWriter).CloseWrite(); err == nil {
+		t.Fatal("the half-close didn't fail")
+	}
+	if _, err := w.Write([]byte("more")); err != nil || hc.closed.Load() {
+		t.Errorf("a Write after a failed half-close: %v, closed %v", err, hc.closed.Load())
 	}
 
 	hc = &halfCloser{failHalfCl: true}
