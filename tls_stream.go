@@ -3,7 +3,6 @@ package glamour
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -25,7 +24,10 @@ func (p *Program) HasTLSRules() bool { return len(p.tlsRules) > 0 }
 // ClientHello, or holds one past 16 KiB, goes out as written. A write
 // error while the first flight goes out closes c, and every later Write
 // returns that error: a TLS stack can't resume a ClientHello partly sent.
-// Waits between writes end at the write deadline or on Close. With no
+// Waits between writes end at the write deadline or on Close. The result
+// has CloseWrite exactly when c does: c's own method, not one reached
+// through Upstream(), since only the caller knows whether that is the
+// connection's write side. With no
 // tls.client_hello rules it returns c. Env.Seed, when set, makes the cuts
 // deterministic, for tests.
 func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
@@ -38,7 +40,11 @@ func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
 	} else if _, err := rand.Read(s[:]); err != nil {
 		return nil, fmt.Errorf("glamour: seeding the stream: %w", err)
 	}
-	return &tlsStream{Conn: c, p: p, r: newPRNG(s), seed: binary.LittleEndian.Uint64(s[8:]), writeGate: newWriteGate()}, nil
+	ts := &tlsStream{Conn: c, p: p, r: newPRNG(s), seed: binary.LittleEndian.Uint64(s[8:]), writeGate: newWriteGate()}
+	if _, ok := c.(interface{ CloseWrite() error }); ok {
+		return halfCloseStream{ts}, nil
+	}
+	return ts, nil
 }
 
 // tlsStream holds a connection's first flight until it has the ClientHello.
@@ -105,49 +111,36 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// Close closes the connection. A first flight still held goes out first, as
-// written, unless a Write is under way: Close never waits for one, since it
-// is how a Write blocked in a gap is ended.
+// Close closes the connection. A first flight still held is dropped: Close
+// does no I/O, since it is how a Write blocked in a gap ends, and a TLS
+// stack doesn't close part way through its ClientHello.
 func (s *tlsStream) Close() error {
 	s.shut()
-	if s.mu.TryLock() {
-		s.flushHeld()
-		s.mu.Unlock()
-	}
 	return s.Conn.Close()
 }
 
+// halfCloseStream is a tlsStream over a connection that can half-close.
+type halfCloseStream struct{ *tlsStream }
+
 // CloseWrite half-closes the connection: a first flight still held goes out
-// first, as written, then the connection beneath, or one it wraps by
-// Upstream(), is shut for writing. It returns errors.ErrUnsupported when
-// none of them can half-close, so a relay falls back to closing.
-func (s *tlsStream) CloseWrite() error {
+// first, as written, since no more of it is coming. If that write fails, the
+// stream ends as a failed Write ends it: the connection is closed, and the
+// error is returned.
+func (s halfCloseStream) CloseWrite() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.flushHeld(); err != nil {
-		return err
-	}
-	cw, ok := under[interface{ CloseWrite() error }](s.Conn)
-	if !ok {
-		return errors.ErrUnsupported
-	}
-	return cw.CloseWrite()
-}
-
-// flushHeld sends a first flight still held, unshaped: no more of it is
-// coming. Later writes go through. s.mu is held.
-func (s *tlsStream) flushHeld() error {
 	if s.err != nil {
 		return s.err
 	}
 	if !s.done && len(s.buf) > 0 {
 		if _, err := s.Conn.Write(s.buf); err != nil {
 			s.err = err
+			s.Conn.Close()
 			return err
 		}
+		s.buf, s.done = nil, true
 	}
-	s.buf, s.done = nil, true
-	return nil
+	return s.Conn.(interface{ CloseWrite() error }).CloseWrite()
 }
 
 func (s *tlsStream) SetDeadline(t time.Time) error {

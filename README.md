@@ -264,10 +264,10 @@ hash holds, and the server needs nothing: TLS reassembles a message across
 records. The wrapper holds the first flight until it has the whole
 ClientHello, and passes everything after it through untouched. A first
 flight that isn't a ClientHello, or one past 16 KiB (one record), goes out
-as written. `Close` and `CloseWrite` send a first flight still held, as
-written, before they shut the connection. `CloseWrite` half-closes the
-connection beneath, found directly or through `Upstream()`, and returns
-`errors.ErrUnsupported` where none can.
+as written. The wrapped connection has `CloseWrite` exactly when the one
+it wraps does, itself; it sends a first flight still held, as written,
+then half-closes. `Close` does no I/O, so a first flight still held is
+dropped.
 Content edits to the hello (G3c2) come later.
 
 ## CLI
