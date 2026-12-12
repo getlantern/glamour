@@ -3,6 +3,7 @@ package glamour
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -104,9 +105,49 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+// Close closes the connection. A first flight still held goes out first, as
+// written, unless a Write is under way: Close never waits for one, since it
+// is how a Write blocked in a gap is ended.
 func (s *tlsStream) Close() error {
 	s.shut()
+	if s.mu.TryLock() {
+		s.flushHeld()
+		s.mu.Unlock()
+	}
 	return s.Conn.Close()
+}
+
+// CloseWrite half-closes the connection: a first flight still held goes out
+// first, as written, then the connection beneath, or one it wraps by
+// Upstream(), is shut for writing. It returns errors.ErrUnsupported when
+// none of them can half-close, so a relay falls back to closing.
+func (s *tlsStream) CloseWrite() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.flushHeld(); err != nil {
+		return err
+	}
+	cw, ok := under[interface{ CloseWrite() error }](s.Conn)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	return cw.CloseWrite()
+}
+
+// flushHeld sends a first flight still held, unshaped: no more of it is
+// coming. Later writes go through. s.mu is held.
+func (s *tlsStream) flushHeld() error {
+	if s.err != nil {
+		return s.err
+	}
+	if !s.done && len(s.buf) > 0 {
+		if _, err := s.Conn.Write(s.buf); err != nil {
+			s.err = err
+			return err
+		}
+	}
+	s.buf, s.done = nil, true
+	return nil
 }
 
 func (s *tlsStream) SetDeadline(t time.Time) error {
@@ -349,18 +390,26 @@ func (s *tlsStream) send(h *helloFlight) (written, hello int, err error) {
 	return written, hello, nil
 }
 
-// setNoDelay turns off Nagle on the TCP connection c is or wraps, following
-// the Upstream() convention sing-box wrappers use.
+// setNoDelay turns off Nagle on the TCP connection c is or wraps.
 func setNoDelay(c any) {
-	for range 16 {
-		switch v := c.(type) {
-		case interface{ SetNoDelay(bool) error }:
-			_ = v.SetNoDelay(true)
-			return
-		case interface{ Upstream() any }:
-			c = v.Upstream()
-		default:
-			return
-		}
+	if nd, ok := under[interface{ SetNoDelay(bool) error }](c); ok {
+		_ = nd.SetNoDelay(true)
 	}
+}
+
+// under finds a T in c or a connection c wraps, following the Upstream()
+// convention sing-box wrappers use.
+func under[T any](c any) (T, bool) {
+	for range 16 {
+		if v, ok := c.(T); ok {
+			return v, true
+		}
+		u, ok := c.(interface{ Upstream() any })
+		if !ok {
+			break
+		}
+		c = u.Upstream()
+	}
+	var zero T
+	return zero, false
 }

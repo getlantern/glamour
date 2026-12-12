@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -993,5 +994,68 @@ func TestTLSStreamNoSNI(t *testing.T) {
 	w2.Write(in)
 	if !bytes.Equal(pc.buf.Bytes(), pc2.buf.Bytes()) || !slices.Equal(pc.sizes, pc2.sizes) {
 		t.Error("an absent SNI position changed the cuts")
+	}
+}
+
+// halfCloser records writes and half-closes, in order.
+type halfCloser struct {
+	pipeConn
+	log []string
+}
+
+func (c *halfCloser) Write(b []byte) (int, error) {
+	c.log = append(c.log, fmt.Sprintf("write %d", len(b)))
+	return c.pipeConn.Write(b)
+}
+
+func (c *halfCloser) CloseWrite() error { c.log = append(c.log, "closewrite"); return nil }
+
+// upstreamOnly wraps a conn, offering CloseWrite only through Upstream().
+type upstreamOnly struct {
+	net.Conn
+	up any
+}
+
+func (u *upstreamOnly) Upstream() any { return u.up }
+
+// CloseWrite and Close send a first flight still held, as written, before
+// they shut the connection; CloseWrite finds the half-close through
+// Upstream(), and returns ErrUnsupported where there is none.
+func TestTLSStreamCloseFlushes(t *testing.T) {
+	spec := tlsSpec(`{"split":{"field":"records","pieces":2}}`)
+	prefix := helloBytes(t)[:12] // could still be a ClientHello: held
+
+	hc := &halfCloser{}
+	p, _ := CompileJSON([]byte(spec), CompileOptions{})
+	w, _ := p.WrapStream(hc, Env{})
+	w.Write(prefix)
+	if hc.buf.Len() != 0 {
+		t.Fatal("the prefix wasn't held")
+	}
+	if err := w.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(hc.buf.Bytes(), prefix) || !slices.Equal(hc.log, []string{"write 12", "closewrite"}) {
+		t.Errorf("sent %x, in the order %v", hc.buf.Bytes(), hc.log)
+	}
+
+	inner := &halfCloser{}
+	w, _ = p.WrapStream(&upstreamOnly{Conn: inner, up: inner}, Env{})
+	w.Write(prefix)
+	if err := w.(interface{ CloseWrite() error }).CloseWrite(); err != nil || !slices.Equal(inner.log, []string{"write 12", "closewrite"}) {
+		t.Errorf("through Upstream(): %v, %v", err, inner.log)
+	}
+
+	w, pc := wrapPipe(t, spec)
+	w.Write(prefix)
+	if err := w.(interface{ CloseWrite() error }).CloseWrite(); !errors.Is(err, errors.ErrUnsupported) || !bytes.Equal(pc.buf.Bytes(), prefix) {
+		t.Errorf("no half-close beneath: %v, sent %x", err, pc.buf.Bytes())
+	}
+
+	w, pc = wrapPipe(t, spec)
+	w.Write(prefix)
+	w.Close()
+	if !bytes.Equal(pc.buf.Bytes(), prefix) || !pc.closed.Load() {
+		t.Errorf("Close sent %x", pc.buf.Bytes())
 	}
 }
