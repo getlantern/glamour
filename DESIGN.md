@@ -2519,7 +2519,233 @@ correct answer arrives, through the same compile-first and repeat rules.
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
 | G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. G3c1: the `tls.client_hello` unit's wire layer, on `prog.WrapStream`: records split and TCP writes segmented, at named positions, with delays (`glamour_v1.9`); G3c2: content edits to a harvested hello. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
+| G5 | Stream framing and stream masquerade (§18): a spec describes a TCP stream's whole wire image (opening flights, record framing, decoys) and the server splices unauthenticated connections to a real service. Its forcing function is a BIP324 lookalike. G5a: the stream section and its client codec on `prog.WrapStream`; G5b: the server codec and masquerade splice, and lantern-box's `glamour` inbound; G5c: the `bip324-like` builtin, checked against Bitcoin Core's own sizes and timing |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
 depend on the lantern-box integration (§16 phases 1, 3 and 4). Nothing
 evolved reaches users before those ship.
+
+## 18. Stream framing and masquerade
+
+### 18.1 Why
+
+Everything above shapes a transport that already exists: glamour adds to,
+cuts or reframes what QUIC, a DNS stub or a TLS stack writes, and that
+transport still carries the session. Some covers can't be built that way.
+The clearest is Bitcoin's v2 P2P transport (BIP324): every byte on its wire
+is pseudorandom by design, so there is nothing to add to or cut. The whole
+stream has to be framed. spark ships real BIP324 as a signed WASM engine
+(spark `docs/bitcoin-transport-design.md`, ADR 0012 and 0013). This section
+gives lantern-box the same cover as a glamour spec instead, with no client
+release once the stream layer ships.
+
+glamour doesn't need real BIP324 to look like it. To anyone without the
+keys, a BIP324 session is a set of sizes and a timing, and every byte is
+uniform. So glamour reproduces those sizes and that timing with keys derived
+from the spec's pre-shared key, and leaves security to the protocol inside,
+as Salamander-style framing does on QUIC (§3.2). Probe resistance comes from
+being real where it counts: a server that can't authenticate a connection
+splices it to a real service, as §5.1 forwards QUIC.
+
+This is also where glamour stops. A real handshake (an ECDH with a peer
+that doesn't share the key, a state machine that branches on what the peer
+says) belongs in an engine such as spark's WASM transports, not in a spec.
+glamour describes wire images: fixed flights, framing, sizes and timing.
+
+### 18.2 What is real and what is a lookalike
+
+| | Real BIP324 (spark) | glamour lookalike |
+|---|---|---|
+| Keys | secp256k1 ECDH on ElligatorSwift keys, then HKDF | HKDF over the spec's key and both sides' 64 random opening bytes |
+| Forward secrecy at the cover layer | yes | no: the protocol inside keeps its own |
+| Opening bytes | ElligatorSwift public key, uniform | 64 random bytes, uniform |
+| Server | spark-wasm-server, splicing to `bitcoind` | lantern-box's `glamour` inbound, splicing to `bitcoind` |
+| Interoperable with the other | no | no |
+
+Neither side can tell from the wire which one it's looking at. What the
+lookalike gives up is "it *is* BIP324" against someone who holds the
+spec's key, and forward secrecy at the cover layer. Both are acceptable for
+a cover over a protocol that has its own.
+
+### 18.3 The wire image
+
+The sizes and order follow Bitcoin Core and spark's byte-exact
+`bip324-core` (`handshake.rs`, `session.rs`):
+
+1. **Client opening flight**: 64 uniform bytes, then garbage of G bytes. G
+   is drawn uniform over [t, 4095], where t is the side-door tag's length
+   (item 6): Core draws [0, 4095], so the lookalike lacks only [0, t). The
+   client then waits for the server: a real initiator can't send anything
+   more until it has the responder's key.
+2. **Server flight**, once the server has the client's 64 bytes and tag: 64
+   uniform bytes, G' bytes of garbage (uniform over [0, 4095]), a 16-byte
+   terminator, then the version record (item 4) and any decoys.
+3. **Client's second flight**, once it has the server's 64 bytes: its
+   16-byte terminator, its version record, and any decoys.
+4. **Records**: a 3-byte length, encrypted with a keystream, then an AEAD
+   over a 1-byte header and the contents, with a 16-byte tag. A record of n
+   content bytes is 3 + 1 + n + 16 bytes on the wire. The version record
+   has no contents, so it is 20 bytes. Bit 7 of the header marks a decoy,
+   which the receiver drops after authenticating it.
+5. **Steady state**: the inner protocol's bytes become record contents.
+   Decoys are injected by the spec's shaping rules (§18.5).
+6. **Side-door tag**: the first t bytes of the client's garbage are a keyed
+   tag over its 64 opening bytes. t is 16 or 32; spark's egress uses a
+   32-byte HMAC-SHA256. Everything else in the garbage is random.
+
+The terminators are each 16 bytes of the session key's expansion, as
+BIP324 derives them from its ECDH secret, so a receiver finds the peer's
+terminator by scanning its garbage, and gives up after 4095 bytes, as Core
+does. The first record each side sends authenticates its own garbage as
+associated data, as BIP324's version packet does.
+
+BIP324 re-keys every 224 records. That isn't visible on the wire, so the
+lookalike just uses a per-direction counter nonce. The keystream for the
+length field and the AEAD are ChaCha20 and ChaCha20-Poly1305 from
+`x/crypto`, which glamour already depends on.
+
+### 18.4 The spec
+
+A new top-level section, `stream`, describes the whole stream. It is
+declarative, with no loops and no branches on what the peer sends, as
+`messages` and `handshake` are on QUIC (§3.2):
+
+```jsonc
+"stream": {
+  "flights": [
+    { "by": "client", "fields": [
+        { "name": "r_c", "bytes": 64, "kind": "random" },
+        { "name": "tag", "bytes": 32, "kind": "tag", "prf": "hmac-sha256", "over": ["r_c"] },
+        { "name": "garbage", "kind": "random", "bytes": { "uniform": [0, 4063] } } ] },
+    { "by": "server", "after": "r_c", "fields": [
+        { "name": "r_s", "bytes": 64, "kind": "random" },
+        { "name": "garbage", "kind": "random", "bytes": { "uniform": [0, 4095] } },
+        { "kind": "terminator" }, { "kind": "record", "empty": true } ] },
+    { "by": "client", "after": "r_s", "fields": [
+        { "kind": "terminator" }, { "kind": "record", "empty": true } ] }
+  ],
+  "keys": { "kdf": "hkdf-sha256", "salt": ["r_c", "r_s"], "info": "glamour/bip324-like" },
+  "records": {
+    "length": { "bytes": 3, "le": true, "cipher": "chacha20" },
+    "header": { "bytes": 1, "decoy_bit": 7 },
+    "aead": "chacha20-poly1305",
+    "max_contents": 16384
+  }
+}
+```
+
+Flights reuse the field registry the framing headers and templates already
+share (§17.3): `random`, `tag`, lengths and constants. `tag` gains a
+`prf` choice, since its SipHash-2-4 yields at most 8 bytes and a side-door
+tag wants 16 or 32: `hmac-sha256`, truncated to the width, and an `over`
+list naming the fields it covers. `stream` adds:
+
+- `after`: the field of the peer's flight this flight waits for, so a flight
+  only goes out once the peer's earlier flight has reached it;
+- `terminator`: 16 bytes of the key expansion, found by scanning;
+- `record`: a record in the `records` framing, here the empty version
+  record;
+- `keys`: the session keys, derived from the spec's key with the named
+  fields as salt, so each connection gets fresh keys from both sides'
+  random bytes.
+
+The compiler checks what makes the image sound:
+
+- every flight ends in fields the receiver can delimit: fixed widths, a
+  terminator, or a length;
+- the client's first flight starts with a tag, so the server can classify
+  a connection from the opening alone (§18.6);
+- `keys` salts with a random field from each side;
+- garbage plus tag stays within 4095 bytes.
+
+The `bip324-like` builtin is that spec with a 32-byte tag. Other
+look-random covers, such as obfs4-like or Shadowsocks-like, are other specs
+in the same section.
+
+A spec with `stream` is `engine` class: the server must run glamour. It
+can't also have `tls.client_hello` rules, since there is no TLS on the wire
+to shape. It needs a new level, `glamour_v1.10`.
+
+### 18.5 Shaping
+
+A stream's flow shape is the cover's weak point (spark's doc, §6: a proxy
+pulls megabytes downstream, while a node gossips in small bidirectional
+messages and bursts when a block arrives). The rule grammar gets a
+`stream.record` unit so specs can shape it with what §17.2 already has:
+
+- `pad` grows a record's contents up to a size distribution;
+- `inject` adds decoy records, with the header's decoy bit set, on a timer
+  or after a record;
+- `delay` paces records, within §5's blocking caps;
+- `choose` varies the shape.
+
+The default budget is low, as spark's §6.1 argues: most deployed censors
+classify from the opening, and flow-shape classifiers are a second layer.
+Specs can raise it per region where telemetry shows such a classifier. The
+caps of §5 bound decoys per flow, bytes per flow and blocking per write.
+
+### 18.6 Server: classify, then serve or splice
+
+lantern-box gains a `glamour` inbound. It listens on the cover's port
+(8333 for the Bitcoin cover), and hands each connection it serves to the
+proxy inbound named in sing-box's inbound `detour`. That inbound must
+accept injected TCP connections, as vless, trojan and Shadowsocks do
+(sing-box's `route/route.go:72`; its shadowtls inbound uses the same
+pattern). In glamour, it is
+`prog.WrapStreamServer(conn, env, masq)`:
+
+1. **Read the opening** up to the tag (64 + t bytes), under a short
+   deadline. A real BIP324 initiator that sends fewer than t bytes of
+   garbage then waits for the responder, so a read without a deadline
+   would deadlock.
+2. **Classify**:
+   - **Serve** when the tag checks out and the 64 opening bytes aren't in
+     the replay cache (a bounded LRU, kept for at least the session
+     timeout). The server then answers per §18.3, and the inner stream goes
+     to the detour.
+   - **Splice** on anything else: a bad tag, a short read, or a replay. The
+     server dials the masquerade upstream (a pool, as spark's egress keeps
+     one, since `bitcoind` bans a misbehaving peer address and every
+     spliced peer *is* the server), writes the bytes it has read, and
+     relays both ways with no interpretation.
+
+   A connection is classified once and never switches, as §5.1's flows
+   aren't.
+3. **On the serve path, mirror a node's failures.** A peer that sends
+   garbage with no terminator within 4095 bytes is dropped as Core drops
+   it. Only a replay that slips past the cache can reach this path, and it
+   can't produce a valid record without the key.
+
+As in spark's design (§5.2 there), the path a prober can reach is real
+software, `bitcoind` itself, and the path that is a reimplementation can't
+be reached without the key. A prober speaking real BIP324 to the server
+gets a real node. One holding a leaked spec key can reach the serve path;
+per-route keys (§8.3) contain the damage.
+
+The `masquerade` configuration is the inbound's, as on QUIC (§8.2):
+upstream addresses, a dial timeout, and budgets. Clients never see it.
+
+### 18.7 The client side
+
+`prog.WrapStream` already sits under the TLS stack in lantern-box's
+`glamour` detour outbound. With a `stream` section, it frames the whole
+stream rather than cutting the first flight. On the client, the cover
+goes under an inner protocol that needs no TLS: vless or trojan without
+TLS, or Shadowsocks, whose own encryption and authentication carry the
+security. The detour chain is the same as for G3c1. A `stream` spec and a
+TLS outbound in the same chain would put TLS inside the cover, which works,
+but wastes bytes.
+
+### 18.8 Open questions
+
+- Interoperating with spark's egress: a lookalike can't complete real
+  BIP324 with spark-wasm-server. A variant with real ElligatorSwift and
+  ECDH would need secp256k1 in glamour (a C dependency, or a pure-Go
+  implementation) and a handshake that branches on the peer's key, beyond
+  what a spec describes. Leave real BIP324 to spark unless the fleets
+  merge.
+- Whether a node's version-record timing (sent with the terminator, before
+  the peer's garbage arrives) is worth matching exactly, or whether flight
+  order is enough, is a measurement against Core, part of G5c.
+- The masquerade upstream needs real nodes near each server. That is
+  deployment work in lantern-cloud, as it is for spark's egress.
