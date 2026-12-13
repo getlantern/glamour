@@ -369,3 +369,10 @@ loopback, glamour's `utp-bt` matches `utpshape` (≈125 MB/s), and its
 Salamander beats sing-quic's (≈121 vs ≈105 MB/s). Encode and decode are
 allocation-free for every spec except fragment reassembly and the rewrite of
 a client's Initials, which allocates only while handling an Initial.
+
+## License
+
+glamour is licensed under the Apache License 2.0; see [LICENSE](LICENSE).
+The [`interop`](interop) directory is a separate Go module used only for
+tests, and it imports GPL-licensed code (sing-quic, warren) for them. The
+glamour module itself imports none of it.
