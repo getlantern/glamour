@@ -374,5 +374,6 @@ a client's Initials, which allocates only while handling an Initial.
 
 glamour is licensed under the Apache License 2.0; see [LICENSE](LICENSE).
 The [`interop`](interop) directory is a separate Go module used only for
-tests, and it imports GPL-licensed code (sing-quic, warren) for them. The
-glamour module itself imports none of it.
+tests. It imports other projects' code for them, some of it GPL-licensed
+(sing-quic), each under its own terms. The glamour module itself imports
+none of it.
