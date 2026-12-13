@@ -2593,12 +2593,19 @@ The handshake's sizes and order follow spark's byte-exact `bip324-core`
    has no contents, so it is 20 bytes. Bit 7 of the header marks a decoy,
    which the receiver drops after authenticating it.
 5. **The P2P opening.** After the handshake, Core's first records aren't
-   the tunnel's: the initiator sends its P2P `version` message, and the
-   responder answers with its own `version`, `wtxidrelay`, `sendaddrv2` and
-   `verack`. Their sizes are part of the opening a censor classifies. So
-   the stream holds the inner protocol's first bytes until a scripted P2P
-   opening of those record sizes has run each way (§18.4, `opening`). It
-   costs one round trip. G5c measures the sizes against Core.
+   the tunnel's. The initiator sends its P2P `version` message. The
+   responder answers with its own `version`, then `wtxidrelay`,
+   `sendaddrv2` and `verack`, and the initiator answers the responder's
+   `version` with the same three (`net_processing.cpp`, the `version`
+   handler). None of these four has a BIP324 short ID (`net.cpp`,
+   `V2_MESSAGE_IDS`), so each record's contents start with the 13-byte long
+   encoding: a zero byte and the 12-byte command. `version` is about 115
+   content bytes, and each of the other three is 13 (33 on the wire). These
+   sizes are part of the opening a censor classifies. So the stream holds
+   the inner protocol's first bytes until a scripted P2P opening of those
+   record sizes has run (§18.4, `opening`). The inner bytes can follow the
+   initiator's last three records in the same write, so it costs one round
+   trip. G5c measures the exact sizes against Core.
 6. **Steady state**: the inner protocol's bytes become record contents.
    Decoys come from the spec's shaping rules (§18.5). Core never sends a
    decoy, so the builtin sends none in the handshake or the P2P opening.
@@ -2640,8 +2647,9 @@ as `messages` and `handshake` are on QUIC (§3.2):
         { "kind": "terminator" }, { "kind": "record", "empty": true } ] }
   ],
   "opening": [
-    { "by": "client", "records": [126] },
-    { "by": "server", "after": "client", "records": [126, 1, 1, 13] }
+    { "by": "client", "records": [115] },
+    { "by": "server", "waits_for": "client", "records": [115, 13, 13, 13] },
+    { "by": "client", "waits_for": "server", "records": [13, 13, 13] }
   ],
   "keys": { "kdf": "hkdf-sha256", "salt": ["r_c", "r_s"], "info": "glamour/bip324-like" },
   "records": {
@@ -2650,17 +2658,19 @@ as `messages` and `handshake` are on QUIC (§3.2):
     "aead": "chacha20-poly1305",
     "max_contents": 16384
   },
-  "classify": { "deadline_ms": 50, "epoch_s": 600, "replay": 65536 }
+  "classify": { "accept_ms": 300, "deadline_ms": 50, "epoch_s": 600, "replay_per_epoch": 65536 }
 }
 ```
 
-The `opening` sizes are placeholders for G5c's measurement. Flights reuse
+`opening` sizes are record content sizes (the wire adds 20 to each), and
+placeholders for G5c's measurement. Flights reuse
 the field registry the framing headers and templates already share
 (§17.3): `random`, `tag`, lengths and constants. `tag` gains a `prf`
 choice, since its SipHash-2-4 yields at most 8 bytes and a side-door tag
 wants 16 or 32: `hmac-sha256`, truncated to the width, and an `over` list
-naming the fields it covers, where `epoch` is the current 10-minute window.
-`stream` adds:
+naming what it covers. `over` takes fields and one derived input, `epoch`:
+floor(unix time / `classify.epoch_s`) as an 8-byte big-endian integer,
+which client and server compute alike. `stream` adds:
 
 - `after`: the field of the peer's flight this flight waits for. A server
   flight waits for the field that classifies the connection, the tag;
@@ -2670,13 +2680,15 @@ naming the fields it covers, where `epoch` is the current 10-minute window.
 - `terminator`: 16 bytes of the key expansion;
 - `record`: a record in the `records` framing, here the empty version
   record;
-- `opening`: record sizes each side sends before any inner bytes, and which
-  side waits for the other, with random contents;
+- `opening`: record sizes each side sends before any inner bytes, with
+  random contents. `waits_for` names the side whose previous `opening`
+  entry must arrive first; it names a side, where a flight's `after` names
+  a field;
 - `keys`: the session keys, derived from the spec's key with the named
   fields as salt, so each connection gets fresh keys from both sides'
   random bytes;
-- `classify`: the server's deadline, epoch window and replay cache size
-  (§18.6).
+- `classify`: the server's deadlines, the epoch length, and the replay
+  cache's size per epoch (§18.6).
 
 The compiler checks what makes the image sound:
 
@@ -2729,16 +2741,24 @@ actions (`adapter/inbound.go`), though it works in the pinned version, so
 G5b may inject into the proxy inbound directly instead. In glamour, it is
 `prog.WrapStreamServer(conn, env, masq)`:
 
-1. **Read the opening** up to the tag (64 + t bytes), under a short
-   deadline counted from the first byte. A real BIP324 initiator that sends
-   fewer than t bytes of garbage then waits for the responder, so a read
-   without a deadline would deadlock. Clients write the opening as one
-   segment, so the deadline can be a few tens of milliseconds.
+1. **Read the opening** up to the tag (64 + t bytes), under two deadlines:
+   `accept_ms` (a few hundred milliseconds) from the accept, and
+   `deadline_ms` (a few tens) from the first byte. A real BIP324 initiator
+   that sends fewer than t bytes of garbage then waits for the responder,
+   so a read with no deadline would deadlock, and a connection that sends
+   nothing at all goes to `bitcoind` too, which then times it out as it
+   would. Clients write the opening as one segment as soon as they
+   connect, so both deadlines can be short.
 2. **Classify**:
    - **Serve** when the tag checks out for the current epoch or the one
-     before or after, and the 64 opening bytes aren't in the replay cache (a
-     bounded LRU, kept for the epochs the tag accepts). The server then
-     answers per §18.3, and the inner stream goes to the detour.
+     before or after, and the 64 opening bytes aren't in the replay cache.
+     The cache is a bucket per epoch, each bucket dropped whole once its
+     epoch can no longer be accepted, so an opening is remembered for as
+     long as its tag is valid. A full bucket fails closed: the connection is
+     spliced. Only key holders produce valid tags, so filling a bucket is a
+     load question; `replay_per_epoch` is sized from the server's connection
+     rate. The server then answers per §18.3, and the inner stream goes to
+     the detour.
    - **Splice** on anything else: a bad tag, a short read, or a replay. The
      server hands the connection to `bitcoind` with the bytes it has read,
      and relays both ways with no interpretation.
@@ -2770,10 +2790,18 @@ a prober that it reached a relay:
   §6 item 4).
 
 So each server runs its own `bitcoind` (Core 27.0 or later, so v2 is on by
-default; pruned is enough), with `externalip` set to the server's address,
-and the splice is transparent: the inbound hands the connection over with
-the prober's own source address (Linux `IP_TRANSPARENT`), so `bitcoind`
-sees, answers and bans the real peer. A remote node pool remains a
+default; pruned is enough), and the splice is transparent, so `bitcoind`
+sees, answers and bans the real peer:
+
+- `bitcoind` listens on 8333 in its own network namespace, reached over a
+  veth pair, and advertises the server's address and port with
+  `externalip=S:8333`, while the inbound owns 8333 on the host;
+- the inbound dials it from the prober's own address, binding with Linux
+  `IP_TRANSPARENT`, and marks the socket;
+- an `ip rule` sends marked traffic to a table holding
+  `local 0.0.0.0/0 dev lo`, so `bitcoind`'s replies to the prober's address
+  come back to the inbound's socket instead of leaving by the default
+  route. This is the go-mmproxy arrangement. A remote node pool remains a
 fallback. It must pick each peer's node by the peer's source address, as
 spark's egress does (spark `upstream.rs`), so a prober sees one node's user
 agent and height across connections, and it accepts the three tells above.
@@ -2791,6 +2819,13 @@ The masquerade configuration is the inbound's, as on QUIC (§8.2): the
 local `bitcoind` or the pool, and budgets. Clients never see it.
 
 ### 18.7 The client side
+
+A client whose clock is more than one epoch off gets a tag the server
+rejects, so it is spliced to `bitcoind`, and the flight it gets back
+carries no terminator it can find. It gives up once it has scanned 4095
+bytes or its handshake deadline passes, redials with a fresh opening, and
+reports the failure in telemetry, where a run of them points at clock skew
+or interception.
 
 `prog.WrapStream` already sits under the TLS stack in lantern-box's
 `glamour` detour outbound. With a `stream` section, it frames the whole
