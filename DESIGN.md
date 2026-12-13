@@ -2752,9 +2752,10 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
 2. **Classify**:
    - **Serve** when the tag checks out for the current epoch or the one
      before or after, and the 64 opening bytes aren't in the replay cache.
-     The cache is a bucket per epoch, each bucket dropped whole once its
-     epoch can no longer be accepted, so an opening is remembered for as
-     long as its tag is valid. A full bucket fails closed: the connection is
+     The cache is a bucket per epoch, keyed by the epoch the tag checked out
+     under, not the epoch it arrived in, and each bucket is dropped whole
+     once its epoch can no longer be accepted, so an opening is remembered
+     for as long as its tag is valid. A full bucket fails closed: the connection is
      spliced. Only key holders produce valid tags, so filling a bucket is a
      load question; `replay_per_epoch` is sized from the server's connection
      rate. The server then answers per §18.3, and the inner stream goes to
@@ -2795,13 +2796,22 @@ sees, answers and bans the real peer:
 
 - `bitcoind` listens on 8333 in its own network namespace, reached over a
   veth pair, and advertises the server's address and port with
-  `externalip=S:8333`, while the inbound owns 8333 on the host;
+  `externalip=S:8333`, while the inbound owns 8333 on the host. The
+  namespace's default route goes via the host end of the veth, and the
+  host SNATs `bitcoind`'s own outbound connections (its peers, and the
+  initial block download) to S;
 - the inbound dials it from the prober's own address, binding with Linux
-  `IP_TRANSPARENT`, and marks the socket;
-- an `ip rule` sends marked traffic to a table holding
+  `IP_TRANSPARENT`. Its connections are marked as they leave
+  (`CONNMARK --save-mark` in mangle OUTPUT), and replies arriving from the
+  veth get the mark back (`CONNMARK --restore-mark` in mangle PREROUTING);
+- an `ip rule` on that mark sends them to a table holding
   `local 0.0.0.0/0 dev lo`, so `bitcoind`'s replies to the prober's address
-  come back to the inbound's socket instead of leaving by the default
-  route. This is the go-mmproxy arrangement. A remote node pool remains a
+  reach the inbound's socket instead of leaving by the default route.
+
+The rule matches the connection's mark, not everything arriving from the
+veth: a rule on the interface would also deliver `bitcoind`'s outbound
+connections locally, and the node would stop peering. This is go-mmproxy's
+arrangement. A remote node pool remains a
 fallback. It must pick each peer's node by the peer's source address, as
 spark's egress does (spark `upstream.rs`), so a prober sees one node's user
 agent and height across connections, and it accepts the three tells above.
@@ -2822,10 +2832,11 @@ local `bitcoind` or the pool, and budgets. Clients never see it.
 
 A client whose clock is more than one epoch off gets a tag the server
 rejects, so it is spliced to `bitcoind`, and the flight it gets back
-carries no terminator it can find. It gives up once it has scanned 4095
-bytes or its handshake deadline passes, redials with a fresh opening, and
-reports the failure in telemetry, where a run of them points at clock skew
-or interception.
+carries no terminator it can find. The same happens to a client whose
+opening segment is lost and retransmitted past `accept_ms`. It gives up
+once it has scanned 4095 bytes or its handshake deadline passes, redials
+with a fresh opening, and reports the failure in telemetry, where a run of
+them points at clock skew or interception.
 
 `prog.WrapStream` already sits under the TLS stack in lantern-box's
 `glamour` detour outbound. With a `stream` section, it frames the whole
