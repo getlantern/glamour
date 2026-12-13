@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,9 +25,11 @@ func (p *Program) HasTLSRules() bool { return len(p.tlsRules) > 0 }
 // ClientHello, or holds one past 16 KiB, goes out as written. A write
 // error while the first flight goes out closes c, and every later Write
 // returns that error: a TLS stack can't resume a ClientHello partly sent.
-// Waits between writes end at the write deadline or on Close. With no
-// tls.client_hello rules it returns c. Env.Seed, when set, makes the cuts
-// deterministic, for tests.
+// Waits between writes end at the write deadline or on Close. The result
+// has CloseWrite exactly when c does: c's own method, not one reached
+// through Upstream(), since only the caller knows whether that is the
+// connection's write side. With no tls.client_hello rules it returns c.
+// Env.Seed, when set, makes the cuts deterministic, for tests.
 func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
 	if len(p.tlsRules) == 0 {
 		return c, nil
@@ -37,7 +40,11 @@ func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
 	} else if _, err := rand.Read(s[:]); err != nil {
 		return nil, fmt.Errorf("glamour: seeding the stream: %w", err)
 	}
-	return &tlsStream{Conn: c, p: p, r: newPRNG(s), seed: binary.LittleEndian.Uint64(s[8:]), writeGate: newWriteGate()}, nil
+	ts := &tlsStream{Conn: c, p: p, r: newPRNG(s), seed: binary.LittleEndian.Uint64(s[8:]), writeGate: newWriteGate()}
+	if _, ok := c.(interface{ CloseWrite() error }); ok {
+		return halfCloseStream{ts}, nil
+	}
+	return ts, nil
 }
 
 // tlsStream holds a connection's first flight until it has the ClientHello.
@@ -48,18 +55,33 @@ type tlsStream struct {
 	seed uint64
 
 	writeGate
-	mu   sync.Mutex
-	done bool   // the first flight has gone out; write through
-	err  error  // the first flight failed: the stream is over
-	buf  []byte // the first flight so far
+	mu      sync.Mutex
+	done    atomic.Bool // the first flight has gone out; write through, unlocked
+	wclosed atomic.Bool // half-closed: a Write starting now fails with net.ErrClosed
+	err     error       // the first flight failed: the stream is over
+	buf     []byte      // the first flight so far
 }
 
 func (s *tlsStream) Write(b []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.done {
+	if s.wclosed.Load() {
+		return 0, net.ErrClosed
+	}
+	if s.done.Load() {
 		return s.Conn.Write(b)
 	}
+	s.mu.Lock()
+	// Re-checked under the lock: a CloseWrite or the first flight may have
+	// finished while this waited. Past the first flight, nothing writes
+	// under s.mu, so a CloseWrite never waits for such a Write.
+	if s.wclosed.Load() {
+		s.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if s.done.Load() {
+		s.mu.Unlock()
+		return s.Conn.Write(b)
+	}
+	defer s.mu.Unlock()
 	if s.err != nil {
 		return 0, s.err
 	}
@@ -100,13 +122,73 @@ func (s *tlsStream) Write(b []byte) (int, error) {
 		s.Conn.Close()
 		return n, err
 	}
-	s.done = true
+	s.done.Store(true)
 	return len(b), nil
 }
 
 func (s *tlsStream) Close() error {
 	s.shut()
 	return s.Conn.Close()
+}
+
+// halfCloseStream is a tlsStream over a connection that can half-close.
+type halfCloseStream struct{ *tlsStream }
+
+// CloseWrite half-closes the connection: a first flight still held goes out
+// first, as written, since no more of it is coming. If that send, or the
+// half-close after it, fails, the stream ends as a failed Write ends it: the
+// connection is closed and the error returned. With a first flight held and
+// the write deadline past, it sends nothing and returns
+// os.ErrDeadlineExceeded, keeping the flight. A half-close that fails with
+// nothing held changes nothing. A Write that starts after a half-close fails
+// with net.ErrClosed, and a second CloseWrite does nothing; a Write already
+// under way, or overlapping the half-close, gets what the socket returns.
+// Once the first flight is out, CloseWrite never waits for a Write.
+func (s halfCloseStream) CloseWrite() error {
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	cw := s.Conn.(interface{ CloseWrite() error })
+	// Once the first flight is out, Write doesn't hold s.mu. Until then this
+	// waits for the first flight's writes, which the write deadline or Close
+	// bounds, and the gaps between them, which the compiler caps at 200 ms.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	if s.wclosed.Load() {
+		return nil
+	}
+	if s.err != nil {
+		return s.err
+	}
+	held := !s.done.Load() && len(s.buf) > 0
+	if dl := s.writeDeadline(); held && !dl.IsZero() && time.Until(dl) <= 0 {
+		return os.ErrDeadlineExceeded
+	}
+	if held {
+		if _, err := s.Conn.Write(s.buf); err != nil {
+			return s.fail(err)
+		}
+		s.buf = nil
+	}
+	if err := cw.CloseWrite(); err != nil {
+		if held {
+			return s.fail(err)
+		}
+		return err
+	}
+	s.wclosed.Store(true)
+	return nil
+}
+
+// fail ends the stream with err: the connection is closed, and every later
+// Write returns err. s.mu is held.
+func (s *tlsStream) fail(err error) error {
+	s.err = err
+	s.Conn.Close()
+	return err
 }
 
 func (s *tlsStream) SetDeadline(t time.Time) error {
@@ -349,18 +431,26 @@ func (s *tlsStream) send(h *helloFlight) (written, hello int, err error) {
 	return written, hello, nil
 }
 
-// setNoDelay turns off Nagle on the TCP connection c is or wraps, following
-// the Upstream() convention sing-box wrappers use.
+// setNoDelay turns off Nagle on the TCP connection c is or wraps.
 func setNoDelay(c any) {
-	for range 16 {
-		switch v := c.(type) {
-		case interface{ SetNoDelay(bool) error }:
-			_ = v.SetNoDelay(true)
-			return
-		case interface{ Upstream() any }:
-			c = v.Upstream()
-		default:
-			return
-		}
+	if nd, ok := under[interface{ SetNoDelay(bool) error }](c); ok {
+		_ = nd.SetNoDelay(true)
 	}
+}
+
+// under finds a T in c or a connection c wraps, following the Upstream()
+// convention sing-box wrappers use.
+func under[T any](c any) (T, bool) {
+	for range 16 {
+		if v, ok := c.(T); ok {
+			return v, true
+		}
+		u, ok := c.(interface{ Upstream() any })
+		if !ok {
+			break
+		}
+		c = u.Upstream()
+	}
+	var zero T
+	return zero, false
 }
