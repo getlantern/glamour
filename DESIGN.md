@@ -2543,7 +2543,10 @@ glamour doesn't need real BIP324 to look like it. To anyone without the
 keys, a BIP324 session is a set of sizes and a timing, and every byte is
 uniform. So glamour reproduces those sizes and that timing with keys derived
 from the spec's pre-shared key, and leaves security to the protocol inside,
-as Salamander-style framing does on QUIC (§3.2). Probe resistance comes from
+as Salamander-style framing does on QUIC (§3.2). That protocol must
+encrypt and authenticate on its own (§18.7): the cover's keys come from the
+spec's key and public bytes, so anyone holding the spec key can strip the
+cover. Probe resistance comes from
 being real where it counts: a server that can't authenticate a connection
 splices it to a real `bitcoind`, as §5.1 forwards QUIC.
 
@@ -2557,15 +2560,17 @@ glamour describes wire images: fixed flights, framing, sizes and timing.
 | | Real BIP324 (spark) | glamour lookalike |
 |---|---|---|
 | Keys | secp256k1 ECDH on ElligatorSwift keys, then HKDF | HKDF over the spec's key and both sides' 64 random opening bytes |
-| Forward secrecy at the cover layer | yes | no: the protocol inside keeps its own |
+| Forward secrecy at the cover layer | yes | no: only a forward-secret inner protocol provides it |
 | Opening bytes | ElligatorSwift public key, uniform | 64 random bytes, uniform |
 | Server | spark-wasm-server, splicing to `bitcoind` | lantern-box's `glamour` inbound, splicing to `bitcoind` |
 | Interoperable with the other | no | no |
 
 Neither side can tell from the wire which one it's looking at. What the
 lookalike gives up is "it *is* BIP324" against someone who holds the
-spec's key, and forward secrecy at the cover layer. Both are acceptable for
-a cover over a protocol that has its own.
+spec's key, and forward secrecy at the cover layer. A holder of the spec
+key sees the inner protocol's bytes, so they must be ciphertext, and
+recorded sessions stay safe after a key leaks only if the inner protocol
+is forward-secret, as TLS 1.3 is and Shadowsocks isn't.
 
 ### 18.3 The wire image
 
@@ -2617,7 +2622,8 @@ The handshake's sizes and order follow spark's byte-exact `bip324-core`
 The terminators are each 16 bytes of the session key's expansion, as
 BIP324 derives them from its ECDH secret. A receiver finds the peer's
 terminator by scanning the garbage after the peer's opening bytes, and
-drops the connection after 4095 bytes with no terminator, as Core does. The
+drops the connection when 4095 bytes of garbage and 16 more pass with no
+terminator, as Core does (`net.cpp`). The
 first record each side sends authenticates its own garbage as associated
 data, as BIP324's version packet does.
 
@@ -2675,8 +2681,8 @@ which client and server compute alike. `stream` adds:
 - `after`: the field of the peer's flight this flight waits for. A server
   flight waits for the field that classifies the connection, the tag;
 - `until`: a variable-length field the receiver delimits by finding the
-  same side's terminator, which comes in a later flight, scanning at most
-  4095 bytes;
+  same side's terminator, later in the same flight or in a later one,
+  scanning at most 4095 + 16 bytes;
 - `terminator`: 16 bytes of the key expansion;
 - `record`: a record in the `records` framing, here the empty version
   record;
@@ -2693,10 +2699,11 @@ which client and server compute alike. `stream` adds:
 The compiler checks what makes the image sound:
 
 - every field is delimited: a fixed width, a length field, or an `until`
-  naming a terminator its own side sends later;
-- the client's first flight starts with a tag, and the server's first
-  flight waits for it, so the server classifies a connection from the
-  opening alone (§18.6);
+  naming a terminator its own side sends later in the same flight or a
+  later one;
+- the client's first flight has a tag at a fixed offset, before any
+  variable-length field, and the server's first flight waits for it, so the
+  server classifies a connection from the opening alone (§18.6);
 - `keys` salts with a random field from each side;
 - garbage plus tag stays within 4095 bytes.
 
@@ -2715,7 +2722,10 @@ pulls megabytes downstream, while a node gossips in small bidirectional
 messages and bursts when a block arrives). The rule grammar gets a
 `stream.record` unit so specs can shape it with what §17.2 already has:
 
-- `pad` grows a record's contents up to a size distribution;
+- `pad` adds a decoy record after a record, sized to bring the pair to a
+  size distribution. A record's contents are only ever the inner
+  protocol's bytes, so the receiver never has to tell padding from data:
+  BIP324 pads the same way, with decoys;
 - `inject` adds decoy records, with the header's decoy bit set, on a timer
   or after a record;
 - `delay` paces records, within §5's blocking caps;
@@ -2767,7 +2777,7 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
    A connection is classified once and never switches, as §5.1's flows
    aren't.
 3. **On the serve path, mirror a node's failures.** A peer that sends
-   garbage with no terminator within 4095 bytes is dropped, as Core drops
+   garbage with no terminator within 4095 + 16 bytes is dropped, as Core drops
    it, and so is a handshake not finished within Core's 60-second connect
    timeout (`-peertimeout`). Only a replay that slips past the cache and the
    epoch can reach this path, and it can't produce a valid record without
@@ -2801,17 +2811,20 @@ sees, answers and bans the real peer:
   host SNATs `bitcoind`'s own outbound connections (its peers, and the
   initial block download) to S;
 - the inbound dials it from the prober's own address, binding with Linux
-  `IP_TRANSPARENT`. Its connections are marked as they leave
-  (`CONNMARK --save-mark` in mangle OUTPUT), and replies arriving from the
-  veth get the mark back (`CONNMARK --restore-mark` in mangle PREROUTING);
-- an `ip rule` on that mark sends them to a table holding
-  `local 0.0.0.0/0 dev lo`, so `bitcoind`'s replies to the prober's address
-  reach the inbound's socket instead of leaving by the default route.
+  `IP_TRANSPARENT`, and sets the socket's mark explicitly (`SO_MARK`), as
+  go-mmproxy does. mangle OUTPUT saves that mark on the connection
+  (`CONNMARK --save-mark`), and mangle PREROUTING restores it on packets
+  arriving from the veth (`CONNMARK --restore-mark`);
+- an `ip rule` matching both the mark and the host end of the veth as the
+  input interface sends those replies to a table holding
+  `local 0.0.0.0/0 dev lo`, so they reach the inbound's socket instead of
+  leaving by the default route.
 
-The rule matches the connection's mark, not everything arriving from the
-veth: a rule on the interface would also deliver `bitcoind`'s outbound
-connections locally, and the node would stop peering. This is go-mmproxy's
-arrangement. A remote node pool remains a
+The rule needs both conditions. On the mark alone, it would catch the
+inbound's own outgoing SYN, which carries the mark too, and deliver it
+locally instead of to the namespace. On the interface alone, it would
+also deliver `bitcoind`'s own outbound connections locally, which carry no
+mark, and the node would stop peering. A remote node pool remains a
 fallback. It must pick each peer's node by the peer's source address, as
 spark's egress does (spark `upstream.rs`), so a prober sees one node's user
 agent and height across connections, and it accepts the three tells above.
@@ -2834,18 +2847,22 @@ A client whose clock is more than one epoch off gets a tag the server
 rejects, so it is spliced to `bitcoind`, and the flight it gets back
 carries no terminator it can find. The same happens to a client whose
 opening segment is lost and retransmitted past `accept_ms`. It gives up
-once it has scanned 4095 bytes or its handshake deadline passes, redials
+once it has scanned 4095 + 16 bytes or its handshake deadline passes, redials
 with a fresh opening, and reports the failure in telemetry, where a run of
 them points at clock skew or interception.
 
 `prog.WrapStream` already sits under the TLS stack in lantern-box's
 `glamour` detour outbound. With a `stream` section, it frames the whole
 stream rather than cutting the first flight. On the client, the cover
-goes under an inner protocol that needs no TLS: vless or trojan without
-TLS, or Shadowsocks, whose own encryption and authentication carry the
-security. The detour chain is the same as for G3c1. A `stream` spec and a
-TLS outbound in the same chain would put TLS inside the cover, which works,
-but wastes bytes.
+goes under an inner protocol that encrypts and authenticates on its own,
+since the cover's keys protect nothing from a holder of the spec key:
+vless or trojan *with* TLS (or REALITY), or Shadowsocks 2022. vless and
+trojan without TLS carry their payload in the clear and must not be used.
+Only TLS 1.3 among these is forward-secret; Shadowsocks derives its keys
+from the long-term key, so recordings of it are readable once that key
+leaks. The detour chain is the same as for G3c1. With TLS inside, the
+ClientHello is hidden by the cover, so `tls.client_hello` rules don't
+apply.
 
 ### 18.8 Open questions
 
