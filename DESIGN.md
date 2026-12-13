@@ -2627,10 +2627,20 @@ terminator, as Core does (`net.cpp`). The
 first record each side sends authenticates its own garbage as associated
 data, as BIP324's version packet does.
 
-BIP324 re-keys every 224 records. That isn't visible on the wire, so the
-lookalike just uses a per-direction counter nonce. The keystream for the
-length field and the AEAD are ChaCha20 and ChaCha20-Poly1305 from
-`x/crypto`, which glamour already depends on for ChaCha20.
+**Keys and nonces.** HKDF-SHA256, with the spec's key as input keying
+material, the client's and server's 64 opening bytes (in that order) as
+salt, and the spec's `info`, expands into six independent outputs, as
+BIP324 derives its own: per direction, a 32-byte length-cipher key and a
+32-byte AEAD key, plus the two 16-byte terminators. No key is used for
+more than one purpose or direction. Each direction keeps one record
+counter, starting at zero. The AEAD (ChaCha20-Poly1305) takes as nonce
+the counter as a 12-byte little-endian integer. The length cipher
+(ChaCha20) uses the same counter as nonce, with its own key, and encrypts
+the 3 length bytes with the start of that record's keystream. So no key
+and nonce pair ever repeats. A direction that reaches 2^32 records closes
+the connection. BIP324 re-keys every 224 records for forward secrecy,
+which the lookalike doesn't have, and that isn't visible on the wire. Both
+ciphers are in `x/crypto`, which glamour already depends on for ChaCha20.
 
 ### 18.4 The spec
 
@@ -2876,4 +2886,9 @@ apply.
   Core closely enough, are measurements against Core, in G5c.
 - Running `bitcoind` on every server, with transparent splicing, is
   deployment work in lantern-cloud and the server image, as a real node is
-  for spark's egress.
+  for spark's egress. The splice needs `CAP_NET_ADMIN` (for
+  `IP_TRANSPARENT` and `SO_MARK`), the host's routing and iptables rules,
+  and a network namespace for `bitcoind`. A containerized lantern-box
+  inbound gets those only with host networking or a privileged sidecar
+  that sets them up. Where it can't, the remote pool with its stated tells
+  is the only option.
