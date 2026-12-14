@@ -18,9 +18,10 @@ func CapabilityAt(n int) string {
 
 // ClientLevel returns the highest level among a client's glamour capability
 // tokens, or 0 if it advertises none, so a client that predates glamour gets
-// no spec (§8.4); a token below 1 counts as none. Only canonical tokens count, as CapabilityAt writes them, so a
-// level never reads as two different values; levels compare as numbers, so
-// glamour_v1.10 outranks glamour_v1.9.
+// no spec (§8.4); a token below 1 counts as none. Only canonical tokens
+// count, as CapabilityAt writes them, so a level never reads as two
+// different values; levels compare as numbers, so glamour_v1.10 outranks
+// glamour_v1.9.
 func ClientLevel(capabilities []string) int {
 	level := 0
 	for _, c := range capabilities {
