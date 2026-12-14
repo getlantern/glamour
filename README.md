@@ -116,8 +116,9 @@ bound, for CircumVolve to mutate over and lantern-cloud to validate with.
 
 ### Capability levels
 
-A client advertises `glamour_v1.N`, and lantern-cloud assigns a spec only to
-clients whose N is at least `prog.Level()` (§8.4):
+A client advertises `glamour_v1.N` (`glamour.Capability`, for this build's
+`LevelMax`), and lantern-cloud assigns a spec only to clients whose N, as
+`glamour.ClientLevel(capabilities)` reads it, is at least `prog.Level()` (§8.4):
 
 | Level | Adds |
 |---|---|
