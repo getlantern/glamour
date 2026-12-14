@@ -1411,7 +1411,10 @@ in `config/fetcher.go:95`. `track.go:1316` already gates spark tracks on
   `ip_ttl` or a DTLS handshake template, gets the next level when it ships
   (§17.3).
 - `Program.Level()` computes the lowest level a spec needs. lantern-cloud
-  assigns a track only if the client's N ≥ level. Clients that predate the
+  assigns a track only if the client's N ≥ level. glamour owns the token's
+  format: a client advertises `glamour.Capability`, and the server reads N
+  with `glamour.ClientLevel`, which compares levels as numbers and counts
+  only canonical tokens. Clients that predate the
   capability advertise nothing and are excluded, which is the safe direction.
 - A major version change (`"shaping": 2`) means a new capability family.
   Inside a major version, fields are only ever added.
