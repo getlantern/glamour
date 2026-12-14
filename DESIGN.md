@@ -2519,7 +2519,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
 | G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. G3c1: the `tls.client_hello` unit's wire layer, on `prog.WrapStream`: records split and TCP writes segmented, at named positions, with delays (`glamour_v1.9`); G3c2: content edits to a harvested hello. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
 | G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
-| G5 | Stream framing and stream masquerade (§18): a spec describes a TCP stream's whole wire image (opening flights, record framing, decoys) and the server splices unauthenticated connections to a real service. Its forcing function is a BIP324 lookalike. G5a: the stream section and its client codec on `prog.WrapStream`; G5b: the server codec, classification and transparent splice to a local `bitcoind`, and lantern-box's `glamour` inbound; G5c: the `bip324-like` builtin, checked against Bitcoin Core's own sizes and timing |
+| G5 | Stream framing and stream masquerade (§18): a spec describes a TCP stream's whole wire image (opening flights, record framing, decoys) and the server splices unauthenticated connections to a real service. Its forcing function is a BIP324 lookalike. G5a: the stream section and its client codec on `prog.WrapStream`; G5b: the server codec, classification and the pluggable masquerade with its `dial` and `transparent` splices, and lantern-box's `glamour` inbound; G5c: the `bip324-like` builtin, checked against Bitcoin Core's own sizes and timing |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
 depend on the lantern-box integration (§16 phases 1, 3 and 4). Nothing
@@ -2781,8 +2781,9 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
      rate. The server then answers per §18.3, and the inner stream goes to
      the detour.
    - **Splice** on anything else: a bad tag, a short read, or a replay. The
-     server hands the connection to `bitcoind` with the bytes it has read,
-     and relays both ways with no interpretation.
+     server hands the connection, with the bytes it has read, to the
+     masquerade (§18.6.1), which relays it both ways to a real node with no
+     interpretation.
 
    A connection is classified once and never switches, as §5.1's flows
    aren't.
@@ -2798,21 +2799,68 @@ software, `bitcoind` itself, and the path that is a reimplementation can't
 be reached without the key. One holding a leaked spec key can reach the
 serve path; per-route keys (§8.3) contain the damage.
 
-**Being the node, not relaying to one.** A splice to a node elsewhere shows
-a prober that it reached a relay:
+**Being the node, not relaying to one.** A splice to a node elsewhere, made
+as an ordinary connection, shows a prober that it reached a relay:
 
 - a node's `version` message reports the peer's address when it is
-  routable (Core's `PushNodeVersion`), so a remote node reports the glamour
-  server's address, and a local one reached over loopback reports none,
-  where a real node reports the prober's;
+  routable (Core's `PushNodeVersion`), so a node reached that way reports
+  the glamour server's address, or none over loopback, where a real node
+  reports the prober's;
 - every reply carries the extra hop's round trip;
 - the server's address never shows up in `addr` gossip or node crawlers,
   and a bare `:8333` that isn't a known node is itself a signal (spark's
   §6 item 4).
 
-So each server runs its own `bitcoind` (Core 27.0 or later, so v2 is on by
-default; pruned is enough), and the splice is transparent, so `bitcoind`
-sees, answers and bans the real peer:
+A transparent splice, in which the node sees the prober's own address,
+removes the first, and a node close by removes the second. §18.6.1 lets
+the deployment choose how far to go.
+
+**What still differs: the classify window.** Core answers a key as soon as
+the first bytes rule out v1; the glamour server answers only once it has
+the tag, or the deadline has passed. A prober that sends between 1 and
+63 + t bytes and waits sees the deadline, then a node's answer, where a
+node answers within a round trip. A short deadline and a local `bitcoind`
+keep that small, and a 16-byte tag narrows the window to 1 to 79 bytes. It
+remains a tell for a prober that sends a partial opening, and G5c measures
+it.
+
+#### 18.6.1 The masquerade is pluggable
+
+glamour classifies; the deployment decides where an unauthenticated
+connection goes. `prog.WrapStreamServer` takes a masquerade:
+
+```go
+// A StreamMasquerade takes over a connection the server won't serve,
+// whose first bytes, already read, are prefix.
+type StreamMasquerade interface {
+	Splice(conn net.Conn, prefix []byte) error
+}
+```
+
+glamour ships two, and lantern-box's `glamour` inbound picks one from its
+configuration, which clients never see (as on QUIC, §8.2):
+
+- **`dial`**: an ordinary connection to an upstream from a list, chosen
+  per peer by the peer's source address, as spark's egress does (spark
+  `upstream.rs`), so a prober sees one node's user agent and height across
+  connections. It runs anywhere, unprivileged, and has all three tells
+  above.
+- **`transparent`** (Linux only): a connection from the prober's own
+  address, so the node sees, answers and bans the real peer. glamour binds
+  with `IP_TRANSPARENT` and sets the socket's mark (`SO_MARK`); the
+  routing that brings the node's replies back is the host's, set up by
+  the deployment, not glamour. It needs `CAP_NET_ADMIN`.
+
+Those two cover the deployments this cover needs, with no change to
+glamour or to a spec:
+
+| Deployment | Masquerade | Fits | Tells left |
+|---|---|---|---|
+| A node on the server | `transparent`, to a node in a local namespace | a long-lived server | the classify window |
+| A node per region, shared by servers that come and go | `transparent`, routed to the node over a tunnel (WireGuard or GRE) that doesn't rewrite source addresses | ephemeral servers on cheap-egress hosts, with one node synced once | the classify window, and the hop to the node, small within a region |
+| A public or remote node, or a pool of them | `dial` | tests, and passive DPI only | all three above |
+
+For the local node, the routing is:
 
 - `bitcoind` listens on 8333 in its own network namespace, reached over a
   veth pair, and advertises the server's address and port with
@@ -2834,22 +2882,26 @@ The rule needs both conditions. On the mark alone, it would catch the
 inbound's own outgoing SYN, which carries the mark too, and deliver it
 locally instead of to the namespace. On the interface alone, it would
 also deliver `bitcoind`'s own outbound connections locally, which carry no
-mark, and the node would stop peering. A remote node pool remains a
-fallback. It must pick each peer's node by the peer's source address, as
-spark's egress does (spark `upstream.rs`), so a prober sees one node's user
-agent and height across connections, and it accepts the three tells above.
+mark, and the node would stop peering.
 
-**What still differs: the classify window.** Core answers a key as soon as
-the first bytes rule out v1; the glamour server answers only once it has
-the tag, or the deadline has passed. A prober that sends between 1 and
-63 + t bytes and waits sees the deadline, then a node's answer, where a
-node answers within a round trip. A short deadline and a local `bitcoind`
-keep that small, and a 16-byte tag narrows the window to 1 to 79 bytes. It
-remains a tell for a prober that sends a partial opening, and G5c measures
-it.
+For a regional node, the same rules apply with the tunnel in place of the
+veth: the server routes the marked connection to the node over the
+tunnel, and the node's host routes the replies, addressed to the prober,
+back through it rather than out to the internet. The node advertises every
+server that fronts it, with an `-externalip` for each (Core takes the
+option more than once), so each server's address appears in gossip. In
+every mode the node
+itself (Core 27.0 or later, so v2 is on by default; pruned is enough) is
+deployment, not glamour: its sync, its image, and where it runs.
 
-The masquerade configuration is the inbound's, as on QUIC (§8.2): the
-local `bitcoind` or the pool, and budgets. Clients never see it.
+**Choosing hosts.** Where a cover runs matters as much as its wire image.
+A Bitcoin cover blends in only on networks where nodes are common: in a
+December 2026 crawl of reachable nodes, Hetzner, OVH, Contabo and
+DigitalOcean host the most, and Gcore and Zenlayer host none. Those
+providers are also among the cheapest for egress, which a proxy's traffic
+needs. So lantern-cloud assigns a cover spec only to tracks on providers
+and regions that suit it, as it assigns any spec by level (§8.4). That is
+track configuration, not glamour.
 
 ### 18.7 The client side
 
@@ -2884,9 +2936,10 @@ apply.
   merge.
 - The P2P opening's record sizes, and whether the flights' timing matches
   Core closely enough, are measurements against Core, in G5c.
-- Running `bitcoind` on every server, with transparent splicing, is
-  deployment work in lantern-cloud and the server image, as a real node is
-  for spark's egress. The splice needs `CAP_NET_ADMIN` (for
+- The nodes are deployment work in lantern-cloud and the server image,
+  whichever row of §18.6.1's table a region uses: syncing a pruned node
+  once and starting others from its image, and, for a regional node, the
+  tunnel and routing to it. The splice needs `CAP_NET_ADMIN` (for
   `IP_TRANSPARENT` and `SO_MARK`), the host's routing and iptables rules,
   and a network namespace for `bitcoind`. A containerized lantern-box
   inbound gets those only with host networking or a privileged sidecar
