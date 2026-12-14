@@ -2939,9 +2939,8 @@ apply.
 - The nodes are deployment work in lantern-cloud and the server image,
   whichever row of §18.6.1's table a region uses: syncing a pruned node
   once and starting others from its image, and, for a regional node, the
-  tunnel and routing to it. The splice needs `CAP_NET_ADMIN` (for
-  `IP_TRANSPARENT` and `SO_MARK`), the host's routing and iptables rules,
-  and a network namespace for `bitcoind`. A containerized lantern-box
-  inbound gets those only with host networking or a privileged sidecar
-  that sets them up. Where it can't, the remote pool with its stated tells
-  is the only option.
+  tunnel and routing to it. The `transparent` splice needs `CAP_NET_ADMIN`
+  (for `IP_TRANSPARENT` and `SO_MARK`) and the host's routing and iptables
+  rules, which a containerized lantern-box inbound gets only with host
+  networking or a privileged sidecar that sets them up. Where it can't,
+  `dial` is the only option, with its stated tells.
