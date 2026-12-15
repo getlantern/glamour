@@ -107,6 +107,20 @@ func TestCheckJSON(t *testing.T) {
 	if !rutp.OK || rutp.MaxOverhead != 20 || rutp.Outer != "utp" || len(rutp.Uses) != 0 {
 		t.Errorf("utp-bt: %+v", rutp)
 	}
+	// The evaluator reads these names, so check them on the wire, not
+	// through checkResult's own tags.
+	var wire map[string]any
+	if err := json.Unmarshal([]byte(strings.SplitN(out, "\n", 2)[0]), &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"spec", "ok", "class", "outer", "max_overhead", "level", "uses", "hash", "content_hash", "notes", "warnings"} {
+		if _, ok := wire[k]; !ok {
+			t.Errorf("no %q in %s", k, out)
+		}
+	}
+	if code, out, _ := runCheck(t, "--json", "--max-level", "4", a); code != 0 || !strings.Contains(out, `"ok":true`) {
+		t.Errorf("a valid spec alone: exit %d, %s", code, out)
+	}
 	for _, field := range []string{`"uses":[]`, `"notes":[]`, `"warnings":[]`} {
 		if !strings.Contains(strings.Split(out, "\n")[4], field) {
 			t.Errorf("utp-bt's object lacks %s", field)

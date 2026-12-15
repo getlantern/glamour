@@ -142,19 +142,25 @@ func check(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			bad = true
 			if asJSON {
-				enc.Encode(checkResult{Spec: a, Error: err.Error(), Uses: []string{}, Notes: []string{}, Warnings: []string{}})
+				if err := enc.Encode(checkResult{Spec: a, Error: err.Error(), Uses: []string{}, Notes: []string{}, Warnings: []string{}}); err != nil {
+					fmt.Fprintln(stderr, err)
+					return 1
+				}
 			} else {
 				fmt.Fprintln(stderr, err)
 			}
 			continue
 		}
 		if asJSON {
-			enc.Encode(checkResult{
+			if err := enc.Encode(checkResult{
 				Spec: a, OK: true,
 				Class: p.Class().String(), Outer: p.Outer().String(), MaxOverhead: p.MaxOverhead(), Level: p.Level(),
 				Uses: append([]string{}, p.Uses()...), Hash: p.HashHex(), ContentHash: p.ContentHashHex(),
 				Notes: append([]string{}, p.Notes()...), Warnings: append([]string{}, p.Warnings()...),
-			})
+			}); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
 			continue
 		}
 		for _, n := range p.Notes() {
