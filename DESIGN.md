@@ -2975,28 +2975,42 @@ the bandit's rotation, address those.
 CircumVolve is OpenEvolve: a MAP-Elites archive over islands, with an LLM
 proposing diffs to the code between `EVOLVE-BLOCK` markers, and an
 evaluator returning metrics and artifacts. Its QUIC scenario evolves a
-Python program that prints one Initial as hex. The evaluator sends it once
-over `nc` and scores whether the server replied. Our fork
-(`getlantern/circumvolve`) keeps the loop and replaces the rest:
+Python program that prints one Initial as hex. The evaluator sends it with
+`nc` and scores the server's replies: once, against an in-path censor, and
+five times against an on-path one such as China's, scoring the replies that
+arrived (§4.8). Our fork (`getlantern/circumvolve`) keeps the loop and
+replaces the rest:
 
 - **The candidate is a spec.** The evolved file is a glamour spec in JSON,
-  with the markers around its `rules` (and around `framing` and
-  `transport`, in the scenarios that search them). A diff to a spec is
-  small and readable, which suits OpenEvolve's diff mode.
+  pretty-printed one element per line so OpenEvolve's line diffs apply,
+  with its `rules` between the markers. The markers are comment lines,
+  which JSON doesn't allow, so the evaluator strips them before compiling.
+  A diff to a spec is small and readable, which suits OpenEvolve's diff
+  mode.
 - **The prompt is generated.** It carries `glamour vocab --level N`, the
-  JSON Schema of every unit, action, position and bound the target clients
-  can run, in place of the hand-written fuzzing hints. It also carries the
-  censor model for the scenario's country (§4.7's table), and the seeds'
-  results. Because the schema comes from the build, CircumVolve can only
-  propose what a client of that level compiles, and the vocabulary grows
-  without prompt edits.
+  JSON Schema of the units, actions, positions and bounds the target
+  clients' rules can use, in place of the hand-written fuzzing hints. It
+  also carries the censor model for the scenario's country (§4.7's table),
+  and the seeds' results. The schema comes from the build, so the
+  vocabulary grows without prompt edits. It is a guide, not a filter:
+  `vocab.go` says Compile is the final judge, and the compile stage
+  (§19.3) is what rejects a spec. The vocab covers `rules` and `defs` only,
+  so the first scenarios evolve rules alone. Searching `framing` and
+  `transport` waits for the vocab to describe them.
 - **Seeds.** The builtins (`glamour list`), each of §4.8's strategies
   written as rules (G2's `insert` and `tamper` actions express them), and
-  an empty spec as the unshaped baseline.
+  an empty spec as the unshaped baseline. The baseline is unshaped only on
+  the harness's stack (§19.4), which turns off the cutting quic-go does by
+  default.
 - **Feature dimensions.** MAP-Elites keeps diversity on two axes: the
   success rate, and the mechanism family, which is the set of vocab entries
-  the spec uses, from its compiled program. The family axis keeps it from
-  converging on one trick in many spellings.
+  the spec uses. The family axis keeps it from converging on one trick in
+  many spellings. OpenEvolve's dimensions are scalar metrics it scales into
+  bins by the range seen so far, so the family needs a fixed mapping from
+  the set to a number, which doesn't move as new families appear: for
+  example, the index of the set's most specific entry class, from a table
+  the fork keeps. Listing the entries a spec uses needs a new `Program`
+  method (G4a).
 
 ### 19.3 The evaluation of one candidate
 
@@ -3010,12 +3024,12 @@ sequenceDiagram
     participant AG as in-country agent<br/>glamour-eval client
     participant SV as test server<br/>glamour-eval server
 
-    CV->>GC: compile the spec
+    CV->>GC: stage 1, compile the spec
     GC-->>CV: class, level, overhead or the compile error
-    Note over CV: canonical hash, a cached result is reused
-    CV->>LB: stage 1, a full transfer with no censor
+    Note over CV: canonical hash, reused within the run and day
+    CV->>LB: stage 2, a full transfer with no censor
     LB-->>CV: works through the real stack and normalizer?
-    CV->>CO: stage 2, the spec and the scenario
+    CV->>CO: stage 3, the spec and the scenario
     CO->>AG: run k times, each on a fresh server port
     AG->>SV: handshake, 50 to 100 KB, then a late exchange
     SV-->>AG: bytes echoed, checked byte for byte
@@ -3023,11 +3037,20 @@ sequenceDiagram
     CO-->>CV: success rate, artifacts, or void if a control failed
 ```
 
-The stages are OpenEvolve's cascade, each cheaper than the next:
-1. **Compile.** `glamour check` on the spec. A compile error is returned
-   as the candidate's artifact, so the model sees why, and scores zero.
-   The canonical hash (`glamour hash`) names the candidate, and a spec
-   already scored isn't run again.
+The stages run inside one evaluation call, cheapest first. OpenEvolve's own
+cascade isn't used: it gates each stage on the score, and when a later stage
+times out it keeps the earlier stage's score as the program's fitness, so a
+spec that passed loopback could rank as an elite without an in-country run.
+Here a candidate's fitness is zero unless stage 3 scored it, and the
+evaluation's timeout covers stage 3's runs, confirmation included.
+1. **Compile.** `glamour check --max-level N` on the spec: it fails if the
+   spec doesn't compile, or if its level is above the scenario's, since
+   the target clients couldn't run it (§8.4; the flag is new, G4a). A
+   compile error is returned as the candidate's artifact, so the model sees
+   why, and scores zero. A compile note counts against the score (§17.7
+   item 1). The canonical hash of the spec, without its `name`, names the
+   candidate. A result is reused only within the same run, vantage point
+   and day: censorship changes by the hour, so an older score says little.
 2. **Loopback.** A client and a server in docker with no censor: the full
    handshake and transfer through `hysteria2x` and the glamour inbound,
    normalizer included. It rejects the many specs that compile but break
@@ -3037,7 +3060,10 @@ The stages are OpenEvolve's cascade, each cheaper than the next:
 3. **In country.** The agent at the scenario's vantage point runs the spec
    k times (§19.4). Specs that reach a success rate of at least one half
    are run k more times, and at a second vantage point in the same
-   country, before the archive counts them as elites.
+   country, before the archive counts them as elites. If the controls void
+   the batch (§19.4), the evaluation waits and runs it again, a bounded
+   number of times; one still void at the end scores zero and says so in
+   its artifact.
 
 ### 19.4 The harness
 
@@ -3047,9 +3073,11 @@ free of lantern-box (§17.4). It has two roles:
 
 - **`glamour-eval server`**, outside the country. It runs the `hysteria2x`
   inbound with glamour and its normalizer on a pool of ports, and an echo
-  service behind it. The server's TLS certificate names a domain the
-  country's censor blocks, which the client sends as its SNI, so the
-  unshaped connection is blocked.
+  service behind it, and logs when each run's datagrams arrive. Its
+  certificate is self-signed for a domain the country's censor blocks, and
+  the client pins it (`pinServerCert`, §8.3) and sends that domain as its
+  SNI, so the unshaped connection is blocked. No CA issues a certificate
+  for a domain we don't own, and the pin makes one unnecessary.
 - **`glamour-eval client`**, on the in-country VPS. It takes a job (a spec
   and a list of server ports), and for each run it dials through the
   `hysteria2x` outbound with the spec, sends 50 to 100 random KB, reads
@@ -3057,6 +3085,14 @@ free of lantern-box (§17.4). It has two roles:
   exchange. It reports the stage each run reached (dial, handshake,
   transfer, late exchange), the bytes moved and the timings. With a flag,
   it also captures the run's first packets for the artifact.
+- **The client's stack is plain.** The quic-go fork under `hysteria2x`
+  cuts the ClientHello in the middle of the SNI by default, and that alone
+  evades the GFW (§8.1, §4.8). With it on, the unshaped control would pass
+  in China, and every search would measure glamour on top of an evasion
+  already present. The harness's client therefore turns SNI cutting and
+  Chrome parroting off, which needs an option in lantern-box's QUIC
+  options (G4b). A spec that wins is checked again on the production stack
+  at confirmation, since that is what users run.
 
 The coordinator runs beside CircumVolve and drives the agents over SSH, as
 CircumVolve's remote mode does today. It owns three things:
@@ -3067,20 +3103,26 @@ CircumVolve's remote mode does today. It owns three things:
   server address and port, and gives each run a port no run touched within
   the window. Russia's block is per 4-tuple, so a new source port suffices
   there. China's is per destination port, so the pool sets throughput:
-  with 200 server ports, one run every second or so.
+  with 200 server ports, one run every second or so. The pool sits below
+  the client's source ports (below 32768, Linux's ephemeral range starting
+  there): the GFW skips flows whose source port is at or below the
+  destination port (§4.7), so a pool above them, as §8.3 recommends for
+  production, would exempt every run and void every batch.
 - **Controls.** Censorship changes by the hour, and a run means nothing
   without them. Every batch runs two controls with its candidates:
   - the empty spec, which must fail, proving the censor is active on this
     path now;
-  - a known-good spec (QUIC v2 or a framing builtin), which must pass,
-    proving the path and server work.
+  - a known-good spec, a framing builtin, which must pass, proving the
+    path and server work. QUIC v2 would serve too once the sing-quic
+    `Versions` patch (§8.1) lands.
 
   If either control goes the wrong way, the batch is void: its candidates
   get no score, and are queued again, rather than scored on noise.
 - **Onset.** §17.7 asks for a final exchange after the measured block
-  onset. The coordinator measures it from the failing control, the time
-  from its Initial to its first dropped packet, and keeps a running value
-  per vantage point.
+  onset. The coordinator measures it from the failing control: the time
+  from the client's Initial to the first datagram the server's arrival log
+  lacks. It keeps a running value per vantage point. In Russia the block
+  starts at once (§4.7), so it is about zero there.
 
 The score is the success rate over the runs, with a byte mismatch counting
 as a failure. A small penalty for the spec's overhead (`MaxOverhead`) breaks
@@ -3096,7 +3138,7 @@ province (the Fujian reports).
 | Tier | Where | What it proves |
 |---|---|---|
 | Search | One in-country VPS per country, plus a second for confirmation (§19.3) | The spec evades the censor on a datacenter path |
-| Validation | Residential proxies (oxylabs, packetstream) for TCP specs. Most residential proxies can't carry UDP, so QUIC specs skip this tier | The spec evades it on consumer paths |
+| Validation | Residential proxies (oxylabs, packetstream) for TCP specs. A proxy ends the TCP connection and writes the stream again in its own segments, so only a spec's record splits survive it, not its TCP write cuts. Most residential proxies can't carry UDP, so QUIC specs skip this tier | The spec's record-level shaping evades it on consumer paths |
 | Canary | A track lantern-cloud assigns to a small share of clients that advertise the spec's level (§8.4), measured by the bandit | It works for users, across their ISPs |
 
 A spec reaches users only through the canary tier, and through the review
@@ -3127,8 +3169,9 @@ points, dates, controls and timings. Before one becomes a track:
   They're rented from providers that accept them, under the company's
   accounts, and used only by the agent.
 - **Cost.** About two to three VPSes per country and two to three test
-  servers, roughly $20 to $50 a month each. CircumVolve reports about $10
-  of model calls per 100 iterations with GPT-5.1. Our runs are slower than
+  servers, roughly $20 to $50 a month each. The paper puts its model calls at
+  about $10 per 100 iterations with GPT-5.1 (per the circumvention
+  corpus's notes on it). Our runs are slower than
   its single Initial, because each needs a handshake, a transfer and the
   onset wait, about 15 to 30 seconds, so a 300-iteration search with k = 3
   and parallel runs takes hours, not minutes. Provisioning waits for
@@ -3138,8 +3181,8 @@ points, dates, controls and timings. Before one becomes a track:
 
 | Phase | Work |
 |---|---|
-| G4a | The fork emits specs: the spec-as-candidate scenario, the generated prompt from `glamour vocab`, the compile stage and the loopback stage. A search runs end to end against OpenGFW in docker, with no VPS |
-| G4b | `glamour-eval` client and server in lantern-box, and the coordinator with ports, controls and onset. One China vantage point |
+| G4a | The fork emits specs: the spec-as-candidate scenario, the generated prompt from `glamour vocab`, the compile stage and the loopback stage. In glamour, `glamour check --max-level` and a `Program` method listing the vocab entries a spec uses. A search runs end to end against OpenGFW in docker, with no VPS |
+| G4b | `glamour-eval` client and server in lantern-box, with a QUIC option turning off SNI cutting and Chrome parroting for the harness's client, and the coordinator with ports, controls and onset. One China vantage point |
 | G4c | Russia, at two ISPs, then the confirmation vantage points; the DNS scenario on `DNSClient` (§17.7: scored by the right answer) |
 | G4d | The path to a track: the evidence export, review, canary tracks through lantern-cloud, and the weekly regression |
 | Later | Iran; TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
