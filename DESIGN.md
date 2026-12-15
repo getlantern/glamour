@@ -2945,9 +2945,11 @@ A client whose clock is more than one epoch off gets a tag the server
 rejects, so it is spliced to `bitcoind`, and the flight it gets back
 carries no terminator it can find. The same happens to a client whose
 opening segment is lost and retransmitted past `accept_ms`. It gives up
-once it has scanned 4095 + 16 bytes or its handshake deadline passes, redials
-with a fresh opening, and reports the failure in telemetry, where a run of
-them points at clock skew or interception.
+once it has scanned 4095 + 16 bytes or the deadline its caller set on the
+connection passes, redials with a fresh opening, and reports the failure
+in telemetry, where a run of them points at clock skew or interception.
+The codec keeps no timer of its own: as with crypto/tls, the caller bounds
+the handshake with the connection's deadlines.
 
 `prog.WrapStream` already sits under the TLS stack in lantern-box's
 `glamour` detour outbound. With a `stream` section, it frames the whole
