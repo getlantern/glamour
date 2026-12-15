@@ -2986,7 +2986,11 @@ replaces the rest:
   with its `rules` between the markers. The markers are comment lines,
   which JSON doesn't allow, so the evaluator strips them before compiling.
   A diff to a spec is small and readable, which suits OpenEvolve's diff
-  mode.
+  mode. The markers are only a convention to the model: OpenEvolve applies
+  a diff anywhere in the file. So each scenario has a fixed base, every
+  section of the spec but `rules` (its `transport`, `framing` and the
+  rest), and the compile stage refuses a candidate whose sections outside
+  `rules` differ from the base's, before anything runs.
 - **The prompt is generated.** It carries `glamour vocab --level N`, the
   JSON Schema of the units, actions, positions and bounds the target
   clients' rules can use, in place of the hand-written fuzzing hints. It
@@ -2997,11 +3001,18 @@ replaces the rest:
   (§19.3) is what rejects a spec. The vocab covers `rules` and `defs` only,
   so the first scenarios evolve rules alone. Searching `framing` and
   `transport` waits for the vocab to describe them.
-- **Seeds.** The builtins (`glamour list`), each of §4.8's strategies
-  written as rules (G2's `insert` and `tamper` actions express them), and
-  an empty spec as the unshaped baseline. The baseline is unshaped only on
-  the harness's stack (§19.4), which turns off the cutting quic-go does by
-  default.
+- **Seeds.** The builtins' rules (`glamour list`), each of §4.8's
+  strategies written as rules where rules alone express it (G2's `insert`
+  and `tamper` actions do, for the decoy, the fake ACK, the reserved bits
+  and the CRYPTO split), and an empty spec as the unshaped baseline. The
+  baseline is unshaped only on the harness's stack (§19.4), which turns off
+  the cutting quic-go does by default. A strategy or builtin that needs
+  more than rules gets a scenario of its own, whose base carries what it
+  needs, so it is never seeded in a form that misrepresents it: the dual
+  ClientHello needs `transport.tls.sni: none` beside its decoy, the fake
+  punycode needs `transport.tls.sni: punycode_keyword` and no rules, and a
+  framing builtin needs its `framing`. A scenario's base is fixed for its
+  whole search, so its results are comparable.
 - **Feature dimensions.** MAP-Elites keeps diversity on two axes: the
   success rate, and the mechanism family, which is the set of vocab entries
   the spec uses. The family axis keeps it from converging on one trick in
