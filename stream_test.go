@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1125,13 +1126,18 @@ func TestStreamWriteBatches(t *testing.T) {
 // so a caller can fall back to Close, rather than waiting behind it.
 func TestStreamCloseWriteDuringHandshake(t *testing.T) {
 	p := streamProg(t, nil)
-	a, _ := tcpPair(t)
+	a, b := tcpPair(t)
 	c, err := p.WrapStream(a, streamEnv(39, streamWall))
 	if err != nil {
 		t.Fatal(err)
 	}
 	go c.Read(make([]byte, 1)) // starts the handshake; the peer never answers
-	time.Sleep(50 * time.Millisecond)
+	// The handshake holds the write lock before its sender writes, so the
+	// first byte reaching the peer means it's held.
+	b.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(b, make([]byte, 1)); err != nil {
+		t.Fatalf("the handshake never started: %v", err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- c.(interface{ CloseWrite() error }).CloseWrite() }()
 	select {
@@ -1145,13 +1151,17 @@ func TestStreamCloseWriteDuringHandshake(t *testing.T) {
 	c.Close()
 }
 
-// gatedWrites holds every write until gate is closed.
+// gatedWrites holds every write until gate is closed, and closes entered
+// when the first one arrives.
 type gatedWrites struct {
 	net.Conn
-	gate chan struct{}
+	gate    chan struct{}
+	entered chan struct{}
+	once    sync.Once
 }
 
 func (c *gatedWrites) Write(b []byte) (int, error) {
+	c.once.Do(func() { close(c.entered) })
 	<-c.gate
 	return c.Conn.Write(b)
 }
@@ -1164,12 +1174,23 @@ func TestStreamHandshakeWaitsForItsSender(t *testing.T) {
 	t.Cleanup(func() { a.Close(); b.Close() })
 	reply := make([]byte, 64+4095+16) // no terminator: the receive half fails
 	newPRNG([32]byte{40}).fill(reply)
-	go b.Write(reply)
+	replied := make(chan struct{})
+	go func() { b.Write(reply); close(replied) }()
 	go io.Copy(io.Discard, b)
-	gate := make(chan struct{})
-	c, _ := p.WrapStream(&gatedWrites{Conn: a, gate: gate}, streamEnv(41, streamWall))
+	gate, entered := make(chan struct{}), make(chan struct{})
+	c, _ := p.WrapStream(&gatedWrites{Conn: a, gate: gate, entered: entered}, streamEnv(41, streamWall))
 	done := make(chan error, 1)
 	go func() { _, err := c.Write([]byte("x")); done <- err }()
+	// The sender is held in its write, and the receive half has read the
+	// whole reply, so it is failing; only the join can still hold the
+	// handshake back.
+	for _, ch := range []chan struct{}{entered, replied} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the handshake didn't get that far")
+		}
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("returned with its send half still writing: %v", err)
