@@ -2782,10 +2782,12 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
      window when it starts. A process restart keeps everything written,
      since the writes are in the page cache. A host reboot can lose the
      last ones, so when the stored boot ID isn't the current one, or the
-     files can't be read, the server splices every opening until the window
-     accepted before the restart, the current epoch and the one after it,
-     has passed. An opening captured before the restart can't be served
-     again either way. Only key holders produce valid tags, so filling a bucket is a
+     files can't be read, the server splices every opening until no tag it
+     might have accepted before the restart can still check out. A tag is
+     accepted in its own epoch and the ones either side, so after a reboot
+     in epoch E, a tag for E + 1 stays valid through E + 2, and serving
+     resumes at the start of E + 3. An opening captured before the restart
+     can't be served again either way. Only key holders produce valid tags, so filling a bucket is a
      load question; `replay_per_epoch` is sized from the server's connection
      rate. The server then answers per §18.3, and the inner stream goes to
      the detour.
@@ -2866,7 +2868,7 @@ glamour or to a spec:
 | Deployment | Masquerade | Fits | Tells left |
 |---|---|---|---|
 | A node on the server | `transparent`, to a node in a local namespace | a long-lived server | the classify window |
-| A node per region, shared by servers that come and go | `transparent`, routed to the node over a tunnel (WireGuard or GRE) that doesn't rewrite source addresses | ephemeral servers on cheap-egress hosts, with one node synced once | the classify window, and the hop to the node, small within a region |
+| A node per region, shared by servers that come and go | `transparent`, routed to the node over a tunnel (WireGuard or GRE) that doesn't rewrite source addresses | ephemeral servers on cheap-egress hosts, with one node synced once | the classify window, the hop to the node, small within a region, and, for every server beyond the first a node fronts, its absence from gossip |
 | A public or remote node, or a pool of them | `dial` | tests, and passive DPI only | all three above |
 
 For the local node, the routing is:
@@ -2900,9 +2902,21 @@ mark, and the node would stop peering.
 For a regional node, the same rules apply with the tunnel in place of the
 veth: the server routes the marked connection to the node over the
 tunnel, and the node's host routes the replies, addressed to the prober,
-back through it rather than out to the internet. The node advertises every
-server that fronts it, with an `-externalip` for each (Core takes the
-option more than once), so each server's address appears in gossip. In
+back through it rather than out to the internet. Each server that fronts
+the node splices to a node-side address of its own: the node listens on
+one tunnel address per server (`-bind` on each), with return routing to
+match. A prober can open connections to two servers from the same address
+and port, and splices to one shared node address would then be the same
+4-tuple at the node, which can't hold both.
+
+Gossip is the regional node's limit. Core takes `-externalip` more than
+once, but they are candidates: it announces the one that scores best
+(`GetLocal`, which doesn't rotate ties), so other addresses of the same
+family never enter gossip. A node therefore stands in for one server
+fully; a second server it fronts serves the cover but never appears among
+reachable nodes, which a prober that checks a crawl can see. Give each
+server its own node where that matters, and count it among the regional
+row's tells (§18.6.1) where it doesn't. In
 every mode the node
 itself (Core 27.0 or later, so v2 is on by default; pruned is enough) is
 deployment, not glamour: its sync, its image, and where it runs.
