@@ -3005,12 +3005,13 @@ replaces the rest:
 - **Feature dimensions.** MAP-Elites keeps diversity on two axes: the
   success rate, and the mechanism family, which is the set of vocab entries
   the spec uses. The family axis keeps it from converging on one trick in
-  many spellings. OpenEvolve's dimensions are scalar metrics it scales into
-  bins by the range seen so far, so the family needs a fixed mapping from
-  the set to a number, which doesn't move as new families appear: for
-  example, the index of the set's most specific entry class, from a table
-  the fork keeps. Listing the entries a spec uses needs a new `Program`
-  method (G4a).
+  many spellings. OpenEvolve's dimensions are scalar metrics it scales
+  into bins against the range seen so far, so a new family can move the
+  existing ones between bins. The fork therefore maps each spec's set to a
+  category, the index of its most specific entry class from a table the
+  fork keeps, and bins that dimension by the category itself, with fixed
+  bounds from the table's size, never by the observed range. Listing the
+  entries a spec uses needs a new `Program` method (G4a).
 
 ### 19.3 The evaluation of one candidate
 
@@ -3042,7 +3043,11 @@ cascade isn't used: it gates each stage on the score, and when a later stage
 times out it keeps the earlier stage's score as the program's fitness, so a
 spec that passed loopback could rank as an elite without an in-country run.
 Here a candidate's fitness is zero unless stage 3 scored it, and the
-evaluation's timeout covers stage 3's runs, confirmation included.
+evaluation's timeout covers stage 3's runs, confirmation included. G4a's
+Docker-only search (§19.8) has no stage 3: it scores against OpenGFW in
+docker instead, as a separate, offline fitness in a separate archive, and
+nothing from that archive is deployed or seeds a live search without being
+scored live.
 1. **Compile.** `glamour check --max-level N` on the spec: it fails if the
    spec doesn't compile, or if its level is above the scenario's, since
    the target clients couldn't run it (§8.4; the flag is new, G4a). A
@@ -3119,14 +3124,22 @@ CircumVolve's remote mode does today. It owns three things:
   If either control goes the wrong way, the batch is void: its candidates
   get no score, and are queued again, rather than scored on noise.
 - **Onset.** §17.7 asks for a final exchange after the measured block
-  onset. The coordinator measures it from the failing control: the time
-  from the client's Initial to the first datagram the server's arrival log
-  lacks. It keeps a running value per vantage point. In Russia the block
+  onset. The coordinator measures it from the failing control, whose
+  client keeps a timestamped trace of every datagram it sends, each
+  numbered in its payload, while the server logs each arrival. The onset is
+  the time from the Initial to the first numbered datagram that was sent
+  but never arrived. A control whose handshake stalls stops sending on its
+  own, so after the Initial it sends probe datagrams on a fixed schedule,
+  every 250 ms for 10 s, so a drop is seen, not inferred from silence. The
+  coordinator keeps a running value per vantage point. In Russia the block
   starts at once (§4.7), so it is about zero there.
 
 The score is the success rate over the runs, with a byte mismatch counting
-as a failure. A small penalty for the spec's overhead (`MaxOverhead`) breaks
-ties toward cheaper specs.
+as a failure. A small penalty for overhead breaks ties toward cheaper specs.
+It is measured, not computed: the loopback stage counts the bytes the spec
+puts on the wire for its fixed transfer against the unshaped baseline's, so
+injected, duplicated and padded traffic counts. `MaxOverhead` covers only
+framing headers and tails, and would score every rule spec alike.
 
 ### 19.5 Vantage points and validation
 
