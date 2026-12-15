@@ -3126,13 +3126,17 @@ CircumVolve's remote mode does today. It owns three things:
 - **Onset.** §17.7 asks for a final exchange after the measured block
   onset. The coordinator measures it from the failing control, whose
   client keeps a timestamped trace of every datagram it sends, each
-  numbered in its payload, while the server logs each arrival. The onset is
-  the time from the Initial to the first numbered datagram that was sent
-  but never arrived. A control whose handshake stalls stops sending on its
-  own, so after the Initial it sends probe datagrams on a fixed schedule,
-  every 250 ms for 10 s, so a drop is seen, not inferred from silence. The
-  coordinator keeps a running value per vantage point. In Russia the block
-  starts at once (§4.7), so it is about zero there.
+  numbered in its payload, while the server logs each arrival. A control
+  whose handshake stalls stops sending on its own, so after the Initial it
+  sends probe datagrams on a fixed schedule, every 250 ms for 10 s, so a
+  drop is seen, not inferred from silence. The onset is when sustained loss
+  begins: the first sent datagram from which none of the rest arrived, not
+  the first one lost, since an isolated UDP loss before the block is common.
+  A control with no such point sets no onset. The late exchange is made at
+  the largest onset among the vantage point's recent controls plus a
+  margin, never before, so a fast candidate can't finish before the block
+  would start. In Russia the block starts at once (§4.7), so the onset is
+  about zero there and the margin alone sets the wait.
 
 The score is the success rate over the runs, with a byte mismatch counting
 as a failure. A small penalty for overhead breaks ties toward cheaper specs.
