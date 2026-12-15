@@ -1206,3 +1206,26 @@ func TestStreamHandshakeWaitsForItsSender(t *testing.T) {
 		t.Fatal("never returned")
 	}
 }
+
+// A handshake past its deadline fails with an error callers recognize as a
+// timeout, as they would any deadline on the connection, and that still
+// wraps ErrStreamHandshake and the deadline.
+func TestStreamHandshakeTimeoutError(t *testing.T) {
+	p := streamProg(t, nil)
+	c, _ := p.WrapStream(fakeServer(t, nil), streamEnv(42, streamWall))
+	c.SetDeadline(time.Now().Add(50 * time.Millisecond))
+	_, err := c.Read(make([]byte, 1))
+	if !errors.Is(err, ErrStreamHandshake) || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("handshake: %v", err)
+	}
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() || !os.IsTimeout(err) {
+		t.Errorf("not a timeout to callers: %T %v", err, err)
+	}
+	// A failure that isn't a timeout says so.
+	c, _ = p.WrapStream(&failingWrites{Conn: fakeServer(t, make([]byte, 64))}, streamEnv(43, streamWall))
+	_, err = c.Write([]byte("x"))
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Errorf("a write failure reported as a timeout: %v", err)
+	}
+}

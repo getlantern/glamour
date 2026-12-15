@@ -237,12 +237,33 @@ func (s *streamConn) handshake() error {
 	}
 	<-sent
 	if s.hsFail != nil {
-		s.hsErr = fmt.Errorf("%w: %w", ErrStreamHandshake, s.hsFail)
+		s.hsErr = &streamHandshakeError{s.hsFail}
 		return s.hsErr
 	}
 	s.hsDone.Store(true)
 	return nil
 }
+
+// streamHandshakeError is a failed handshake's error. It wraps both
+// ErrStreamHandshake and the cause, and is a net.Error that reports a
+// timeout when the cause is one, so callers that check Timeout or
+// os.IsTimeout see a handshake past its deadline as they would any other
+// deadline on the connection.
+type streamHandshakeError struct{ cause error }
+
+func (e *streamHandshakeError) Error() string {
+	return ErrStreamHandshake.Error() + ": " + e.cause.Error()
+}
+
+func (e *streamHandshakeError) Unwrap() []error { return []error{ErrStreamHandshake, e.cause} }
+
+func (e *streamHandshakeError) Timeout() bool {
+	var ne net.Error
+	return errors.As(e.cause, &ne) && ne.Timeout()
+}
+
+// Temporary is false: a failed handshake has closed the connection.
+func (e *streamHandshakeError) Temporary() bool { return false }
 
 // failHandshake records the handshake's first failure, closes the
 // connection, so the other half's I/O ends, and wakes it.
