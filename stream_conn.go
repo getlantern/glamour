@@ -743,17 +743,18 @@ func (s *streamConn) failWrite(err error) error {
 // halfCloseFramed is a streamConn over a connection that can half-close.
 type halfCloseFramed struct{ *streamConn }
 
-// CloseWrite half-closes the connection. It waits for a handshake or a
-// Write under way, so records go out whole. Before the handshake has run
-// it does nothing and returns an error, as crypto/tls does, since the
-// handshake needs to write. A Write that starts after it fails with
-// net.ErrClosed.
+// CloseWrite half-closes the connection. It waits for a Write under way,
+// so records go out whole. Until the handshake has completed it does
+// nothing and returns an error at once, as crypto/tls does: the handshake
+// needs to write, and one under way can wait on a silent peer, so waiting
+// for it would block a caller that means to fall back to Close. A Write
+// that starts after it fails with net.ErrClosed.
 func (s halfCloseFramed) CloseWrite() error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	if !s.hsDone.Load() {
 		return errStreamEarlyCloseWrite
 	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
 	if s.werr != nil {
 		return s.werr
 	}

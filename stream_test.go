@@ -893,11 +893,13 @@ func TestStreamHandshakeCallerDeadlines(t *testing.T) {
 		c.SetDeadline(time.Now().Add(100 * time.Millisecond))
 		within(t, op.name+" blocked reading", os.ErrDeadlineExceeded, op.f(c))
 
-		// A server that never reads: the handshake blocks writing.
+		// A server that never reads or writes: the handshake blocks
+		// writing. Only a write deadline is set, so only its forwarding can
+		// end the handshake: the receive half has no deadline of its own.
 		a, b := net.Pipe()
 		t.Cleanup(func() { a.Close(); b.Close() })
 		c, _ = p.WrapStream(a, streamEnv(27, streamWall))
-		c.SetDeadline(time.Now().Add(100 * time.Millisecond))
+		c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
 		within(t, op.name+" blocked writing", os.ErrDeadlineExceeded, op.f(c))
 
 		// A deadline set before wrapping holds.
@@ -1116,5 +1118,70 @@ func TestStreamWriteBatches(t *testing.T) {
 	}
 	if len(cw.writes) < 20000*21/streamWriteBatch {
 		t.Fatalf("%d writes", len(cw.writes))
+	}
+}
+
+// CloseWrite during a handshake that waits on a silent peer returns at once,
+// so a caller can fall back to Close, rather than waiting behind it.
+func TestStreamCloseWriteDuringHandshake(t *testing.T) {
+	p := streamProg(t, nil)
+	a, _ := tcpPair(t)
+	c, err := p.WrapStream(a, streamEnv(39, streamWall))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go c.Read(make([]byte, 1)) // starts the handshake; the peer never answers
+	time.Sleep(50 * time.Millisecond)
+	done := make(chan error, 1)
+	go func() { done <- c.(interface{ CloseWrite() error }).CloseWrite() }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errStreamEarlyCloseWrite) {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseWrite waited behind the handshake")
+	}
+	c.Close()
+}
+
+// gatedWrites holds every write until gate is closed.
+type gatedWrites struct {
+	net.Conn
+	gate chan struct{}
+}
+
+func (c *gatedWrites) Write(b []byte) (int, error) {
+	<-c.gate
+	return c.Conn.Write(b)
+}
+
+// A failed handshake returns only once its send half has stopped, so no
+// handshake write outlives the error the caller sees.
+func TestStreamHandshakeWaitsForItsSender(t *testing.T) {
+	p := streamProg(t, nil)
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	reply := make([]byte, 64+4095+16) // no terminator: the receive half fails
+	newPRNG([32]byte{40}).fill(reply)
+	go b.Write(reply)
+	go io.Copy(io.Discard, b)
+	gate := make(chan struct{})
+	c, _ := p.WrapStream(&gatedWrites{Conn: a, gate: gate}, streamEnv(41, streamWall))
+	done := make(chan error, 1)
+	go func() { _, err := c.Write([]byte("x")); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("returned with its send half still writing: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case err := <-done:
+		if !errors.Is(err, errStreamNoTerminator) {
+			t.Fatalf("handshake: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("never returned")
 	}
 }
