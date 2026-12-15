@@ -37,9 +37,12 @@ type Spec struct {
 	Defs   map[string]DefSpec `json:"defs,omitempty"`
 	Limits *LimitsSpec        `json:"limits,omitempty"`
 	// Transport carries the hysteria2 and QUIC knobs (§3.3).
-	Transport *TransportSpec  `json:"transport,omitempty"`
-	Expect    *ExpectSpec     `json:"expect,omitempty"`
-	Test      json.RawMessage `json:"test,omitempty"`
+	Transport *TransportSpec `json:"transport,omitempty"`
+	// Stream describes a TCP stream's whole wire image: opening flights,
+	// record framing and a scripted opening (§18).
+	Stream *StreamSpec     `json:"stream,omitempty"`
+	Expect *ExpectSpec     `json:"expect,omitempty"`
+	Test   json.RawMessage `json:"test,omitempty"`
 }
 
 // KeySpec says how the engine derives its keys from the shared secret.
@@ -563,6 +566,91 @@ type LimitsSpec struct {
 	MaxGapMS               *int `json:"max_gap_ms,omitempty"`
 	MinPeriodicMS          *int `json:"min_periodic_ms,omitempty"`
 	MaxFragments           *int `json:"max_fragments,omitempty"`
+}
+
+// StreamSpec is the stream section (§18.4).
+type StreamSpec struct {
+	Flights  []FlightSpec    `json:"flights"`
+	Opening  []OpeningSpec   `json:"opening,omitempty"`
+	Keys     *StreamKeysSpec `json:"keys"`
+	Records  *RecordsSpec    `json:"records"`
+	Classify *ClassifySpec   `json:"classify"`
+}
+
+// FlightSpec is one side's flight of the handshake. After names the field
+// of the peer's flights this one waits for; the first flight has none.
+type FlightSpec struct {
+	By     string            `json:"by"`
+	After  string            `json:"after,omitempty"`
+	Fields []StreamFieldSpec `json:"fields"`
+}
+
+// StreamFieldSpec is one field of a flight: random, tag, terminator or
+// record.
+type StreamFieldSpec struct {
+	Name string `json:"name,omitempty"`
+	Kind string `json:"kind"`
+	// Bytes is the field's width: fixed, or a distribution for a random
+	// field the receiver delimits with until.
+	Bytes *Dist `json:"bytes,omitempty"`
+	// PRF and Over are a tag's: hmac-sha256, over the named fields of its
+	// own side and epoch.
+	PRF  string   `json:"prf,omitempty"`
+	Over []string `json:"over,omitempty"`
+	// Until is "terminator": the receiver finds the field's end by
+	// scanning for its side's terminator.
+	Until string `json:"until,omitempty"`
+	// Empty marks a record with no contents, the only kind a flight holds.
+	Empty bool `json:"empty,omitempty"`
+}
+
+// OpeningSpec is one entry of the scripted opening: records of these
+// content sizes, with random contents, sent before any inner bytes.
+// WaitsFor names the side whose previous entry must arrive first.
+type OpeningSpec struct {
+	By       string `json:"by"`
+	WaitsFor string `json:"waits_for,omitempty"`
+	Records  []int  `json:"records"`
+}
+
+// StreamKeysSpec derives the session keys: HKDF over the spec's key, with
+// the named fields as salt, in order.
+type StreamKeysSpec struct {
+	KDF  string   `json:"kdf"`
+	Salt []string `json:"salt"`
+	Info string   `json:"info,omitempty"`
+}
+
+// RecordsSpec is the record framing: an enciphered length, a header byte,
+// and an AEAD over the header and contents.
+type RecordsSpec struct {
+	Length      RecordLengthSpec `json:"length"`
+	Header      RecordHeaderSpec `json:"header"`
+	AEAD        string           `json:"aead"`
+	MaxContents int              `json:"max_contents"`
+}
+
+// RecordLengthSpec is a record's length field.
+type RecordLengthSpec struct {
+	Bytes  int    `json:"bytes"`
+	LE     bool   `json:"le,omitempty"`
+	Cipher string `json:"cipher"`
+}
+
+// RecordHeaderSpec is a record's header. DecoyBit is the bit that marks a
+// decoy, which the receiver drops.
+type RecordHeaderSpec struct {
+	Bytes    int  `json:"bytes"`
+	DecoyBit *int `json:"decoy_bit,omitempty"`
+}
+
+// ClassifySpec holds the server's deadlines, the tag's epoch length, and
+// the replay cache's size per epoch (§18.6).
+type ClassifySpec struct {
+	AcceptMS       int `json:"accept_ms"`
+	DeadlineMS     int `json:"deadline_ms"`
+	EpochS         int `json:"epoch_s"`
+	ReplayPerEpoch int `json:"replay_per_epoch"`
 }
 
 // ExpectSpec holds assertions the compiler checks.

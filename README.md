@@ -131,6 +131,7 @@ A client advertises `glamour_v1.N` (`glamour.Capability`, for this build's
 | 7 | The same in the outermost framing header, which the server parses |
 | 8 | `dns.query` rules (below) |
 | 9 | `tls.client_hello` rules (below) |
+| 10 | The `stream` section: a TCP stream's whole wire image, framed by `WrapStream` (below) |
 
 ### Built-in specs
 
@@ -273,6 +274,49 @@ Past the write deadline it sends nothing and returns
 `os.ErrDeadlineExceeded`, keeping a held flight for a retry. `Close` does
 no I/O, so a first flight still held is dropped.
 Content edits to the hello (G3c2) come later.
+
+## Framing a stream
+
+A spec's `stream` section (§18, `glamour_v1.10`) describes a TCP stream's
+whole wire image, so a cover with no transport of its own to shape, such
+as a BIP324 lookalike, can be built from a spec. With one, `prog.WrapStream`
+frames everything the client writes, and the spec is `engine` class: the
+server must run glamour. It can't also have `rules`, `prelude`, `framing`,
+`initial` or `transport`, and it needs a top-level `key`.
+
+- `flights` are each side's opening flights. A side sends its opening bytes
+  (a fixed `random` field, its half of the salt), then its garbage: fixed
+  fields and at most one `random` field of variable width marked `until:
+  "terminator"`, at most 4095 bytes in all. Then its 16-byte `terminator`,
+  then `record`s with `empty: true`. The client's first flight carries a
+  `tag`, 16–32 bytes of HMAC-SHA256 `over` its opening bytes and `epoch`
+  (Unix seconds over `classify.epoch_s`). Each later flight names, in
+  `after`, the peer's field it waits for, and the server's first waits for
+  the tag.
+- `keys` salts HKDF-SHA256 over the spec's key with both sides' opening
+  bytes, in the order named, and expands `info` into a length key, an AEAD
+  key and a terminator per side. The tag's key is HKDF over the spec's key,
+  unsalted, with `info` + `/tag`.
+- `records`: an enciphered length (2 or 3 bytes, ChaCha20), a header byte
+  whose `decoy_bit` marks a decoy the receiver drops, and ChaCha20-Poly1305
+  over the header and contents. Each direction's record counter, as a
+  12-byte little-endian integer, is the nonce of both ciphers; a direction
+  that reaches 2^32 records closes. A side's first record authenticates its
+  garbage, tag included.
+- `opening`: records of the given content sizes, with random contents,
+  that each side sends before any inner bytes; `waits_for` names the side
+  whose previous entry must arrive first. The client's last ones go out
+  with its first `Write`.
+- `classify` holds the server's deadlines and replay cache size, and the
+  tag's epoch.
+
+The receiver scans for the peer's terminator and gives up when 4095 bytes
+of garbage and 16 more pass without one, as Bitcoin Core does. A failed
+handshake, or one past its deadline (20 s, or the caller's if sooner),
+closes the connection and returns an error wrapping
+`glamour.ErrStreamHandshake`, and the caller redials with a fresh opening.
+`CloseWrite`, where the connection has one, fails before the handshake.
+The server side (G5b) and the `bip324-like` builtin (G5c) come later.
 
 ## CLI
 

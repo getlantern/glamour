@@ -190,7 +190,9 @@ type Program struct {
 	dnsRules []*rule
 	// tlsRules are the rules on tls.client_hello, which WrapStream runs
 	// (§17.6).
-	tlsRules       []*rule
+	tlsRules []*rule
+	// stream is the stream section, which WrapStream frames (§18).
+	stream         *streamCfg
 	engineRules    bool // a quic.initial rule may fake an ACK, add a decoy or tamper
 	initRuleGrowth int
 
@@ -440,11 +442,16 @@ func (p *Program) compile(s *Spec) error {
 	if err := p.checkInitialRules(); err != nil {
 		return err
 	}
+	if s.Stream != nil {
+		if err := p.compileStream(s, nextID); err != nil {
+			return err
+		}
+	}
 	if nfields > capFields {
 		return fmt.Errorf("%d fields, over the cap of %d", nfields, capFields)
 	}
 	if p.needsKey && s.Key == nil {
-		return errors.New("spec uses keyed ops (a cipher, tag, tagged template or decoy below offset 8192) but declares no key")
+		return errors.New("spec uses keyed ops (a cipher, tag, tagged template, decoy below offset 8192 or stream) but declares no key")
 	}
 	if !p.needsKey && s.Key != nil {
 		p.warnings = append(p.warnings, "key is declared but no op uses it")
@@ -1617,6 +1624,9 @@ func (p *Program) normalizes() bool {
 
 func (p *Program) classify() {
 	switch {
+	case p.stream != nil:
+		// Only a glamour server reads the stream's framing.
+		p.class = Engine
 	case p.normalizes():
 		// A stock server closes the connection on these Initials.
 		p.class = Engine
