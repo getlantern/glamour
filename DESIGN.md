@@ -2518,7 +2518,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
 | G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. G3c1: the `tls.client_hello` unit's wire layer, on `prog.WrapStream`: records split and TCP writes segmented, at named positions, with delays (`glamour_v1.9`); G3c2: content edits to a harvested hello. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
-| G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7 |
+| G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7. Designed in §19: G4a, the fork emitting specs and a loopback search; G4b, the `glamour-eval` harness and coordinator at one China vantage point; G4c, Russia and DNS; G4d, the path from a result to a track |
 | G5 | Stream framing and stream masquerade (§18): a spec describes a TCP stream's whole wire image (opening flights, record framing, decoys) and the server splices unauthenticated connections to a real service. Its forcing function is a BIP324 lookalike. G5a: the stream section and its client codec on `prog.WrapStream`; G5b: the server codec, classification and the pluggable masquerade with its `dial` and `transparent` splices, and lantern-box's `glamour` inbound; G5c: the `bip324-like` builtin, checked against Bitcoin Core's own sizes and timing |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
@@ -2944,3 +2944,215 @@ apply.
   rules, which a containerized lantern-box inbound gets only with host
   networking or a privileged sidecar that sets them up. Where it can't,
   `dial` is the only option, with its stated tells.
+
+## 19. The CircumVolve evaluator (G4)
+
+### 19.1 Goal and scope
+
+G4 connects CircumVolve (Zohaib et al., CCS 2026, §4.8) to glamour, so
+that it searches for specs, not programs, against live censors. Every
+strategy it reports must be one we can deploy as a track: it compiles,
+completes a real handshake through the real stack, and carries data past the
+point where the censor acts (§17.7).
+
+The first scope is the one glamour covers best:
+- **Protocols:** QUIC on `hysteria2x` tracks, with everything §3 and §17.2
+  give it (rules, engine actions, framing, transport knobs). DNS follows,
+  scored by whether the right answer arrives. TLS over TCP waits for G3c2:
+  G3c1's record and write cuts are too narrow a space to search on their own.
+- **Censors:** China and Russia first, where §4.7's measurements say per-flow
+  QUIC inspection is what blocks us. Iran comes later and with low
+  expectations: during its shutdowns it throttles UDP and whitelists
+  protocols, and no shaping gets past a whitelist.
+
+G4 doesn't address IP and domain enumeration, active probing or
+classifiers over a whole session's shape. A spec that evades per-flow DPI
+still runs to a server the censor can find by other means. G5 (§18), and
+the bandit's rotation, address those.
+
+### 19.2 What changes in CircumVolve
+
+CircumVolve is OpenEvolve: a MAP-Elites archive over islands, with an LLM
+proposing diffs to the code between `EVOLVE-BLOCK` markers, and an
+evaluator returning metrics and artifacts. Its QUIC scenario evolves a
+Python program that prints one Initial as hex. The evaluator sends it once
+over `nc` and scores whether the server replied. Our fork
+(`getlantern/circumvolve`) keeps the loop and replaces the rest:
+
+- **The candidate is a spec.** The evolved file is a glamour spec in JSON,
+  with the markers around its `rules` (and around `framing` and
+  `transport`, in the scenarios that search them). A diff to a spec is
+  small and readable, which suits OpenEvolve's diff mode.
+- **The prompt is generated.** It carries `glamour vocab --level N`, the
+  JSON Schema of every unit, action, position and bound the target clients
+  can run, in place of the hand-written fuzzing hints. It also carries the
+  censor model for the scenario's country (§4.7's table), and the seeds'
+  results. Because the schema comes from the build, CircumVolve can only
+  propose what a client of that level compiles, and the vocabulary grows
+  without prompt edits.
+- **Seeds.** The builtins (`glamour list`), each of §4.8's strategies
+  written as rules (G2's `insert` and `tamper` actions express them), and
+  an empty spec as the unshaped baseline.
+- **Feature dimensions.** MAP-Elites keeps diversity on two axes: the
+  success rate, and the mechanism family, which is the set of vocab entries
+  the spec uses, from its compiled program. The family axis keeps it from
+  converging on one trick in many spellings.
+
+### 19.3 The evaluation of one candidate
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CV as CircumVolve<br/>evaluator.py
+    participant GC as glamour check
+    participant LB as loopback<br/>docker
+    participant CO as coordinator
+    participant AG as in-country agent<br/>glamour-eval client
+    participant SV as test server<br/>glamour-eval server
+
+    CV->>GC: compile the spec
+    GC-->>CV: class, level, overhead or the compile error
+    Note over CV: canonical hash, a cached result is reused
+    CV->>LB: stage 1, a full transfer with no censor
+    LB-->>CV: works through the real stack and normalizer?
+    CV->>CO: stage 2, the spec and the scenario
+    CO->>AG: run k times, each on a fresh server port
+    AG->>SV: handshake, 50 to 100 KB, then a late exchange
+    SV-->>AG: bytes echoed, checked byte for byte
+    AG-->>CO: per run, the stage reached and the timings
+    CO-->>CV: success rate, artifacts, or void if a control failed
+```
+
+The stages are OpenEvolve's cascade, each cheaper than the next:
+1. **Compile.** `glamour check` on the spec. A compile error is returned
+   as the candidate's artifact, so the model sees why, and scores zero.
+   The canonical hash (`glamour hash`) names the candidate, and a spec
+   already scored isn't run again.
+2. **Loopback.** A client and a server in docker with no censor: the full
+   handshake and transfer through `hysteria2x` and the glamour inbound,
+   normalizer included. It rejects the many specs that compile but break
+   the connection, as engine operations can (§3.4), without spending an
+   in-country run. CircumVolve's own docker censor (OpenGFW) can join this
+   stage as a cheap pre-filter, but its verdict is only a hint.
+3. **In country.** The agent at the scenario's vantage point runs the spec
+   k times (§19.4). Specs that reach a success rate of at least one half
+   are run k more times, and at a second vantage point in the same
+   country, before the archive counts them as elites.
+
+### 19.4 The harness
+
+The harness lives in lantern-box as `cmd/glamour-eval`. §17.7 requires
+the stack a Lantern client runs, which is lantern-box's, and glamour stays
+free of lantern-box (§17.4). It has two roles:
+
+- **`glamour-eval server`**, outside the country. It runs the `hysteria2x`
+  inbound with glamour and its normalizer on a pool of ports, and an echo
+  service behind it. The server's TLS certificate names a domain the
+  country's censor blocks, which the client sends as its SNI, so the
+  unshaped connection is blocked.
+- **`glamour-eval client`**, on the in-country VPS. It takes a job (a spec
+  and a list of server ports), and for each run it dials through the
+  `hysteria2x` outbound with the spec, sends 50 to 100 random KB, reads
+  them back, waits past the country's block onset, and makes one last
+  exchange. It reports the stage each run reached (dial, handshake,
+  transfer, late exchange), the bytes moved and the timings. With a flag,
+  it also captures the run's first packets for the artifact.
+
+The coordinator runs beside CircumVolve and drives the agents over SSH, as
+CircumVolve's remote mode does today. It owns three things:
+
+- **Ports.** A detected run leaves a residual block (§4.7): 180 s on the
+  server port in China, and 420 s on the 4-tuple in Russia, refreshed by
+  every packet. The coordinator keeps a cooldown table per vantage point,
+  server address and port, and gives each run a port no run touched within
+  the window. Russia's block is per 4-tuple, so a new source port suffices
+  there. China's is per destination port, so the pool sets throughput:
+  with 200 server ports, one run every second or so.
+- **Controls.** Censorship changes by the hour, and a run means nothing
+  without them. Every batch runs two controls with its candidates:
+  - the empty spec, which must fail, proving the censor is active on this
+    path now;
+  - a known-good spec (QUIC v2 or a framing builtin), which must pass,
+    proving the path and server work.
+
+  If either control goes the wrong way, the batch is void: its candidates
+  get no score, and are queued again, rather than scored on noise.
+- **Onset.** §17.7 asks for a final exchange after the measured block
+  onset. The coordinator measures it from the failing control, the time
+  from its Initial to its first dropped packet, and keeps a running value
+  per vantage point.
+
+The score is the success rate over the runs, with a byte mismatch counting
+as a failure. A small penalty for the spec's overhead (`MaxOverhead`) breaks
+ties toward cheaper specs.
+
+### 19.5 Vantage points and validation
+
+Datacenter VPSes are where the search runs, not where it ends. A
+datacenter's path to the border isn't a home's or a phone's. Russia's TSPU
+behaves differently per ISP (Xue and Ensafi, IMC 2024), and China varies by
+province (the Fujian reports).
+
+| Tier | Where | What it proves |
+|---|---|---|
+| Search | One in-country VPS per country, plus a second for confirmation (§19.3) | The spec evades the censor on a datacenter path |
+| Validation | Residential proxies (oxylabs, packetstream) for TCP specs. Most residential proxies can't carry UDP, so QUIC specs skip this tier | The spec evades it on consumer paths |
+| Canary | A track lantern-cloud assigns to a small share of clients that advertise the spec's level (§8.4), measured by the bandit | It works for users, across their ISPs |
+
+A spec reaches users only through the canary tier, and through the review
+of §19.6.
+
+### 19.6 From a result to a track
+
+The run ends with the elites, each with its evidence: the runs, vantage
+points, dates, controls and timings. Before one becomes a track:
+- **Review.** A person reads the spec. A search optimizes for evasion
+  today, and can do it with a fixed, unusual pattern a censor can match
+  tomorrow. A rule that always produces the same bytes is turned into a
+  distribution (§17.4 item 3) and evaluated again.
+- **Track.** lantern-cloud creates the track with the spec, gated on the
+  client's level and on the server image (§8.3, §17.4 item 7), and seeds the
+  bandit's per-country prior with the result.
+- **Regression.** The coordinator runs every deployed spec again weekly,
+  with the controls, and reports the ones that stopped passing before the
+  bandit sees users fail.
+
+### 19.7 Safety and cost
+
+- **Traffic.** Every connection goes to our own test servers. The blocked
+  domain appears only in the ClientHello, as the trigger; no blocked
+  content is fetched. Test servers are on addresses and providers apart
+  from production, so a server the censor learns about costs nothing.
+- **VPSes in the censored countries** carry account and legal exposure.
+  They're rented from providers that accept them, under the company's
+  accounts, and used only by the agent.
+- **Cost.** About two to three VPSes per country and two to three test
+  servers, roughly $20 to $50 a month each. CircumVolve reports about $10
+  of model calls per 100 iterations with GPT-5.1. Our runs are slower than
+  its single Initial, because each needs a handshake, a transfer and the
+  onset wait, about 15 to 30 seconds, so a 300-iteration search with k = 3
+  and parallel runs takes hours, not minutes. Provisioning waits for
+  approval of the cost.
+
+### 19.8 Phasing
+
+| Phase | Work |
+|---|---|
+| G4a | The fork emits specs: the spec-as-candidate scenario, the generated prompt from `glamour vocab`, the compile stage and the loopback stage. A search runs end to end against OpenGFW in docker, with no VPS |
+| G4b | `glamour-eval` client and server in lantern-box, and the coordinator with ports, controls and onset. One China vantage point |
+| G4c | Russia, at two ISPs, then the confirmation vantage points; the DNS scenario on `DNSClient` (§17.7: scored by the right answer) |
+| G4d | The path to a track: the evidence export, review, canary tracks through lantern-cloud, and the weekly regression |
+| Later | Iran; TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
+
+### 19.9 Open questions
+
+- **Which model.** CircumVolve used GPT-5.1. The prompt is generated from
+  the schema, so the fork can run any model OpenEvolve supports. We should
+  compare two models on the same seeds before committing to one.
+- **Where the coordinator runs.** On a host outside the censored
+  countries, with the agents' SSH keys. It may outgrow CircumVolve's
+  per-candidate SSH and need a small job service on each agent.
+- **The blocked SNI.** The trigger has to be on the censor's list for the
+  protocol tested (the GFW's QUIC list is about 60% of its DNS list,
+  §4.7), and stay on it. The coordinator's failing control catches a domain
+  that drops off.
