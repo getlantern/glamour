@@ -34,9 +34,11 @@ func (p *Program) HasTLSRules() bool { return len(p.tlsRules) > 0 }
 // With a stream section, it frames the whole stream instead, as the client
 // (§18): the first Read or Write sends the opening flights and runs the
 // scripted opening, and from then on each Write's bytes go out as records.
-// A handshake that fails closes c and returns an error wrapping
-// ErrStreamHandshake; the caller redials. The stream needs Env.Key. Its
-// CloseWrite, there when c has one, fails before the handshake.
+// As with crypto/tls, the caller bounds the handshake with deadlines, which
+// pass through to c. A handshake that fails, past a deadline or
+// otherwise, closes c and returns an error wrapping ErrStreamHandshake;
+// the caller redials. The stream needs Env.Key. Its CloseWrite, there
+// when c has one, fails before the handshake.
 func (p *Program) WrapStream(c net.Conn, env Env) (net.Conn, error) {
 	if p.stream != nil {
 		return p.wrapStreamFramed(c, env)

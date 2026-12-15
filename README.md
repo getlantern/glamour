@@ -305,17 +305,20 @@ server must run glamour. It can't also have `rules`, `prelude`, `framing`,
   garbage, tag included.
 - `opening`: records of the given content sizes, with random contents,
   that each side sends before any inner bytes; `waits_for` names the side
-  whose previous entry must arrive first. The client's last ones go out
-  with its first `Write`.
+  whose previous entry must arrive first.
 - `classify` holds the server's deadlines and replay cache size, and the
   tag's epoch.
 
 The receiver scans for the peer's terminator and gives up when 4095 bytes
-of garbage and 16 more pass without one, as Bitcoin Core does. A failed
-handshake, or one past its deadline (20 s, or the caller's if sooner),
-closes the connection and returns an error wrapping
-`glamour.ErrStreamHandshake`, and the caller redials with a fresh opening.
-`CloseWrite`, where the connection has one, fails before the handshake.
+of garbage and 16 more pass without one, as Bitcoin Core does. The first
+`Read` or `Write` runs the handshake, sending and receiving at once, and
+others wait for it; inner bytes go out only after it, in writes of their
+own. As with crypto/tls, the caller bounds the handshake by setting
+deadlines on the connection, which the wrapper passes through. A failed
+handshake, including one past a deadline, closes the connection and
+returns an error wrapping `glamour.ErrStreamHandshake`, and the caller
+redials with a fresh opening. `CloseWrite`, where the connection has one,
+fails before the handshake.
 The server side (G5b) and the `bip324-like` builtin (G5c) come later.
 
 ## CLI

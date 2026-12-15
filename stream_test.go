@@ -340,8 +340,8 @@ func TestStreamGolden(t *testing.T) {
 	<-done
 
 	w := cw.writes
-	if len(w) != 3 {
-		t.Fatalf("client writes %d, want 3", len(w))
+	if len(w) != 4 {
+		t.Fatalf("client writes %d, want 4", len(w))
 	}
 	// 1: 64 opening bytes, then garbage of [t, 4095], its first 32 the tag.
 	if g := len(w[0]) - 64; g < 32 || g > 4095 {
@@ -395,9 +395,9 @@ func TestStreamGolden(t *testing.T) {
 		}
 		off += n
 	}
-	// 6: the client's last three, 13 bytes each, and the inner bytes after
-	// them in the same write.
-	if len(w[2]) != 3*33+(3+1+5+16) {
+	// 6: the client's last three, 13 bytes each; the inner bytes follow
+	// in a write of their own, once the handshake is done.
+	if len(w[2]) != 3*33 || len(w[3]) != 3+1+5+16 {
 		t.Fatalf("client third write %d bytes", len(w[2]))
 	}
 	off = 0
@@ -408,7 +408,7 @@ func TestStreamGolden(t *testing.T) {
 		}
 		off += n
 	}
-	if _, body, _ := ref.open(t, sideClient, 5, w[2][off:], nil); string(body) != "hello" {
+	if _, body, _ := ref.open(t, sideClient, 5, w[3], nil); string(body) != "hello" {
 		t.Fatalf("inner bytes %q", body)
 	}
 }
@@ -705,23 +705,11 @@ func TestStreamOpeningMismatch(t *testing.T) {
 	<-done
 }
 
-func TestStreamDeadlines(t *testing.T) {
+// TestStreamResume checks a record cut by the caller's read deadline
+// resumes.
+func TestStreamResume(t *testing.T) {
 	p := streamProg(t, nil)
-	// The handshake's own deadline, with none set by the caller.
-	defer func(d time.Duration) { streamHandshakeTimeout = d }(streamHandshakeTimeout)
-	streamHandshakeTimeout = 100 * time.Millisecond
-	c, err := p.WrapStream(fakeServer(t, nil), streamEnv(16, streamWall))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Write([]byte("x")); !errors.Is(err, ErrStreamHandshake) || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("silent server: %v", err)
-	}
-
-	// Once the handshake is done, its deadline no longer applies, and a
-	// record cut by the caller's deadline resumes.
 	c, s, raw := handshaken(t, p)
-	time.Sleep(150 * time.Millisecond)
 	s.wmu.Lock()
 	out, _ := s.out.seal(nil, 0, []byte("late"), s.c)
 	s.wmu.Unlock()
@@ -855,97 +843,195 @@ func TestStreamFixedTerminator(t *testing.T) {
 // noOpening is bip324Spec with no scripted opening.
 func noOpening(s *Spec) { s.Stream.Opening = nil }
 
-// TestStreamHandshakeEnds checks the handshake isn't done, nor its
-// deadline gone, until the peer's flights have all arrived and the last
-// of its own has gone out.
+// TestStreamHandshakeEnds checks the handshake isn't done until the
+// peer's flights have all arrived, even with no opening to wait for.
 func TestStreamHandshakeEnds(t *testing.T) {
-	defer func(d time.Duration) { streamHandshakeTimeout = d }(streamHandshakeTimeout)
-	streamHandshakeTimeout = 200 * time.Millisecond
 	p := streamProg(t, noOpening)
 	// The server sends its opening bytes, then stalls.
-	reply := make([]byte, 64)
-	c, err := p.WrapStream(fakeServer(t, reply), streamEnv(23, streamWall))
+	c, err := p.WrapStream(fakeServer(t, make([]byte, 64)), streamEnv(23, streamWall))
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.SetDeadline(time.Now().Add(200 * time.Millisecond))
 	if _, err := c.Write([]byte("x")); !errors.Is(err, ErrStreamHandshake) || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("stalled before its terminator: %v", err)
 	}
+}
 
-	// The server finishes, then never reads: the client's last flight,
-	// sent with its first bytes, blocks within the handshake's deadline.
-	p = streamProg(t, nil)
-	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
-	c, err = p.WrapStream(a, streamEnv(24, streamWall))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := p.newStreamConn(b, streamEnv(25, streamWall), sideServer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	go s.handshake(false, nil)
+// within fails the test unless f returns want within 3 s.
+func within(t *testing.T, name string, want error, f func() error) {
+	t.Helper()
 	errc := make(chan error, 1)
-	// Past what the server's handshake reads, so the write blocks.
-	go func() { _, err := c.Write(make([]byte, 1<<20)); errc <- err }()
+	go func() { errc <- f() }()
 	select {
 	case err := <-errc:
-		if !errors.Is(err, ErrStreamHandshake) || !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("unread last flight: %v", err)
+		if !errors.Is(err, want) || !errors.Is(err, ErrStreamHandshake) {
+			t.Fatalf("%s: %v, want %v", name, err, want)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("the last flight escaped the handshake's deadline")
+		t.Fatalf("%s: still blocked", name)
 	}
 }
 
-// TestStreamHandshakeCallerDeadlines checks the caller's deadlines bound
-// the handshake, whichever kind of I/O it is doing, and survive it.
+// TestStreamHandshakeCallerDeadlines checks deadlines set on the
+// connection bound the handshake, blocked reading or writing, whether a
+// Read or a Write started it, and set before wrapping or after.
 func TestStreamHandshakeCallerDeadlines(t *testing.T) {
 	p := streamProg(t, nil)
-	quick := func(name string, f func() error, want error) {
-		t.Helper()
-		start := time.Now()
-		if err := f(); !errors.Is(err, want) {
-			t.Fatalf("%s: %v, want %v", name, err, want)
-		}
-		if d := time.Since(start); d > 2*time.Second {
-			t.Fatalf("%s took %v", name, d)
-		}
+	write := func(c net.Conn) func() error {
+		return func() error { _, err := c.Write([]byte("x")); return err }
 	}
-	// A Write's deadline bounds the handshake's reads of a silent server.
-	c, _ := p.WrapStream(fakeServer(t, nil), streamEnv(26, streamWall))
-	c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	quick("write deadline", func() error { _, err := c.Write([]byte("x")); return err }, os.ErrDeadlineExceeded)
+	read := func(c net.Conn) func() error {
+		return func() error { _, err := c.Read(make([]byte, 1)); return err }
+	}
+	for _, op := range []struct {
+		name string
+		f    func(net.Conn) func() error
+	}{{"write", write}, {"read", read}} {
+		// A silent server: the handshake blocks reading.
+		c, _ := p.WrapStream(fakeServer(t, nil), streamEnv(26, streamWall))
+		c.SetDeadline(time.Now().Add(100 * time.Millisecond))
+		within(t, op.name+" blocked reading", os.ErrDeadlineExceeded, op.f(c))
 
-	// A Read's deadline bounds the handshake's writes to a server that
-	// doesn't read.
+		// A server that never reads: the handshake blocks writing.
+		a, b := net.Pipe()
+		t.Cleanup(func() { a.Close(); b.Close() })
+		c, _ = p.WrapStream(a, streamEnv(27, streamWall))
+		c.SetDeadline(time.Now().Add(100 * time.Millisecond))
+		within(t, op.name+" blocked writing", os.ErrDeadlineExceeded, op.f(c))
+
+		// A deadline set before wrapping holds.
+		raw := fakeServer(t, nil)
+		raw.SetDeadline(time.Now().Add(100 * time.Millisecond))
+		c, _ = p.WrapStream(raw, streamEnv(28, streamWall))
+		within(t, op.name+" deadline set before wrapping", os.ErrDeadlineExceeded, op.f(c))
+	}
+}
+
+// failingWrites fails every write after the first n.
+type failingWrites struct {
+	net.Conn
+	n int
+}
+
+var errWriteFailed = errors.New("write failed")
+
+func (c *failingWrites) Write(b []byte) (int, error) {
+	if c.n == 0 {
+		return 0, errWriteFailed
+	}
+	c.n--
+	return c.Conn.Write(b)
+}
+
+// TestStreamHandshakeHalves checks a failure in either half of the
+// handshake ends the other at once, with no deadline set.
+func TestStreamHandshakeHalves(t *testing.T) {
+	p := streamProg(t, nil)
+	// The send of the second flight fails while the receive waits for the
+	// server's garbage.
+	c, _ := p.WrapStream(&failingWrites{Conn: fakeServer(t, make([]byte, 64)), n: 1}, streamEnv(34, streamWall))
+	within(t, "failed send", errWriteFailed, func() error { _, err := c.Write([]byte("x")); return err })
+
+	// The receive gives up on the terminator while the send of the first
+	// flight waits for a server that never reads.
 	a, b := net.Pipe()
 	t.Cleanup(func() { a.Close(); b.Close() })
-	c, _ = p.WrapStream(a, streamEnv(27, streamWall))
-	c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	quick("read deadline", func() error { _, err := c.Read(make([]byte, 1)); return err }, os.ErrDeadlineExceeded)
+	reply := make([]byte, 64+4095+16)
+	newPRNG([32]byte{35}).fill(reply)
+	go b.Write(reply)
+	c, _ = p.WrapStream(a, streamEnv(36, streamWall))
+	within(t, "failed receive", errStreamNoTerminator, func() error { _, err := c.Write([]byte("x")); return err })
+}
 
-	// One waiting for another's handshake gives up at its own deadline,
-	// and the handshake goes on.
-	defer func(d time.Duration) { streamHandshakeTimeout = d }(streamHandshakeTimeout)
-	streamHandshakeTimeout = 3 * time.Second
-	c, _ = p.WrapStream(fakeServer(t, nil), streamEnv(28, streamWall))
-	go c.Read(make([]byte, 1))
-	time.Sleep(50 * time.Millisecond)
-	c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	quick("waiting write", func() error { _, err := c.Write([]byte("x")); return err }, os.ErrDeadlineExceeded)
-	if sc := c.(*streamConn); sc.hsDone.Load() || sc.hsErr.Load() != nil {
-		t.Fatal("the waiting write ended the handshake")
+// TestStreamLargeOpening checks each side's large opening record, which
+// neither waits for, goes out while it receives the other's.
+func TestStreamLargeOpening(t *testing.T) {
+	p := streamProg(t, func(s *Spec) {
+		s.Stream.Records.MaxContents = 65535
+		s.Stream.Opening = []OpeningSpec{{By: "client", Records: []int{65535}}, {By: "server", Records: []int{65535}}}
+	})
+	c, s, _, _ := streamPair(t, p, p, streamEnv(37, streamWall), streamEnv(38, streamWall))
+	done := echo(s)
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 2)
+	if _, err := io.ReadFull(c, b); err != nil || string(b) != "hi" {
+		t.Fatalf("echo: %q %v", b, err)
 	}
 	c.Close()
+	<-done
+}
 
-	// A deadline set on the connection before it was wrapped holds
-	// through the handshake.
-	raw := fakeServer(t, nil)
-	raw.SetDeadline(time.Now().Add(100 * time.Millisecond))
-	c, _ = p.WrapStream(raw, streamEnv(29, streamWall))
-	quick("deadline set before wrapping", func() error { _, err := c.Write([]byte("x")); return err }, os.ErrDeadlineExceeded)
+// TestStreamConcurrentWrites checks Writes under way together, the first
+// of them starting the handshake, each go out whole.
+func TestStreamConcurrentWrites(t *testing.T) {
+	p := streamProg(t, nil)
+	c, s, _, _ := streamPair(t, p, p, streamEnv(39, streamWall), streamEnv(40, streamWall))
+	const n, size = 8, 100 << 10
+	got := make(chan []byte)
+	go func() { all, _ := io.ReadAll(s); got <- all }()
+	errc := make(chan error, n)
+	for i := range n {
+		go func() { _, err := c.Write(bytes.Repeat([]byte{byte(i)}, size)); errc <- err }()
+	}
+	for range n {
+		if err := <-errc; err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Close()
+	all := <-got
+	if len(all) != n*size {
+		t.Fatalf("got %d bytes", len(all))
+	}
+	seen := map[byte]bool{}
+	for off := 0; off < len(all); off += size {
+		run := all[off : off+size]
+		if seen[run[0]] || !bytes.Equal(run, bytes.Repeat(run[:1], size)) {
+			t.Fatalf("writes interleaved at %d", off)
+		}
+		seen[run[0]] = true
+	}
+}
+
+// shortWrites takes in at most n bytes of a write, then fails, counting
+// the writes it was given.
+type shortWrites struct {
+	net.Conn
+	n, calls int
+}
+
+func (c *shortWrites) Write(b []byte) (int, error) {
+	c.calls++
+	return min(len(b), c.n), errWriteFailed
+}
+
+// TestStreamPartialWriteCount checks a Write cut short counts the bytes of
+// whole records that went out, and no others.
+func TestStreamPartialWriteCount(t *testing.T) {
+	p := streamProg(t, func(s *Spec) {
+		s.Stream.Records.MaxContents = 100
+		s.Stream.Opening[0].Records = []int{100}
+		s.Stream.Opening[1].Records = []int{100, 13, 13, 13}
+	})
+	// 250 bytes are records of 100, 100 and 50: 120, 120 and 70 bytes.
+	for w, want := range map[int]int{0: 0, 119: 0, 120: 100, 239: 100, 240: 200, 309: 200, 310: 250} {
+		c, _, _ := handshaken(t, p)
+		sc := c.(*streamConn)
+		sw := &shortWrites{Conn: sc.Conn, n: w}
+		sc.Conn = sw
+		n, err := c.Write(make([]byte, 250))
+		if n != want || !errors.Is(err, errWriteFailed) {
+			t.Errorf("socket took %d: Write = %d, %v; want %d", w, n, err, want)
+		}
+		// The failure sticks, with nothing more written.
+		if n, err := c.Write([]byte("x")); n != 0 || !errors.Is(err, errWriteFailed) || sw.calls != 1 {
+			t.Errorf("after the failure: Write = %d, %v, after %d writes", n, err, sw.calls)
+		}
+	}
 }
 
 // refServer answers a client's opening as a server would, with records

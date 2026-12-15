@@ -22,16 +22,12 @@ import (
 
 // ErrStreamHandshake is wrapped by the error a framed stream returns when
 // its handshake fails: the peer's terminator never came within the
-// garbage limit, its records didn't authenticate, or the handshake's
-// deadline passed. The connection is closed. A client whose tag the server
+// garbage limit, its records didn't authenticate, or a deadline the caller
+// set passed. The connection is closed. A client whose tag the server
 // rejected (a clock more than an epoch off, or an opening that arrived
 // late) sees this, since the server splices it to a real node, so the
 // caller redials with a fresh opening and counts the failure (§18.7).
 var ErrStreamHandshake = errors.New("glamour: stream handshake failed")
-
-// streamHandshakeTimeout bounds a stream's handshake, on top of any
-// deadline the caller sets.
-var streamHandshakeTimeout = 20 * time.Second
 
 // streamWriteBatch is about how many bytes of records a Write seals before
 // it sends them, so a large Write doesn't hold its whole ciphertext.
@@ -142,12 +138,11 @@ type streamConn struct {
 	tagKey []byte
 	unix   func() int64 // Unix nanoseconds
 
-	hsLock      chan struct{} // held while the handshake runs
 	hsDone      atomic.Bool
-	hsErr       atomic.Pointer[error] // the handshake failed: the stream is over
-	hsExpired   atomic.Bool           // the handshake's deadline closed the connection
-	closed      chan struct{}
-	closeOnce   sync.Once
+	hsMu        sync.Mutex // one handshake at a time; a Read or Write waits on it, not on rmu or wmu
+	hsErr       error      // the handshake failed: the stream is over; under hsMu
+	hs          *sync.Cond // the handshake's halves: the reader's progress, and a failure
+	hsFail      error
 	mine, peer  [][]byte // each side's fields, as sent and received
 	recvd       int      // the peer's fields received so far
 	window      [2][]byte
@@ -167,18 +162,6 @@ type streamConn struct {
 	wbuf    []byte
 	werr    error
 	wclosed bool
-
-	// The caller's deadlines, and the handshake's while it runs: hsEnd,
-	// and the deadline of the Read or Write that started it, both
-	// enforced by hsTimer, which closes the connection.
-	dlMu       sync.Mutex
-	rdl, wdl   time.Time
-	dlChanged  chan struct{} // closed when a deadline changes
-	hsRunning  bool
-	hsForWrite bool
-	hsEnd      time.Time
-	hsTimer    *time.Timer
-	hsGen      uint64
 }
 
 func (p *Program) newStreamConn(c net.Conn, env Env, me int) (*streamConn, error) {
@@ -201,7 +184,7 @@ func (p *Program) newStreamConn(c net.Conn, env Env, me int) (*streamConn, error
 		Conn: c, c: cfg, me: me, r: newPRNG(seed), seed: binary.LittleEndian.Uint64(seed[8:]),
 		master: k.master, tagKey: tagKey, unix: func() int64 { return time.Now().UnixNano() },
 		mine: make([][]byte, len(cfg.fields[me])), peer: make([][]byte, len(cfg.fields[1-me])),
-		hsLock: make(chan struct{}, 1), closed: make(chan struct{}), dlChanged: make(chan struct{}),
+		hs: sync.NewCond(new(sync.Mutex)),
 	}
 	if env.Clock != nil {
 		clk, ws := env.Clock, env.WallStart
@@ -218,150 +201,122 @@ func (p *Program) newStreamConn(c net.Conn, env Env, me int) (*streamConn, error
 	return s, nil
 }
 
-// handshake runs the flights and the scripted opening, once, receiving
-// all the peer's and sending all its own. Run for a Write, it sends the
-// first of b's records with its last bytes, and returns how many of b's
-// bytes it sent. Its own deadline and that of the Read or Write that
-// started it bound it, on reads and writes alike; one that waits for it
-// gives up at its own deadline. A failure closes the connection.
-func (s *streamConn) handshake(forWrite bool, b []byte) (int, error) {
+// handshake runs the flights and the scripted opening, once, holding both
+// the read and write sides throughout, so a Read, Write or CloseWrite
+// meanwhile waits for it. It sends while it receives: one goroutine sends
+// this side's flights and opening in script order, each once the peer's
+// bytes it waits for have arrived, while the caller's receives the peer's.
+// A failure in either half closes the connection, which ends the other.
+// Only deadlines set on the connection bound it.
+func (s *streamConn) handshake() error {
 	if s.hsDone.Load() {
-		return 0, nil
+		return nil
 	}
-	if e := s.hsErr.Load(); e != nil {
-		return 0, *e
-	}
-	if err := s.lockHandshake(forWrite); err != nil {
-		return 0, err
-	}
-	defer func() { <-s.hsLock }()
+	s.hsMu.Lock()
+	defer s.hsMu.Unlock()
 	if s.hsDone.Load() {
-		return 0, nil
+		return nil
 	}
-	if e := s.hsErr.Load(); e != nil {
-		return 0, *e
+	if s.hsErr != nil {
+		return s.hsErr
 	}
-	s.dlMu.Lock()
-	s.hsRunning, s.hsForWrite, s.hsEnd = true, forWrite, time.Now().Add(streamHandshakeTimeout)
-	s.armLocked()
-	s.dlMu.Unlock()
-	out, err := s.runHandshake()
-	n := 0
-	if err == nil && forWrite {
-		out, n, err = s.sealBatch(out, b)
+	// Until the handshake is done, only it takes both, so neither waits.
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		if err := s.sendHandshake(); err != nil {
+			s.failHandshake(err)
+		}
+	}()
+	if err := s.recvHandshake(); err != nil {
+		s.failHandshake(err)
 	}
-	if err == nil && len(out) > 0 {
-		_, err = s.Conn.Write(out)
-	}
-	s.dlMu.Lock()
-	s.hsRunning = false
-	s.armLocked()
-	s.dlMu.Unlock()
-	if s.hsExpired.Load() {
-		err = os.ErrDeadlineExceeded
-	}
-	if err != nil {
-		err = fmt.Errorf("%w: %w", ErrStreamHandshake, err)
-		s.hsErr.Store(&err)
-		s.Conn.Close()
-		return 0, err
+	<-sent
+	if s.hsFail != nil {
+		s.hsErr = fmt.Errorf("%w: %w", ErrStreamHandshake, s.hsFail)
+		return s.hsErr
 	}
 	s.hsDone.Store(true)
-	return n, nil
+	return nil
 }
 
-// lockHandshake waits its turn at the handshake, until the deadline of the
-// Read or Write waiting, or Close.
-func (s *streamConn) lockHandshake(forWrite bool) error {
-	for {
-		s.dlMu.Lock()
-		dl, changed := s.rdl, s.dlChanged
-		if forWrite {
-			dl = s.wdl
-		}
-		s.dlMu.Unlock()
-		var expired <-chan time.Time
-		var t *time.Timer
-		if !dl.IsZero() {
-			d := time.Until(dl)
-			if d <= 0 {
-				return os.ErrDeadlineExceeded
-			}
-			t = time.NewTimer(d)
-			expired = t.C
-		}
-		var err error
-		again := false
-		select {
-		case s.hsLock <- struct{}{}:
-		case <-expired:
-			err = os.ErrDeadlineExceeded
-		case <-changed:
-			again = true
-		case <-s.closed:
-			err = net.ErrClosed
-		}
-		if t != nil {
-			t.Stop()
-		}
-		if !again {
+// failHandshake records the handshake's first failure, closes the
+// connection, so the other half's I/O ends, and wakes it.
+func (s *streamConn) failHandshake(err error) {
+	s.hs.L.Lock()
+	if s.hsFail == nil {
+		s.hsFail = err
+	}
+	s.hs.L.Unlock()
+	s.hs.Broadcast()
+	s.Conn.Close()
+}
+
+// received records the reader's progress, and wakes the sender.
+func (s *streamConn) received(set func()) {
+	s.hs.L.Lock()
+	set()
+	s.hs.L.Unlock()
+	s.hs.Broadcast()
+}
+
+// await waits until ready holds, or the handshake fails.
+func (s *streamConn) await(ready func() bool) error {
+	s.hs.L.Lock()
+	defer s.hs.L.Unlock()
+	for !ready() && s.hsFail == nil {
+		s.hs.Wait()
+	}
+	return s.hsFail
+}
+
+// recvHandshake receives the peer's flights and opening.
+func (s *streamConn) recvHandshake() error {
+	if err := s.recvTo(len(s.peer) - 1); err != nil {
+		return err
+	}
+	for s.peerOpenGot < len(s.peerOpen) {
+		if err := s.recvOpening(); err != nil {
 			return err
 		}
 	}
+	return nil
 }
 
-// armLocked sets hsTimer to the handshake's deadline, or stops it once
-// the handshake is over. s.dlMu is held.
-func (s *streamConn) armLocked() {
-	if s.hsTimer != nil {
-		s.hsTimer.Stop()
-		s.hsTimer = nil
-	}
-	s.hsGen++
-	if !s.hsRunning {
-		return
-	}
-	op := s.rdl
-	if s.hsForWrite {
-		op = s.wdl
-	}
-	gen := s.hsGen
-	s.hsTimer = time.AfterFunc(time.Until(earliest(s.hsEnd, op)), func() {
-		s.dlMu.Lock()
-		defer s.dlMu.Unlock()
-		if s.hsGen == gen && s.hsRunning {
-			s.hsExpired.Store(true)
-			s.Conn.Close()
-		}
-	})
-}
-
-func (s *streamConn) runHandshake() ([]byte, error) {
+// sendHandshake sends this side's flights and opening, in script order,
+// writing what it holds whenever it must wait for the peer.
+func (s *streamConn) sendHandshake() error {
 	c := s.c
 	var out []byte
-	flush := func() error {
-		if len(out) == 0 {
+	wait := func(ready func() bool) error {
+		s.hs.L.Lock()
+		ok := ready()
+		s.hs.L.Unlock()
+		if ok {
 			return nil
 		}
-		_, err := s.Conn.Write(out)
-		out = nil
-		return err
+		if len(out) > 0 {
+			if _, err := s.Conn.Write(out); err != nil {
+				return err
+			}
+			out = nil
+		}
+		return s.await(ready)
 	}
 	for _, f := range c.flights {
 		if f.side != s.me {
 			continue
 		}
-		if s.recvd <= f.after {
-			if err := flush(); err != nil {
-				return nil, err
-			}
-			if err := s.recvTo(f.after); err != nil {
-				return nil, err
-			}
+		if err := wait(func() bool { return s.recvd > f.after }); err != nil {
+			return err
 		}
 		var err error
 		if out, err = s.emit(out, f); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	before := 0 // the peer's opening records in entries before this one
@@ -370,17 +325,9 @@ func (s *streamConn) runHandshake() ([]byte, error) {
 			before += len(o.sizes)
 			continue
 		}
-		if o.waits && s.peerOpenGot < before {
-			if err := flush(); err != nil {
-				return nil, err
-			}
-			if err := s.recvTo(len(s.peer) - 1); err != nil {
-				return nil, err
-			}
-			for s.peerOpenGot < before {
-				if err := s.recvOpening(); err != nil {
-					return nil, err
-				}
+		if o.waits {
+			if err := wait(func() bool { return s.recvd == len(s.peer) && s.peerOpenGot >= before }); err != nil {
+				return err
 			}
 		}
 		for _, n := range o.sizes {
@@ -388,25 +335,15 @@ func (s *streamConn) runHandshake() ([]byte, error) {
 			s.r.fill(b)
 			var err error
 			if out, err = s.out.seal(out, 0, b, c); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
-	// The peer's flights and opening end the handshake too.
-	if s.recvd < len(s.peer) || s.peerOpenGot < len(s.peerOpen) {
-		if err := flush(); err != nil {
-			return nil, err
-		}
-		if err := s.recvTo(len(s.peer) - 1); err != nil {
-			return nil, err
-		}
-		for s.peerOpenGot < len(s.peerOpen) {
-			if err := s.recvOpening(); err != nil {
-				return nil, err
-			}
-		}
+	if len(out) > 0 {
+		_, err := s.Conn.Write(out)
+		return err
 	}
-	return out, nil
+	return nil
 }
 
 // emit appends flight f's fields to out.
@@ -442,9 +379,11 @@ func (s *streamConn) emit(out []byte, f streamFlight) ([]byte, error) {
 			}
 			continue
 		}
-		s.mine[i] = b
-		if i > 0 && i < c.term[me] {
-			s.window[me] = append(s.window[me], b...)
+		if i > 0 { // the opening bytes are there from the start, for the receiver too
+			s.mine[i] = b
+			if i < c.term[me] {
+				s.window[me] = append(s.window[me], b...)
+			}
 		}
 		out = append(out, b...)
 	}
@@ -471,7 +410,7 @@ func (s *streamConn) recvTo(idx int) error {
 			s.peer[i] = g
 			s.window[peer] = append(s.window[peer], g...)
 			s.in.aad = s.window[peer]
-			s.recvd++ // the terminator, found with it
+			s.received(func() { s.recvd++ }) // the terminator, found with it
 		case f.kind == sfTerminator:
 			b, err := s.take(streamTermLen)
 			if err != nil {
@@ -498,7 +437,7 @@ func (s *streamConn) recvTo(idx int) error {
 				s.window[peer] = append(s.window[peer], s.peer[i]...)
 			}
 		}
-		s.recvd++
+		s.received(func() { s.recvd++ })
 	}
 	return nil
 }
@@ -508,7 +447,7 @@ func (s *streamConn) recvOpening() error {
 	if err := s.recvScripted(s.peerOpen[s.peerOpenGot]); err != nil {
 		return err
 	}
-	s.peerOpenGot++
+	s.received(func() { s.peerOpenGot++ })
 	return nil
 }
 
@@ -697,7 +636,7 @@ func (s *streamConn) readRecord(skipDecoys bool) (byte, []byte, error) {
 }
 
 func (s *streamConn) Read(b []byte) (int, error) {
-	if _, err := s.handshake(false, nil); err != nil {
+	if err := s.handshake(); err != nil {
 		return 0, err
 	}
 	s.rmu.Lock()
@@ -737,35 +676,46 @@ func (s *streamConn) failRead(err error) error {
 // Write sends b as records of at most max_contents bytes, sealed and sent
 // about streamWriteBatch bytes at a time. A failed write closes the
 // connection, since its records' nonces are spent, and every later Write
-// returns the error.
+// returns the error. The count it returns with an error is of b's bytes
+// in records that reached the connection whole.
 func (s *streamConn) Write(b []byte) (int, error) {
-	sent, err := s.handshake(true, b)
-	if err != nil {
+	if err := s.handshake(); err != nil {
 		return 0, err
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	if sent == len(b) {
-		return sent, nil
-	}
 	if s.werr != nil {
 		return 0, s.werr
 	}
 	if s.wclosed {
 		return 0, net.ErrClosed
 	}
+	sent := 0
 	for sent < len(b) {
 		out, n, err := s.sealBatch(s.wbuf[:0], b[sent:])
 		if err != nil {
 			return sent, s.failWrite(err)
 		}
 		s.wbuf = out[:0]
-		if _, err := s.Conn.Write(out); err != nil {
-			return sent, s.failWrite(err)
+		w, err := s.Conn.Write(out)
+		if err != nil {
+			return sent + s.whole(w, n), s.failWrite(err)
 		}
 		sent += n
 	}
 	return sent, nil
+}
+
+// whole is how many of a batch's n content bytes are in records that end
+// within its first w bytes: every record but the last holds max_contents.
+func (s *streamConn) whole(w, n int) int {
+	over := s.c.lenBytes + 1 + streamAEADTag
+	full := s.c.max + over
+	k := min(w/full, n/s.c.max)
+	if r := n % s.c.max; r > 0 && k == n/s.c.max && w-k*full >= r+over {
+		return n
+	}
+	return k * s.c.max
 }
 
 // sealBatch appends records of b's first bytes to out, at least one and
@@ -790,67 +740,20 @@ func (s *streamConn) failWrite(err error) error {
 	return err
 }
 
-// Close closes the connection, ending a handshake and any wait for one.
-func (s *streamConn) Close() error {
-	s.closeOnce.Do(func() { close(s.closed) })
-	return s.Conn.Close()
-}
-
-func (s *streamConn) SetDeadline(t time.Time) error {
-	s.dlMu.Lock()
-	defer s.dlMu.Unlock()
-	s.rdl, s.wdl = t, t
-	s.deadlineChangedLocked()
-	return s.Conn.SetDeadline(t)
-}
-
-func (s *streamConn) SetReadDeadline(t time.Time) error {
-	s.dlMu.Lock()
-	defer s.dlMu.Unlock()
-	s.rdl = t
-	s.deadlineChangedLocked()
-	return s.Conn.SetReadDeadline(t)
-}
-
-func (s *streamConn) SetWriteDeadline(t time.Time) error {
-	s.dlMu.Lock()
-	defer s.dlMu.Unlock()
-	s.wdl = t
-	s.deadlineChangedLocked()
-	return s.Conn.SetWriteDeadline(t)
-}
-
-// deadlineChangedLocked wakes those waiting for the handshake and moves
-// the handshake's own deadline. s.dlMu is held.
-func (s *streamConn) deadlineChangedLocked() {
-	close(s.dlChanged)
-	s.dlChanged = make(chan struct{})
-	if s.hsRunning {
-		s.armLocked()
-	}
-}
-
-// earliest is the earlier of two deadlines, zero meaning none.
-func earliest(a, b time.Time) time.Time {
-	if a.IsZero() || !b.IsZero() && b.Before(a) {
-		return b
-	}
-	return a
-}
-
 // halfCloseFramed is a streamConn over a connection that can half-close.
 type halfCloseFramed struct{ *streamConn }
 
-// CloseWrite half-closes the connection. Before the handshake it does
-// nothing and returns an error, as crypto/tls does, since the handshake
-// needs to write. It waits for a Write under way, so records go out whole.
-// A Write that starts after it fails with net.ErrClosed.
+// CloseWrite half-closes the connection. It waits for a handshake or a
+// Write under way, so records go out whole. Before the handshake has run
+// it does nothing and returns an error, as crypto/tls does, since the
+// handshake needs to write. A Write that starts after it fails with
+// net.ErrClosed.
 func (s halfCloseFramed) CloseWrite() error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
 	if !s.hsDone.Load() {
 		return errStreamEarlyCloseWrite
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	if s.werr != nil {
 		return s.werr
 	}
