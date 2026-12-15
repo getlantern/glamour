@@ -3010,7 +3010,8 @@ replaces the rest:
   more than rules gets a scenario of its own, whose base carries what it
   needs, so it is never seeded in a form that misrepresents it: the dual
   ClientHello needs `transport.tls.sni: none` beside its decoy, the fake
-  punycode needs `transport.tls.sni: punycode_keyword` and no rules, and a
+  punycode needs `transport.tls.sni: punycode_hex` (the paper's form) or
+  `punycode_keyword` (the evolved one) and no rules, and a
   framing builtin needs its `framing`. A scenario's base is fixed for its
   whole search, so its results are comparable.
 - **Feature dimensions.** MAP-Elites keeps diversity on two axes: the
