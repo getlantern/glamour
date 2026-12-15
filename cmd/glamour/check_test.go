@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -137,5 +138,20 @@ func TestCheckText(t *testing.T) {
 	code, out, stderr := runCheck(t, never)
 	if code != 0 || out != never+": ok (client_only, quic, overhead 0, level 2)\n" || !strings.Contains(stderr, never+": note: rules[1] never fires") {
 		t.Errorf("exit %d, %q, %q", code, out, stderr)
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("no space") }
+
+// A result that can't be written fails the check, in either output mode.
+func TestCheckWriteError(t *testing.T) {
+	f := specFile(t, "a.json", `{"shaping":1,`+engineRules+`}`)
+	for _, args := range [][]string{{f}, {"--json", f}} {
+		var errb bytes.Buffer
+		if code := check(args, failWriter{}, &errb); code != 1 || !strings.Contains(errb.String(), "no space") {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errb.String())
+		}
 	}
 }

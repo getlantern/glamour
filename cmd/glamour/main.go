@@ -169,7 +169,10 @@ func check(args []string, stdout, stderr io.Writer) int {
 		for _, w := range p.Warnings() {
 			fmt.Fprintf(stderr, "%s: warning: %s\n", a, w)
 		}
-		fmt.Fprintf(stdout, "%s: ok (%s, %s, overhead %d, level %d)\n", a, p.Class(), p.Outer(), p.MaxOverhead(), p.Level())
+		if _, err := fmt.Fprintf(stdout, "%s: ok (%s, %s, overhead %d, level %d)\n", a, p.Class(), p.Outer(), p.MaxOverhead(), p.Level()); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 	if bad {
 		return 1
