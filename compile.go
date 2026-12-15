@@ -158,6 +158,9 @@ type Program struct {
 	notes     []string
 	spans     map[int]string // for each rule with a use, where its expanded steps came from
 	canonical []byte
+	// content is the hash of the canonical JSON without the spec's name.
+	content [32]byte
+	uses    []string
 
 	kdf, info string
 	needsKey  bool
@@ -505,6 +508,16 @@ func (p *Program) compile(s *Spec) error {
 	}
 	p.canonical = canon
 	p.hash = sha256.Sum256(canon)
+	p.content = p.hash
+	if s.Name != "" {
+		anon := *s
+		anon.Name = ""
+		c, err := canonicalJSON(&anon)
+		if err != nil {
+			return err
+		}
+		p.content = sha256.Sum256(c)
+	}
 	return nil
 }
 
@@ -516,7 +529,11 @@ func (p *Program) compileExpanded(s *Spec) error {
 		return err
 	}
 	p.spans = spans
-	return p.compile(e)
+	if err := p.compile(e); err != nil {
+		return err
+	}
+	p.uses = p.rulesUses(e, len(s.Defs) > 0)
+	return nil
 }
 
 func (p *Program) compileLimits(l *LimitsSpec) error {
@@ -1733,6 +1750,11 @@ func (p *Program) Hash() [32]byte { return p.hash }
 
 // HashHex is Hash in lowercase hex.
 func (p *Program) HashHex() string { return hex.EncodeToString(p.hash[:]) }
+
+// ContentHashHex is HashHex of the spec without its name: specs that differ
+// only in name share it, so a cache of results keyed on it (§19.3) doesn't
+// run a renamed spec again.
+func (p *Program) ContentHashHex() string { return hex.EncodeToString(p.content[:]) }
 
 // CanonicalJSON is the spec as hashed: sorted keys, no whitespace.
 func (p *Program) CanonicalJSON() []byte { return bytes.Clone(p.canonical) }
