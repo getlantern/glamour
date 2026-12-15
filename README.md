@@ -279,6 +279,7 @@ Content edits to the hello (G3c2) come later.
 ```
 go run ./cmd/glamour explain builtin:utp-bt     # properties and compiled ops
 go run ./cmd/glamour check my-spec.json         # compile; non-zero exit on error
+go run ./cmd/glamour check --max-level 4 --json my-spec.json  # one JSON object per spec: class, level, uses, content hash
 go run ./cmd/glamour hash my-spec.json          # the bandit arm ID
 go run ./cmd/glamour list                       # built-in specs
 go run ./cmd/glamour vocab --level 3            # the rule grammar as a JSON Schema
