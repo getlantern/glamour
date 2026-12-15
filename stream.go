@@ -190,6 +190,13 @@ func (c *streamCfg) compileFlights(fs []FlightSpec, nextID func() int) error {
 			if fl.after < 0 {
 				return fmt.Errorf("%s.after: %q is no field the %s sent before", where, f.After, sideNames[peer])
 			}
+			// A field delimited by its terminator arrives with it.
+			if c.fields[peer][fl.after].size != nil {
+				if fl.after+1 >= len(c.fields[peer]) {
+					return fmt.Errorf("%s.after: %q ends at the %s's terminator, which no earlier flight sends", where, f.After, sideNames[peer])
+				}
+				fl.after++
+			}
 			for _, prev := range c.flights {
 				if prev.side == side && prev.after >= fl.after {
 					return fmt.Errorf("%s.after: %q isn't past the field an earlier %s flight waits for", where, f.After, sideNames[side])
@@ -299,6 +306,11 @@ func (c *streamCfg) compileField(f *StreamFieldSpec, side, flight int, nextID fu
 				return sf, fmt.Errorf("over: %q twice", name)
 			}
 			sf.over = append(sf.over, in)
+		}
+		// The server's replay cache keys on the opening bytes, for as long
+		// as the epoch lets the tag check out (§18.6).
+		if !slices.Contains(sf.over, 0) || !slices.Contains(sf.over, -1) {
+			return sf, errors.New("over: must cover the client's opening bytes and epoch")
 		}
 	case "terminator":
 		if err := only("terminator", f.Bytes == nil && f.PRF == "" && f.Over == nil && f.Until == "" && !f.Empty); err != nil {

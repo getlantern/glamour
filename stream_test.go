@@ -136,17 +136,45 @@ func TestStreamCompile(t *testing.T) {
 	if !bytes.Contains(p.CanonicalJSON(), []byte(`"decoy_bit":7`)) {
 		t.Errorf("canonical: %s", p.CanonicalJSON())
 	}
-	// A spec without a stream section keeps its level, and its hash.
+	// Specs without a stream section keep their level, and their hashes,
+	// as main computed them before the section existed.
 	r, err := CompileJSON([]byte(`{"shaping":1}`), CompileOptions{})
 	if err != nil || r.Level() != 1 || r.HasStream() {
 		t.Fatalf("plain spec: %v level %d", err, r.Level())
+	}
+	for name, want := range map[string]string{
+		"gecko-compat":        "2381b2ffa326a4147c531a1544740ad99ae6a01e9fbdba9ae31dd23fddb64080",
+		"h3-tagged":           "4959a7536c17996ac5cb04b6657654414808dae412a10887b1db4a9c3f285ad7",
+		"initial-decoy":       "c6869d5408fe8c9d918b3a4f4cc1800579b323fe49cd1e998d8a098e88a36f63",
+		"initial-split":       "64a755fe34fb718a0399db8b23518b96da68232c7c2f207ab790944b20eadd07",
+		"pre-initial-junk":    "eb706bc456e2458af92fd5bc64e2d37801475279032fb3d6ca25ac76a289ed59",
+		"quicprelude-default": "a3a5f00e1a93aaa94e8fba9eae2086aaf46632e420417c36d94c9d47cef703f3",
+		"salamander-compat":   "a20b3930a3c4240b04c08e1bb3156c1e9a87b8d8e14196e84b4f455313d337d5",
+		"utp-bt":              "d6e323ccb58eb93c72bfe44402a85f0aa8c6664b7937633db26efce814748fec",
+		"webrtc-dtls":         "81bffd414fc1ad6019b0d124cda35eaa7c3b2b8a56b2478af435860b1330f49b",
+	} {
+		b, err := Builtin(name)
+		if err != nil || b.HashHex() != want {
+			t.Errorf("%s: %v, hash changed", name, err)
+		}
 	}
 }
 
 func TestStreamCompileErrors(t *testing.T) {
 	cf := func(s *Spec, flight, field int) *StreamFieldSpec { return &s.Stream.Flights[flight].Fields[field] }
 	for want, edit := range map[string]func(*Spec){
-		"declares no key":                       func(s *Spec) { s.Key = nil },
+		"declares no key": func(s *Spec) { s.Key = nil },
+		"must cover the client's opening bytes and epoch":  func(s *Spec) { s.Stream.Flights[0].Fields[1].Over = []string{"r_c"} },
+		"must cover the client's opening bytes and epoch ": func(s *Spec) { s.Stream.Flights[0].Fields[1].Over = []string{"epoch"} },
+		`"garbage" ends at the server's terminator, which no earlier flight sends`: func(s *Spec) {
+			// The server holds its terminator back until the client's
+			// flight, which waits for the server's garbage: a deadlock.
+			sv := s.Stream.Flights[1].Fields
+			s.Stream.Flights[1].Fields = sv[:2]
+			s.Stream.Flights[2].After = "garbage"
+			s.Stream.Flights[2].Fields[0].Name = "t_c"
+			s.Stream.Flights = append(s.Stream.Flights, FlightSpec{By: "server", After: "t_c", Fields: sv[2:]})
+		},
 		"tls.client_hello rules":                func(s *Spec) { s.Rules = []RuleSpec{{On: OnSpec{Unit: uTLS, Dir: "out"}, Do: []StepSpec{}}} },
 		"can't also have prelude":               func(s *Spec) { s.Transport = &TransportSpec{} },
 		"length.bytes: 4":                       func(s *Spec) { s.Stream.Records.Length.Bytes = 4 },
@@ -231,21 +259,21 @@ func TestStreamCompileErrors(t *testing.T) {
 		"replay_per_epoch: 0":                   func(s *Spec) { s.Stream.Classify.ReplayPerEpoch = 0 },
 	} {
 		_, err := streamCompile(edit)
-		if err == nil || !strings.Contains(err.Error(), want) {
+		if want = strings.TrimSpace(want); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("got %v, want %q", err, want)
 		}
 	}
 	// The ends of each range compile.
 	for name, edit := range map[string]func(*Spec){
-		"max garbage":       func(s *Spec) { s.Stream.Flights[0].Fields[2].Bytes = fixedDist(4063) },
-		"16-byte tag":       func(s *Spec) { s.Stream.Flights[0].Fields[1].Bytes = fixedDist(16) },
-		"2-byte length":     func(s *Spec) { s.Stream.Records.Length.Bytes, s.Stream.Records.MaxContents = 2, 65535 },
-		"big-endian":        func(s *Spec) { s.Stream.Records.Length.LE = false },
-		"decoy bit 0":       func(s *Spec) { b := 0; s.Stream.Records.Header.DecoyBit = &b },
-		"no opening":        func(s *Spec) { s.Stream.Opening = nil },
-		"epoch_s 86400":     func(s *Spec) { s.Stream.Classify.EpochS = 86400 },
-		"salt reversed":     func(s *Spec) { s.Stream.Keys.Salt = []string{"r_s", "r_c"} },
-		"tag without epoch": func(s *Spec) { s.Stream.Flights[0].Fields[1].Over = []string{"r_c"} },
+		"max garbage":          func(s *Spec) { s.Stream.Flights[0].Fields[2].Bytes = fixedDist(4063) },
+		"16-byte tag":          func(s *Spec) { s.Stream.Flights[0].Fields[1].Bytes = fixedDist(16) },
+		"2-byte length":        func(s *Spec) { s.Stream.Records.Length.Bytes, s.Stream.Records.MaxContents = 2, 65535 },
+		"big-endian":           func(s *Spec) { s.Stream.Records.Length.LE = false },
+		"decoy bit 0":          func(s *Spec) { b := 0; s.Stream.Records.Header.DecoyBit = &b },
+		"no opening":           func(s *Spec) { s.Stream.Opening = nil },
+		"epoch_s 86400":        func(s *Spec) { s.Stream.Classify.EpochS = 86400 },
+		"salt reversed":        func(s *Spec) { s.Stream.Keys.Salt = []string{"r_s", "r_c"} },
+		"server garbage named": func(s *Spec) { s.Stream.Flights[2].After = "garbage" },
 	} {
 		if _, err := streamCompile(edit); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -629,13 +657,14 @@ func TestStreamDecoyAndTamper(t *testing.T) {
 func TestStreamRecordLimits(t *testing.T) {
 	p := streamProg(t, nil)
 	c, s, raw := handshaken(t, p)
-	// A record over max_contents is refused before it is read.
+	// A record over max_contents is refused from its length alone.
 	go func() {
 		s.wmu.Lock()
 		out, _ := s.out.seal(nil, 0, make([]byte, s.c.max+1), s.c)
 		s.wmu.Unlock()
-		raw.Write(out)
+		raw.Write(out[:s.c.lenBytes])
 	}()
+	c.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := c.Read(make([]byte, 16)); !errors.Is(err, errStreamRecordSize) {
 		t.Fatalf("oversize: %v", err)
 	}
@@ -669,7 +698,7 @@ func TestStreamOpeningMismatch(t *testing.T) {
 	cl, s, _, _ := streamPair(t, p, &q, streamEnv(14, streamWall), streamEnv(15, streamWall))
 	done := echo(s)
 	cl.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := cl.Write([]byte("x")); !errors.Is(err, errStreamOpening) || !errors.Is(err, ErrStreamHandshake) {
+	if _, err := cl.Write([]byte("x")); !errors.Is(err, errStreamScripted) || !errors.Is(err, ErrStreamHandshake) {
 		t.Fatalf("mismatched opening: %v", err)
 	}
 	cl.Close()
@@ -821,4 +850,185 @@ func TestStreamFixedTerminator(t *testing.T) {
 	}
 	cl.Close()
 	<-done
+}
+
+// noOpening is bip324Spec with no scripted opening.
+func noOpening(s *Spec) { s.Stream.Opening = nil }
+
+// TestStreamHandshakeEnds checks the handshake isn't done, nor its
+// deadline gone, until the peer's flights have all arrived and the last
+// of its own has gone out.
+func TestStreamHandshakeEnds(t *testing.T) {
+	defer func(d time.Duration) { streamHandshakeTimeout = d }(streamHandshakeTimeout)
+	streamHandshakeTimeout = 200 * time.Millisecond
+	p := streamProg(t, noOpening)
+	// The server sends its opening bytes, then stalls.
+	reply := make([]byte, 64)
+	c, err := p.WrapStream(fakeServer(t, reply), streamEnv(23, streamWall))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("x")); !errors.Is(err, ErrStreamHandshake) || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("stalled before its terminator: %v", err)
+	}
+
+	// The server finishes, then never reads: the client's last flight,
+	// sent with its first bytes, blocks within the handshake's deadline.
+	p = streamProg(t, nil)
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c, err = p.WrapStream(a, streamEnv(24, streamWall))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := p.newStreamConn(b, streamEnv(25, streamWall), sideServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go s.handshake(false, nil)
+	errc := make(chan error, 1)
+	// Past what the server's handshake reads, so the write blocks.
+	go func() { _, err := c.Write(make([]byte, 1<<20)); errc <- err }()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrStreamHandshake) || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("unread last flight: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the last flight escaped the handshake's deadline")
+	}
+}
+
+// TestStreamHandshakeCallerDeadlines checks the caller's deadlines bound
+// the handshake, whichever kind of I/O it is doing, and survive it.
+func TestStreamHandshakeCallerDeadlines(t *testing.T) {
+	p := streamProg(t, nil)
+	quick := func(name string, f func() error, want error) {
+		t.Helper()
+		start := time.Now()
+		if err := f(); !errors.Is(err, want) {
+			t.Fatalf("%s: %v, want %v", name, err, want)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("%s took %v", name, d)
+		}
+	}
+	// A Write's deadline bounds the handshake's reads of a silent server.
+	c, _ := p.WrapStream(fakeServer(t, nil), streamEnv(26, streamWall))
+	c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	quick("write deadline", func() error { _, err := c.Write([]byte("x")); return err }, os.ErrDeadlineExceeded)
+
+	// A Read's deadline bounds the handshake's writes to a server that
+	// doesn't read.
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	c, _ = p.WrapStream(a, streamEnv(27, streamWall))
+	c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	quick("read deadline", func() error { _, err := c.Read(make([]byte, 1)); return err }, os.ErrDeadlineExceeded)
+
+	// One waiting for another's handshake gives up at its own deadline,
+	// and the handshake goes on.
+	defer func(d time.Duration) { streamHandshakeTimeout = d }(streamHandshakeTimeout)
+	streamHandshakeTimeout = 3 * time.Second
+	c, _ = p.WrapStream(fakeServer(t, nil), streamEnv(28, streamWall))
+	go c.Read(make([]byte, 1))
+	time.Sleep(50 * time.Millisecond)
+	c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	quick("waiting write", func() error { _, err := c.Write([]byte("x")); return err }, os.ErrDeadlineExceeded)
+	if sc := c.(*streamConn); sc.hsDone.Load() || sc.hsErr.Load() != nil {
+		t.Fatal("the waiting write ended the handshake")
+	}
+	c.Close()
+
+	// A deadline set on the connection before it was wrapped holds
+	// through the handshake.
+	raw := fakeServer(t, nil)
+	raw.SetDeadline(time.Now().Add(100 * time.Millisecond))
+	c, _ = p.WrapStream(raw, streamEnv(29, streamWall))
+	quick("deadline set before wrapping", func() error { _, err := c.Write([]byte("x")); return err }, os.ErrDeadlineExceeded)
+}
+
+// refServer answers a client's opening as a server would, with records
+// sealed here, so a test can send what the codec wouldn't.
+func refServer(t *testing.T, p *Program, records func(ref streamRef, seal func(hdr byte, contents []byte) []byte) []byte) net.Conn {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	go func() {
+		rc := make([]byte, 64)
+		if _, err := io.ReadFull(b, rc); err != nil {
+			return
+		}
+		go io.Copy(io.Discard, b)
+		rs := make([]byte, 64)
+		ref := streamRefKeys(t, p.stream.info, rc, rs)
+		n := uint64(0)
+		seal := func(hdr byte, contents []byte) []byte {
+			var nonce [12]byte
+			binary.LittleEndian.PutUint64(nonce[:], n)
+			n++
+			ks, _ := chacha20.NewUnauthenticatedCipher(ref.length[sideServer], nonce[:])
+			l := []byte{byte(len(contents)), byte(len(contents) >> 8), byte(len(contents) >> 16)}
+			ks.XORKeyStream(l, l)
+			aead, _ := chacha20poly1305.New(ref.aead[sideServer])
+			return aead.Seal(l, nonce[:], append([]byte{hdr}, contents...), nil)
+		}
+		out := append(append(rs, ref.term[sideServer]...), records(ref, seal)...)
+		b.Write(out)
+	}()
+	return a
+}
+
+// TestStreamScriptedRecords checks the peer's flight record is empty and
+// no decoy, and so is each record of its opening.
+func TestStreamScriptedRecords(t *testing.T) {
+	p := streamProg(t, func(s *Spec) { s.Stream.Flights[1].Fields[1].Bytes = fixedDist(0) })
+	for name, tc := range map[string]struct {
+		recs func(seal func(byte, []byte) []byte) []byte
+		want error
+	}{
+		"version record not empty": {func(seal func(byte, []byte) []byte) []byte { return seal(0, []byte("v")) }, errStreamScripted},
+		"version record a decoy":   {func(seal func(byte, []byte) []byte) []byte { return seal(0x80, nil) }, errStreamScripted},
+		"opening record a decoy": {func(seal func(byte, []byte) []byte) []byte {
+			return append(seal(0, nil), seal(0x80, make([]byte, 115))...)
+		}, errStreamScripted},
+		"as scripted, then silence": {func(seal func(byte, []byte) []byte) []byte {
+			return append(seal(0, nil), seal(0, make([]byte, 115))...)
+		}, os.ErrDeadlineExceeded},
+	} {
+		conn := refServer(t, p, func(_ streamRef, seal func(byte, []byte) []byte) []byte { return tc.recs(seal) })
+		c, _ := p.WrapStream(conn, streamEnv(30, streamWall))
+		c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+		if _, err := c.Write([]byte("x")); !errors.Is(err, tc.want) || !errors.Is(err, ErrStreamHandshake) {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+	}
+}
+
+// TestStreamWriteBatches checks a large Write goes out in bounded writes.
+func TestStreamWriteBatches(t *testing.T) {
+	p := streamProg(t, func(s *Spec) {
+		noOpening(s)
+		s.Stream.Records.MaxContents = 1
+	})
+	c, s, cw, _ := streamPair(t, p, p, streamEnv(31, streamWall), streamEnv(32, streamWall))
+	got := make(chan []byte)
+	go func() { all, _ := io.ReadAll(s); got <- all }()
+	data := make([]byte, 20000)
+	newPRNG([32]byte{33}).fill(data)
+	if n, err := c.Write(data); err != nil || n != len(data) {
+		t.Fatalf("write: %d %v", n, err)
+	}
+	c.Close()
+	if all := <-got; !bytes.Equal(all, data) {
+		t.Fatalf("got %d bytes back", len(all))
+	}
+	for i, w := range cw.writes {
+		if len(w) > streamWriteBatch+64 {
+			t.Fatalf("write %d is %d bytes", i, len(w))
+		}
+	}
+	if len(cw.writes) < 20000*21/streamWriteBatch {
+		t.Fatalf("%d writes", len(cw.writes))
+	}
 }
