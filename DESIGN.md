@@ -2776,7 +2776,16 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
      under, not the epoch it arrived in, and each bucket is dropped whole
      once its epoch can no longer be accepted, so an opening is remembered
      for as long as its tag is valid. A full bucket fails closed: the connection is
-     spliced. Only key holders produce valid tags, so filling a bucket is a
+     spliced. The buckets survive a restart: each is appended to a file,
+     with the host's boot ID, before the server answers the opening that
+     adds to it, and the server loads the files that are still within the
+     window when it starts. A process restart keeps everything written,
+     since the writes are in the page cache. A host reboot can lose the
+     last ones, so when the stored boot ID isn't the current one, or the
+     files can't be read, the server splices every opening until the window
+     accepted before the restart, the current epoch and the one after it,
+     has passed. An opening captured before the restart can't be served
+     again either way. Only key holders produce valid tags, so filling a bucket is a
      load question; `replay_per_epoch` is sized from the server's connection
      rate. The server then answers per §18.3, and the inner stream goes to
      the detour.
@@ -2868,9 +2877,13 @@ For the local node, the routing is:
   namespace's default route goes via the host end of the veth, and the
   host SNATs `bitcoind`'s own outbound connections (its peers, and the
   initial block download) to S;
-- the inbound dials it from the prober's own address, binding with Linux
-  `IP_TRANSPARENT`, and sets the socket's mark explicitly (`SO_MARK`), as
-  go-mmproxy does. mangle OUTPUT saves that mark on the connection
+- the inbound dials it from the prober's own address, IP and port both,
+  binding with Linux `IP_TRANSPARENT`, and sets the socket's mark
+  explicitly (`SO_MARK`), as go-mmproxy does. The port matters: Core's
+  `version` message reports the address and port it sees the peer at
+  (`addr_recv`), so an upstream connection from another port would tell
+  the prober it was relayed. The binding doesn't collide with the inbound's
+  accepted socket, since the two 4-tuples differ in their destination. mangle OUTPUT saves that mark on the connection
   (`CONNMARK --save-mark`), and mangle PREROUTING restores it on packets
   arriving from the veth (`CONNMARK --restore-mark`);
 - an `ip rule` matching both the mark and the host end of the veth as the
