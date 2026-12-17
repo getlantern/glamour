@@ -3063,16 +3063,20 @@ sequenceDiagram
     participant CV as CircumVolve<br/>evaluator.py
     participant GC as glamour check
     participant LB as loopback<br/>docker
+    participant LD as censor ladder<br/>docker
     participant CO as coordinator
-    participant AG as in-country agent<br/>glamour-eval client
-    participant SV as test server<br/>glamour-eval server
+    participant AG as in-country agent<br/>glamour-loop, then glamour-eval
+    participant SV as test server<br/>outside the country
 
     CV->>GC: stage 1, compile the spec
     GC-->>CV: class, level, overhead or the compile error
     Note over CV: canonical hash, reused within the run and day
     CV->>LB: stage 2, a full transfer with no censor
     LB-->>CV: works through the real stack and normalizer?
-    CV->>CO: stage 3, the spec and the scenario
+    CV->>LD: stage 3, every enabled rung
+    LD-->>CV: per-rung verdicts, the gate's decision
+    CV->>CO: stage 4, a gate pass or a sampled failure
+    Note over CO: §19.10
     CO->>AG: run k times, each on a fresh server port
     AG->>SV: handshake, 50 to 100 KB, then a late exchange
     SV-->>AG: bytes echoed, checked byte for byte
@@ -3084,9 +3088,9 @@ The stages run inside one evaluation call, cheapest first. OpenEvolve's own
 cascade isn't used: it gates each stage on the score, and when a later stage
 times out it keeps the earlier stage's score as the program's fitness, so a
 spec that passed loopback could rank as an elite without an in-country run.
-Here a candidate's fitness is zero unless stage 3 scored it, and the
-evaluation's timeout covers stage 3's runs, confirmation included. G4a's
-Docker-only search (§19.8) has no stage 3: it scores in docker instead,
+Here a candidate's fitness is zero unless stage 4 scored it, and the
+evaluation's timeout covers stage 4's runs, confirmation included. G4a's
+Docker-only search (§19.8) has no stage 4: it scores in docker instead,
 against OpenGFW in G4a and against a ladder of censors from G4a2 (§19.9), as a separate, offline fitness in a separate archive, and
 nothing from that archive is deployed or seeds a live search without being
 scored live.
@@ -3102,10 +3106,12 @@ scored live.
    handshake and transfer through `hysteria2x` and the glamour inbound,
    normalizer included. It rejects the many specs that compile but break
    the connection, as engine operations can (§3.4), without spending an
-   in-country run. The docker censor ladder (§19.9) can join this stage as
-   a cheap pre-filter for a live search, but its verdict is only a hint.
-3. **In country.** A spec reaches this stage only through the ladder's
-   gate (§19.10), apart from a sample of the specs the gate stops. The
+   in-country run.
+3. **The ladder.** Every enabled rung of §19.9, in docker. In a live
+   search it gates the next stage (§19.10): a spec goes in country only if
+   it passes its country's rung, apart from a sample of the specs it
+   stops.
+4. **In country.** The
    agent at the scenario's vantage point runs the spec k times (§19.4). Specs that reach a success rate of at least one half
    are run k more times, and at a second vantage point in the same
    country, before the archive counts them as elites. If the controls void
@@ -3139,7 +3145,7 @@ free of lantern-box (§17.4). It has two roles:
   in China, and every search would measure glamour on top of an evasion
   already present. The harness's client therefore turns SNI cutting and
   Chrome parroting off, which needs an option in lantern-box's QUIC
-  options (G4b). A spec that wins is checked again on the production stack
+  options (G4b2). A spec that wins is checked again on the production stack
   at confirmation, since that is what users run.
 
 The coordinator runs beside CircumVolve and drives the agents over SSH, as
@@ -3317,7 +3323,7 @@ compared only with itself.
 | `gfw-2025` | CensorLab script | the GFW in §4.7: inspects only the first datagram of a 5-tuple flow unseen for 60 s, and only when the source port is above the destination port; decrypts a v1 Initial (v2 passes) and reads the SNI from that datagram alone, never across datagrams; on a match, lets the Initial through and, after the short delay §4.7 records, drops client-to-server packets on (src IP, dst IP, dst port) for 180 s |
 | `tspu-2026` | CensorLab script | the TSPU in §4.7: inspects v1 Initials (v2 passes) anywhere in a flow, on all ports; on a match, drops the 4-tuple for 420 s, refreshed by each packet. CensorLab's TSPU-style IPv4 fragment buffering is left off, and no rung models IP fragments (see below) |
 | `next-sni` | CensorLab script | a stronger SNI censor nobody has deployed: reassembles CRYPTO frames across datagrams (CensorLab's `quic.new_reassembler()`) and within one, decrypts v1 and v2, ignores ports, and inspects every Initial in the flow's first N datagrams |
-| `next-shape` | CensorLab script with an ONNX classifier | a censor that blocks on the shape of a flow's first datagrams (sizes, timing, entropy), not on any parsed field, trained on the unshaped traffic of the harness it scores against background QUIC. G4a's harness sends its own echo protocol (ALPN `glamour-loop`), not Hysteria2, so this rung waits for a harness that runs `hysteria2x` (§19.4, G4b); trained on the echo protocol, it would score differences users never send |
+| `next-shape` | CensorLab script with an ONNX classifier | a censor that blocks on the shape of a flow's first datagrams (sizes, timing, entropy), not on any parsed field, trained on the unshaped traffic of the harness it scores against background QUIC. G4a's harness sends its own echo protocol (ALPN `glamour-loop`), not Hysteria2, so this rung waits for a harness that runs `hysteria2x` (§19.4, G4b2); trained on the echo protocol, it would score differences users never send |
 | `opengfw` | OpenGFW, pinned | real censor code that we didn't write, as a check on our own scripts |
 
 The scripts live beside the scenario, pinned by hash in the run's snapshot
@@ -3497,29 +3503,41 @@ of §19.3 run cheapest first, and each gates the next:
    confirm.
 
 **The gate.** A live search sends a spec in country only if it passes the
-rung that models the scenario's country (`gfw-2025` for China,
-`tspu-2026` for Russia) or a stronger rung (`next-sni`, once enabled).
-Two kinds of ladder verdict don't count as failures at the gate:
+rung that models the scenario's country: `gfw-2025` for China, `tspu-2026`
+for Russia. A stronger rung can't stand in for it, since none is stronger
+in every respect: `next-sni` inspects only a flow's first N datagrams,
+while `tspu-2026` inspects Initials anywhere in it, so a long enough
+prelude fails `tspu-2026` and passes `next-sni`. Stronger rungs still
+count toward the ladder's score and archive feature (§19.9). Two kinds of
+verdict on the country's rung are treated differently:
 
-- **Approximations.** A `gfw-2025` block labelled an approximation
-  (§19.9) is a verdict where our model is stricter than the GFW, so the
-  spec goes through.
+- **Approximations.** A `gfw-2025` block labelled an approximation (§19.9)
+  may be one where our model is stricter than the GFW, but G4a2 labels
+  from the spec's vocabulary, not from what happened to the blocked flow,
+  so the label alone can't let a spec through: a spec would only need an
+  unused `split` to buy an in-country run. These specs go to the sample
+  below at a higher share, half by default, until the label comes from
+  the blocked flow itself (the frame-level parse §19.9 plans upstream).
 - **Voids.** A spec whose ladder evaluation is void has no verdict, so it
   is evaluated again, as §19.9 does, not stopped.
 
-Iran has no measured rung yet. Until it does, an Iran scenario gates on
-`next-sni`, the strongest rung there is, and its sample (below) is larger.
+Iran has no measured rung yet. An Iran scenario gates on `next-sni`, the
+strongest SNI rung, once it is enabled; until then Iran scenarios wait,
+which fits Iran coming later (§19.8).
 
 **The sample.** A gate that only ever sends ladder passes in country would
 never learn where the ladder is wrong. So a fixed share of the specs the
 gate stops, 10% by default, goes in country anyway, chosen at random from
-a seed recorded in the run. Sampled specs are scored like any other. One
-that passes in country while failing its country's rung is a disagreement
-between our model and the censor, and the run records it with both
-verdicts and the spec, for someone to fix the rung's script. A spec the
-gate stops and the sample skips scores zero in the live archive, as §19.3
-scores every spec stage 3 didn't run, and its artifact names the rung that
-stopped it, so the model sees why.
+a seed recorded in the run. Sampled specs are scored like any other. The
+run records every disagreement between the country's rung and the
+censor, with both verdicts and the spec, for someone to fix the rung's
+script, in both directions: a spec that fails the rung and passes in
+country shows the rung is too strict, and one that passes the rung and
+fails in country shows it is too loose, which is the case that wastes VPS
+runs. A spec the gate stops and the sample skips scores zero in the live
+archive, as §19.3 scores every spec the in-country stage (stage 4) didn't
+run, and its artifact names the rung that stopped it, so the model sees
+why.
 
 **The client.** G4b starts with G4a's `glamour-loop` as the in-country
 client, against a test server outside the country, rather than waiting
@@ -3531,9 +3549,12 @@ of Hysteria2 traffic, since its echo protocol isn't Hysteria2, and its
 client stack isn't the one users run. A spec that wins is confirmed on
 the production stack before it becomes a track, as §19.4 already
 requires, and `glamour-eval` replaces `glamour-loop` once G4b2 ships. The
-in-country stage reuses G4a2's harness changes: the late exchange made
-after the measured onset (§19.4), fresh server ports from the pool below
-the client's source ports, and the oversized-datagram check. Its controls
+in-country stage builds on G4a2's harness changes, the late exchange and
+the oversized-datagram check, but G4b still has to add what a real censor
+needs and a docker rung doesn't: §19.4's datagram traces, probes and
+server arrival log to measure the onset, rather than a rung's fixed
+onset, and a cooldown table per vantage point and server port, rather
+than G4a2's pool per evaluation. Its controls
 are §19.4's, since a real censor keeps no log we can read: the empty spec
 must fail and a framing builtin must pass.
 
