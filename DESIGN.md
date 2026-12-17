@@ -3086,8 +3086,8 @@ times out it keeps the earlier stage's score as the program's fitness, so a
 spec that passed loopback could rank as an elite without an in-country run.
 Here a candidate's fitness is zero unless stage 3 scored it, and the
 evaluation's timeout covers stage 3's runs, confirmation included. G4a's
-Docker-only search (§19.8) has no stage 3: it scores against a ladder of
-censors in docker instead (§19.9), as a separate, offline fitness in a separate archive, and
+Docker-only search (§19.8) has no stage 3: it scores in docker instead,
+against OpenGFW in G4a and against a ladder of censors from G4a2 (§19.9), as a separate, offline fitness in a separate archive, and
 nothing from that archive is deployed or seeds a live search without being
 scored live.
 1. **Compile.** `glamour check --max-level N` on the spec: it fails if the
@@ -3257,9 +3257,10 @@ censors, and two limits followed from having one:
   neither the GFW nor the TSPU. It differs from both on the table in §4.7,
   so a spec could beat it for a reason neither real censor shares, or lose
   to it for one neither has.
-- **It can't be made harder.** Every evasion in §4.7 (framing, QUIC v2,
-  low source ports, splitting the Initial) defeats the censors measured
-  today. A search scored only against them mostly rediscovers those, and
+- **It can't be made harder.** The evasions in §4.7 each defeat a censor
+  measured today: framing and QUIC v2 defeat both, while low source ports
+  and splitting the Initial defeat the GFW (splitting is untested on the
+  TSPU). A search scored only against them mostly rediscovers those, and
   the goal is strategies that survive the next censor, not the last one.
 
 [CensorLab](https://github.com/SPIN-UMass/censorlab) (Sheffey and
@@ -3278,8 +3279,11 @@ from the middlebox's start command) confirmed the parts this depends on:
 
 - **Forwarded traffic.** CensorLab's default rule, in the raw table's
   PREROUTING chain, sees the client-to-server traffic the middlebox
-  forwards, and it binds its queues before adding the rule, so no packet
-  passes unfiltered.
+  forwards, and it binds its queues before adding the rule. G4a's
+  readiness check accepts any NFQUEUE rule, but CensorLab can come up with
+  its IPv4 inbound rule missing (only the IPv6 one installed) and still
+  install an IPv4 OUTPUT rule, so for CensorLab the check looks for the
+  IPv4 NFQUEUE rule in the chain it was told to use.
 - **Controls.** With a script that drops Initials carrying the blocked
   SNI, the empty spec was blocked and the framing builtin passed on every
   rules-only seed.
@@ -3304,10 +3308,10 @@ middlebox run:
 
 | Rung | Censor | Models |
 |---|---|---|
-| `gfw-2025` | CensorLab script | the GFW in §4.7: inspects only the first datagram of a 5-tuple flow unseen for 60 s, and only when the source port is above the destination port; decrypts a v1 Initial (v2 passes) and reads the SNI from that datagram alone, never across datagrams; on a match, drops client-to-server packets on (src IP, dst IP, dst port) for 180 s |
+| `gfw-2025` | CensorLab script | the GFW in §4.7: inspects only the first datagram of a 5-tuple flow unseen for 60 s, and only when the source port is above the destination port; decrypts a v1 Initial (v2 passes) and reads the SNI from that datagram alone, never across datagrams; on a match, lets the Initial through and, after the short delay §4.7 records, drops client-to-server packets on (src IP, dst IP, dst port) for 180 s |
 | `tspu-2026` | CensorLab script | the TSPU in §4.7: inspects v1 Initials (v2 passes) anywhere in a flow, on all ports; on a match, drops the 4-tuple for 420 s, refreshed by each packet; IPv4 fragments buffered the TSPU way |
 | `next-sni` | CensorLab script | a stronger SNI censor nobody has deployed: reassembles CRYPTO frames across datagrams (CensorLab's `quic.new_reassembler()`) and within one, decrypts v1 and v2, ignores ports, and inspects every Initial in the flow's first N datagrams |
-| `next-shape` | CensorLab script with an ONNX classifier | a censor that blocks on the shape of a flow's first datagrams (sizes, timing, entropy), trained on unshaped Hysteria2 against background QUIC, not on any parsed field. Later than the others: it needs a training set |
+| `next-shape` | CensorLab script with an ONNX classifier | a censor that blocks on the shape of a flow's first datagrams (sizes, timing, entropy), not on any parsed field, trained on the unshaped traffic of the harness it scores against background QUIC. G4a's harness sends its own echo protocol (ALPN `glamour-loop`), not Hysteria2, so this rung waits for a harness that runs `hysteria2x` (§19.4, G4b); trained on the echo protocol, it would score differences users never send |
 | `opengfw` | OpenGFW, pinned | real censor code that we didn't write, as a check on our own scripts |
 
 The scripts live beside the scenario, pinned by hash in the run's snapshot
@@ -3328,9 +3332,13 @@ verdict, and each rung must decide instead:
   finds malformed, such as one with the reserved header bits set. In the
   feasibility run that alone let a reserved-bits seed through, one that
   OpenGFW blocked. A rung must say what such a datagram gets. The measured
-  rungs pass it only where §4.7's measurements show the real censor
-  passing it, and block it otherwise. `next-sni` drops any v1 or v2
-  Initial it can't parse, since a strict censor can afford to.
+  rungs follow the measurements in §4.7 and §4.8: reserved bits set to
+  `11` evade the GFW there, so `gfw-2025` passes them, as CensorLab's
+  refusal happens to. Where nothing was measured, as for every §4.8
+  strategy against the TSPU, the script passes the datagram and marks the
+  verdict as assumed in its source and in the rung's results, so an
+  unmeasured verdict is never read as a measured one. `next-sni` drops any
+  v1 or v2 Initial it can't parse, since a strict censor can afford to.
 
 The censors disagree on more than parse failures. With the same simple
 SNI script, CensorLab blocked three seeds that OpenGFW let through (an
@@ -3348,17 +3356,33 @@ the controls change to test the path and the censor separately:
 - the empty spec with an SNI not on the list must pass, proving the path
   and server work.
 
-Either going the wrong way voids that rung's batch, as in §19.4. Every
-run, control or candidate, uses a fresh server port, since `gfw-2025`
-blocks a destination port for 180 s and a control's block would otherwise
-fail the next run.
+`next-shape` blocks on shape, not the SNI, so for it the pair differs:
+unshaped traffic of the harness must be blocked, and background QUIC of
+the kind it was trained to allow must pass. Either control going the wrong
+way voids that rung's batch, as in §19.4. Every run, control or candidate,
+uses a fresh server port, since `gfw-2025` blocks a destination port for
+180 s and a control's block would otherwise fail the next run.
+
+**Onset.** `gfw-2025`'s block starts after the triggering Initial, as the
+GFW's does, so a short transfer could finish first. The offline harness
+therefore adds §19.4's late exchange, made after the rung's configured
+delay plus a margin, and a run passes only if that exchange works too. A
+blocked control is a run whose late exchange fails, not one that got no
+reply at all, since a control can get its first replies before the block
+starts.
 
 **The score.** A candidate's offline fitness is the mean of its success
 rates over the rungs, so beating a hypothetical rung counts as much as
-beating a measured one. The archive gets a feature for the highest rung
-of the ladder passed in order (`gfw-2025`, `tspu-2026`, `next-sni`,
-`next-shape`), so a spec that beats only `next-sni` is kept in its own
-cell rather than crowded out by the many that beat the first two. OpenGFW
+beating a measured one. A candidate is scored only once every rung has a
+valid batch: a voided rung's batch runs again a bounded number of times,
+and a candidate with any rung still void at the end gets no score and
+isn't cached, as G4a treats a void batch now. Dropping the rung would
+score candidates over different rungs, and scoring it zero would charge
+the candidate for a failed control. The archive gets a feature for the
+highest rung passed by its position in the ladder (`gfw-2025`,
+`tspu-2026`, `next-sni`, `next-shape`), whether or not the rungs below it
+were passed, so a spec that beats only `next-sni` is kept in its own cell
+rather than crowded out by the many that beat the first two. OpenGFW
 counts toward the mean but not toward that feature, since it models no
 country.
 
