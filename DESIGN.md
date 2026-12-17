@@ -3337,7 +3337,11 @@ fragments getting through. The check is in the harness's counting
 wrapper, which every write passes through, periodic and injected ones
 included: it records the largest datagram the client attempted, before
 the kernel fragments it or refuses it, so a byte-exact transfer can't hide
-an oversized write. The wrapper keeps hiding the socket from glamour: with
+an oversized write. A timer write can still be under way when the
+connection closes, so the harness seals the wrapper when it takes its
+final counts: under the wrapper's lock it records them and marks the
+wrapper closed, and the wrapper refuses any later write. No datagram
+reaches the wire uncounted, and the counts don't depend on scheduling. The wrapper keeps hiding the socket from glamour: with
 it, glamour would set Don't Fragment and also consume the port-unreachable
 errors that the controls rely on (below).
 
@@ -3434,14 +3438,14 @@ result OpenEvolve marks as timed out is kept out of the database the same
 way. That timeout can't stop the work: OpenEvolve gives up waiting, but
 the synchronous evaluation keeps its worker and containers, and could
 still write its cache entry afterwards, which a later evaluation would
-return as a score. The scenario therefore enforces its own deadline,
-shorter than OpenEvolve's: when it passes, it stops its containers,
-returns a void, and writes no cache entry. What makes that safe is the
-margin between the two deadlines, not a check at the end: the scenario's
-deadline, its cache write included, ends well before OpenEvolve's (a
-minute, against writes that take milliseconds), so a result OpenEvolve
-gave up on was never cached. A check before the rename alone couldn't
-promise that, since the rename can still land after it.
+return as a score. Two changes close
+that. The scenario enforces its own deadline, shorter than OpenEvolve's:
+when it passes, it stops its containers and returns a void, so the work
+ends close to when OpenEvolve stops waiting. And the evaluation no longer
+writes the cache at all: the fork writes the entry after it accepts a
+result that didn't time out, from the result it received. A timed-out
+evaluation's worker may still finish, but nothing it does reaches the
+cache, however long its writes take.
 
 **What it doesn't change.** It remains an offline fitness in its own
 archive (§19.3). Beating `next-sni` says a spec survives a censor we
