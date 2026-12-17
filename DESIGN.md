@@ -3355,12 +3355,17 @@ that the controls rely on (below).
 Two places where CensorLab's parser, not the script, would decide a
 verdict, and each rung must decide instead:
 
-- **Splits within a datagram.** `parse_initial` always reassembles CRYPTO
-  frames within one datagram, and exposes no frame details. The GFW
-  doesn't, so `gfw-2025` blocks a split inside one datagram that the real
-  GFW misses: it is stricter than the GFW there, never looser. Matching it
-  exactly needs a CensorLab option to parse frames one at a time, which we
-  can contribute upstream.
+- **What the parser sees through.** `parse_initial` always reassembles
+  CRYPTO frames within one datagram and exposes no frame details, so it
+  finds the SNI behind three §4.8 strategies that pass the real GFW: a
+  ClientHello split across CRYPTO frames in one datagram, an ACK frame
+  before the CRYPTO frame, and a decoy CRYPTO frame at a high offset.
+  `gfw-2025` therefore blocks all three where the GFW doesn't: it is
+  stricter than the GFW there, never looser. Its results label a block of
+  these three as an approximation, not a measured verdict, so a candidate
+  failing only through them isn't read as failing the GFW. Matching the
+  GFW needs a CensorLab option to parse frames one at a time, which we can
+  contribute upstream.
 - **Initials the parser refuses.** `parse_initial` raises on an Initial it
   finds malformed, such as one with the reserved header bits set. In the
   feasibility run that alone let a reserved-bits seed through, one that
@@ -3426,10 +3431,12 @@ says nothing about the censor and voids the batch, as G4a's control check
 does now. So does a failure a censor's drop can't cause, such as a UDP
 port-unreachable from the server or a harness error: the rungs drop
 packets, so their block shows up as a timeout, and G4a's check already
-refuses a connection refusal. Past that point: the TSPU and OpenGFW block at once, so their
-controls fail during the handshake and never reach it. What a blocked
-control isn't is a run that got no reply at all, since under `gfw-2025` a
-control can get its first replies before the block starts.
+refuses a connection refusal. How far a
+blocked control gets depends on the rung: under `tspu-2026` and OpenGFW
+the block is immediate, so it fails during the handshake, with no reply
+at all, and never reaches the late exchange; under `gfw-2025` it can get
+its first replies before the block starts. Either counts as blocked, as
+long as the rung's log records the block.
 
 **The score.** A candidate's offline fitness is the mean of its success
 rates over the rungs, so beating a hypothetical rung counts as much as
@@ -3438,11 +3445,14 @@ valid batch: a voided rung's batch runs again a bounded number of times,
 and a candidate with any rung still void at the end gets no score and
 isn't cached. Dropping the rung would score candidates over different
 rungs, and scoring it zero would charge the candidate for a failed
-control. The archive gets a feature for the highest rung passed by its
-position in the ladder (`gfw-2025`, `tspu-2026`, `next-sni`,
-`next-shape`), whether or not the rungs below it were passed, so a spec
-that beats only `next-sni` is kept in its own cell rather than crowded
-out by the many that beat the first two. OpenGFW counts toward the mean
+control. A candidate passes a rung when at least half of its runs on that rung
+succeed, the same one-half bar §19.3 uses for in-country elites, applied
+here to each rung's batch on its own. The archive gets a feature for the
+highest rung passed by its position in the ladder (`gfw-2025`,
+`tspu-2026`, `next-sni`, `next-shape`), whether or not the rungs below it
+were passed, with a value of its own for passing none, so a spec that
+beats only `next-sni` is kept in its own cell rather than crowded out by
+the many that beat the first two. OpenGFW counts toward the mean
 but not toward that feature, since it models no country.
 
 **Voids and deadlines.** G4a does only half of the void rule today: it
