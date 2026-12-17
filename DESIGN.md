@@ -3303,8 +3303,12 @@ from the middlebox's start command) confirmed the parts this depends on:
 CensorLab is GPL-3.0. It runs as its own container that the harness
 doesn't link against, as OpenGFW (MPL-2.0) does now.
 
-**The ladder.** Each candidate runs against every rung, each rung its own
-middlebox run:
+**The ladder.** Each candidate runs against every rung the run enables,
+each rung its own middlebox run. A run fixes its rungs when it starts and
+records them in its snapshot, and its archive is never mixed with one
+scored on other rungs: `next-shape` joins only runs started once it
+exists, so G4a2's runs score four rungs and later ones five, each set
+compared only with itself.
 
 | Rung | Censor | Models |
 |---|---|---|
@@ -3339,6 +3343,12 @@ verdict, and each rung must decide instead:
   verdict as assumed in its source and in the rung's results, so an
   unmeasured verdict is never read as a measured one. `next-sni` drops any
   v1 or v2 Initial it can't parse, since a strict censor can afford to.
+  The pinned reassembler can't report that for every Initial: it skips a
+  parse error in a later Initial coalesced into the same datagram and
+  reports the datagram as parsed. `next-sni` therefore needs CensorLab to
+  report each Initial's outcome, the same kind of upstream change as
+  parsing frames one at a time. Until it lands, its results say which
+  datagrams it couldn't judge.
 
 The censors disagree on more than parse failures. With the same simple
 SNI script, CensorLab blocked three seeds that OpenGFW let through (an
@@ -3367,16 +3377,21 @@ uses a fresh server port, since `gfw-2025` blocks a destination port for
 GFW's does, so a short transfer could finish first. The offline harness
 therefore adds §19.4's late exchange, made after the rung's configured
 delay plus a margin, and a run passes only if that exchange works too. A
-blocked control is a run whose late exchange fails, not one that got no
-reply at all, since a control can get its first replies before the block
-starts.
+blocked control is a run that doesn't complete its late exchange, at
+whatever stage it stopped: the TSPU and OpenGFW block at once, so their
+controls fail during the handshake and never reach it. What a blocked
+control isn't is a run that got no reply at all, since under `gfw-2025` a
+control can get its first replies before the block starts.
 
 **The score.** A candidate's offline fitness is the mean of its success
 rates over the rungs, so beating a hypothetical rung counts as much as
 beating a measured one. A candidate is scored only once every rung has a
 valid batch: a voided rung's batch runs again a bounded number of times,
 and a candidate with any rung still void at the end gets no score and
-isn't cached, as G4a treats a void batch now. Dropping the rung would
+isn't cached. G4a does only half of that today: it leaves a void
+uncached but returns a zero, which OpenEvolve still adds to the database,
+where it can take an empty cell and be chosen as a parent. G4a2 marks a
+void result so that the fork keeps it out of the database. Dropping the rung would
 score candidates over different rungs, and scoring it zero would charge
 the candidate for a failed control. The archive gets a feature for the
 highest rung passed by its position in the ladder (`gfw-2025`,
