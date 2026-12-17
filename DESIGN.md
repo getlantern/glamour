@@ -3268,8 +3268,8 @@ Houmansadr, the lab behind CircumVolve) fixes both. A censor in it is a
 short per-connection Python script, or CensorLang, its small DSL that is
 type- and bounds-checked when it loads. Its `quic` module decrypts an
 Initial and returns its SNI and ALPN. Its actions include dropping,
-delaying, injecting forged UDP responses, and buffering IPv4 fragments
-the way the TSPU does, and a script can call an ONNX classifier. Its NFQ
+delaying and injecting forged UDP responses, and a script can call an
+ONNX classifier. Its NFQ
 mode intercepts packets through a netfilter queue as OpenGFW does, so it
 takes OpenGFW's place in G4a's middlebox container, and the check that
 waits for filtering to start carries over.
@@ -3313,7 +3313,7 @@ compared only with itself.
 | Rung | Censor | Models |
 |---|---|---|
 | `gfw-2025` | CensorLab script | the GFW in §4.7: inspects only the first datagram of a 5-tuple flow unseen for 60 s, and only when the source port is above the destination port; decrypts a v1 Initial (v2 passes) and reads the SNI from that datagram alone, never across datagrams; on a match, lets the Initial through and, after the short delay §4.7 records, drops client-to-server packets on (src IP, dst IP, dst port) for 180 s |
-| `tspu-2026` | CensorLab script | the TSPU in §4.7: inspects v1 Initials (v2 passes) anywhere in a flow, on all ports; on a match, drops the 4-tuple for 420 s, refreshed by each packet; IPv4 fragments buffered the TSPU way |
+| `tspu-2026` | CensorLab script | the TSPU in §4.7: inspects v1 Initials (v2 passes) anywhere in a flow, on all ports; on a match, drops the 4-tuple for 420 s, refreshed by each packet. CensorLab's TSPU-style IPv4 fragment buffering is left off: glamour's `fragment` splits datagrams, not IP packets, and its sockets set Don't Fragment, so no candidate sends IP fragments, and the middlebox's connection tracking would reassemble them before the queue anyway |
 | `next-sni` | CensorLab script | a stronger SNI censor nobody has deployed: reassembles CRYPTO frames across datagrams (CensorLab's `quic.new_reassembler()`) and within one, decrypts v1 and v2, ignores ports, and inspects every Initial in the flow's first N datagrams |
 | `next-shape` | CensorLab script with an ONNX classifier | a censor that blocks on the shape of a flow's first datagrams (sizes, timing, entropy), not on any parsed field, trained on the unshaped traffic of the harness it scores against background QUIC. G4a's harness sends its own echo protocol (ALPN `glamour-loop`), not Hysteria2, so this rung waits for a harness that runs `hysteria2x` (§19.4, G4b); trained on the echo protocol, it would score differences users never send |
 | `opengfw` | OpenGFW, pinned | real censor code that we didn't write, as a check on our own scripts |
@@ -3382,7 +3382,10 @@ blocked control is a run that sent its Initial toward the censor and then
 didn't complete its late exchange, at whatever stage it stopped. A run
 that failed before sending anything, such as a client that couldn't start,
 says nothing about the censor and voids the batch, as G4a's control check
-does now. Past that point: the TSPU and OpenGFW block at once, so their
+does now. So does a failure a censor's drop can't cause, such as a UDP
+port-unreachable from the server or a harness error: the rungs drop
+packets, so their block shows up as a timeout, and G4a's check already
+refuses a connection refusal. Past that point: the TSPU and OpenGFW block at once, so their
 controls fail during the handshake and never reach it. What a blocked
 control isn't is a run that got no reply at all, since under `gfw-2025` a
 control can get its first replies before the block starts.
@@ -3400,7 +3403,14 @@ own deadline can end an evaluation first: four rungs, each with its
 controls, its runs and their retries, take far longer than one batch. So
 the evaluation's timeout is set from the enabled rungs, the runs per
 batch, the trial time and the retries, with a margin, and a result
-OpenEvolve marks as timed out is kept out of the database the same way. Dropping the rung would
+OpenEvolve marks as timed out is kept out of the database the same way.
+That timeout can't stop the work: OpenEvolve gives up waiting, but the
+synchronous evaluation keeps its worker and containers, and could still
+write its cache entry afterwards, which a later evaluation would return
+as a score. The scenario therefore enforces its own deadline, shorter
+than OpenEvolve's: when it passes, it stops its containers, returns a
+void, and writes no cache entry. Only an evaluation that finished within
+its deadline writes one. Dropping the rung would
 score candidates over different rungs, and scoring it zero would charge
 the candidate for a failed control. The archive gets a feature for the
 highest rung passed by its position in the ladder (`gfw-2025`,
