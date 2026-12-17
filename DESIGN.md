@@ -3415,7 +3415,12 @@ GFW's does, so a short transfer could finish first. The offline harness
 therefore adds §19.4's late exchange, made after the rung's configured
 delay plus a margin, and a run passes only if that exchange works too. A
 blocked control is a run that sent its Initial toward the censor and then
-didn't complete its late exchange, at whatever stage it stopped. A run
+didn't complete its late exchange, at whatever stage it stopped, and
+whose flow the rung's own log shows it blocking: CensorLab's scripts log
+each verdict with the flow it applies to, as OpenGFW logs its rule
+matches. Missing traffic alone could have another cause on that port, and
+the passing control runs on a different one, so without the censor's own
+record the pair could validate a rung that never acted. A run
 that failed before sending anything, such as a client that couldn't start,
 says nothing about the censor and voids the batch, as G4a's control check
 does now. So does a failure a censor's drop can't cause, such as a UDP
