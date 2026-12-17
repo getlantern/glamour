@@ -3349,8 +3349,10 @@ harness seals the wrapper before it closes the socket. The seal is a flag
 set atomically, not a lock held across writes, so it never waits behind a
 write blocked on a full socket: once it is set, a new write is refused
 without being noted or sent, and closing the socket then releases any
-write already blocked. The harness reads the final records after the
-close returns. A write that was noted before the seal counts as an
+write already blocked. A write that saw the flag clear can still be
+inside the wrapper, so the wrapper also counts the writes in progress,
+and the harness reads the final records only once that count is zero,
+which closing the socket guarantees it will reach. A write that was noted before the seal counts as an
 attempt whether or not the socket took it, and nothing after the seal is
 noted or sent, so the attempts don't depend on how the timers are
 scheduled. The wrapper keeps hiding the socket from glamour: with
@@ -3406,7 +3408,14 @@ unshaped traffic of the harness must be blocked, and background QUIC of
 the kind it was trained to allow must pass. Either control going the wrong
 way voids that rung's batch, as in §19.4. Every run, control or candidate,
 uses a fresh server port, since `gfw-2025` blocks a destination port for
-180 s and a control's block would otherwise fail the next run.
+180 s and a control's block would otherwise fail the next run. The ports
+come from one pool for controls and candidates alike, below the client's
+source ports, as §19.4's allocator does: `gfw-2025` skips flows whose
+source port is at or below the destination port, so a port above them
+would exempt a run from inspection, voiding the rung through its blocked
+control or giving a candidate a pass it didn't earn. G4a's fixed port
+4433 sits below Linux's ephemeral range, but a fresh port per run needs
+the same rule.
 
 **Onset.** `gfw-2025`'s block starts after the triggering Initial, as the
 GFW's does, so a short transfer could finish first. The offline harness
