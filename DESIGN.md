@@ -3345,10 +3345,11 @@ verdict, and each rung must decide instead:
   v1 or v2 Initial it can't parse, since a strict censor can afford to.
   The pinned reassembler can't report that for every Initial: it skips a
   parse error in a later Initial coalesced into the same datagram and
-  reports the datagram as parsed. `next-sni` therefore needs CensorLab to
-  report each Initial's outcome, the same kind of upstream change as
-  parsing frames one at a time. Until it lands, its results say which
-  datagrams it couldn't judge.
+  reports the datagram as parsed, with nothing to say it didn't look. So
+  `next-sni` needs CensorLab to report each Initial's outcome, the same
+  kind of upstream change as parsing frames one at a time, and the rung
+  isn't enabled until that change is in the pinned CensorLab. Contributing
+  it is part of G4a2.
 
 The censors disagree on more than parse failures. With the same simple
 SNI script, CensorLab blocked three seeds that OpenGFW let through (an
@@ -3377,8 +3378,11 @@ uses a fresh server port, since `gfw-2025` blocks a destination port for
 GFW's does, so a short transfer could finish first. The offline harness
 therefore adds §19.4's late exchange, made after the rung's configured
 delay plus a margin, and a run passes only if that exchange works too. A
-blocked control is a run that doesn't complete its late exchange, at
-whatever stage it stopped: the TSPU and OpenGFW block at once, so their
+blocked control is a run that sent its Initial toward the censor and then
+didn't complete its late exchange, at whatever stage it stopped. A run
+that failed before sending anything, such as a client that couldn't start,
+says nothing about the censor and voids the batch, as G4a's control check
+does now. Past that point: the TSPU and OpenGFW block at once, so their
 controls fail during the handshake and never reach it. What a blocked
 control isn't is a run that got no reply at all, since under `gfw-2025` a
 control can get its first replies before the block starts.
@@ -3391,7 +3395,12 @@ and a candidate with any rung still void at the end gets no score and
 isn't cached. G4a does only half of that today: it leaves a void
 uncached but returns a zero, which OpenEvolve still adds to the database,
 where it can take an empty cell and be chosen as a parent. G4a2 marks a
-void result so that the fork keeps it out of the database. Dropping the rung would
+void result so that the fork keeps it out of the database. OpenEvolve's
+own deadline can end an evaluation first: four rungs, each with its
+controls, its runs and their retries, take far longer than one batch. So
+the evaluation's timeout is set from the enabled rungs, the runs per
+batch, the trial time and the retries, with a margin, and a result
+OpenEvolve marks as timed out is kept out of the database the same way. Dropping the rung would
 score candidates over different rungs, and scoring it zero would charge
 the candidate for a failed control. The archive gets a feature for the
 highest rung passed by its position in the ladder (`gfw-2025`,
