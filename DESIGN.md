@@ -3086,8 +3086,8 @@ times out it keeps the earlier stage's score as the program's fitness, so a
 spec that passed loopback could rank as an elite without an in-country run.
 Here a candidate's fitness is zero unless stage 3 scored it, and the
 evaluation's timeout covers stage 3's runs, confirmation included. G4a's
-Docker-only search (§19.8) has no stage 3: it scores against OpenGFW in
-docker instead, as a separate, offline fitness in a separate archive, and
+Docker-only search (§19.8) has no stage 3: it scores against a ladder of
+censors in docker instead (§19.9), as a separate, offline fitness in a separate archive, and
 nothing from that archive is deployed or seeds a live search without being
 scored live.
 1. **Compile.** `glamour check --max-level N` on the spec: it fails if the
@@ -3102,8 +3102,8 @@ scored live.
    handshake and transfer through `hysteria2x` and the glamour inbound,
    normalizer included. It rejects the many specs that compile but break
    the connection, as engine operations can (§3.4), without spending an
-   in-country run. CircumVolve's own docker censor (OpenGFW) can join this
-   stage as a cheap pre-filter, but its verdict is only a hint.
+   in-country run. The docker censor ladder (§19.9) can join this stage as
+   a cheap pre-filter for a live search, but its verdict is only a hint.
 3. **In country.** The agent at the scenario's vantage point runs the spec
    k times (§19.4). Specs that reach a success rate of at least one half
    are run k more times, and at a second vantage point in the same
@@ -3241,12 +3241,133 @@ points, dates, controls and timings. Before one becomes a track:
 | Phase | Work |
 |---|---|
 | G4a | The fork emits specs: the spec-as-candidate scenario, the generated prompt from `glamour vocab`, the compile stage and the loopback stage. In glamour, `glamour check --max-level` and a `Program` method listing the vocab entries a spec uses. A search runs end to end against OpenGFW in docker, with no VPS |
+| G4a2 | The censor ladder (§19.9): CensorLab as the docker censor, with scripts for the measured GFW and TSPU and for stronger hypothetical censors, and OpenGFW kept as one rung |
 | G4b | `glamour-eval` client and server in lantern-box, with a QUIC option turning off SNI cutting and Chrome parroting for the harness's client, and the coordinator with ports, controls and onset. One China vantage point |
 | G4c | Russia, at two ISPs, then the confirmation vantage points; the DNS scenario on `DNSClient` (§17.7: scored by the right answer) |
 | G4d | The path to a track: the evidence export, review, canary tracks through lantern-cloud, and the weekly regression |
 | Later | Iran; TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
 
-### 19.9 Open questions
+### 19.9 The censor ladder (G4a2)
+
+G4a scored candidates offline against OpenGFW, one fixed analyzer that we
+didn't write and can't extend. An offline search is only as good as its
+censors, and two limits followed from having one:
+
+- **It can't model a particular country.** OpenGFW's QUIC analyzer is
+  neither the GFW nor the TSPU. It differs from both on the table in §4.7,
+  so a spec could beat it for a reason neither real censor shares, or lose
+  to it for one neither has.
+- **It can't be made harder.** Every evasion in §4.7 (framing, QUIC v2,
+  low source ports, splitting the Initial) defeats the censors measured
+  today. A search scored only against them mostly rediscovers those, and
+  the goal is strategies that survive the next censor, not the last one.
+
+[CensorLab](https://github.com/SPIN-UMass/censorlab) (Sheffey and
+Houmansadr, the lab behind CircumVolve) fixes both. A censor in it is a
+short per-connection Python script, or CensorLang, its small DSL that is
+type- and bounds-checked when it loads. Its `quic` module decrypts an
+Initial and returns its SNI and ALPN. Its actions include dropping,
+delaying, injecting forged UDP responses, and buffering IPv4 fragments
+the way the TSPU does, and a script can call an ONNX classifier. Its NFQ
+mode intercepts packets through a netfilter queue as OpenGFW does, so it
+takes OpenGFW's place in G4a's middlebox container, and the check that
+waits for filtering to start carries over.
+
+A feasibility run (CensorLab at `cdeb63f`, G4a's harness unchanged apart
+from the middlebox's start command) confirmed the parts this depends on:
+
+- **Forwarded traffic.** CensorLab's default rule, in the raw table's
+  PREROUTING chain, sees the client-to-server traffic the middlebox
+  forwards, and it binds its queues before adding the rule, so no packet
+  passes unfiltered.
+- **Controls.** With a script that drops Initials carrying the blocked
+  SNI, the empty spec was blocked and the framing builtin passed on every
+  rules-only seed.
+- **Glamour's Initials.** Padded, split, PING-inserted and decoy Initials
+  all parse; `parse_initial` decrypts v1 and v2.
+- **State across flows.** `host.state` persists per IP across flows, and
+  `packet.timestamp` gives a clock, enough for `gfw-2025`'s residual block
+  on the destination port from any source port.
+- **Cost.** A transfer takes about 4 ms through CensorLab against 2 ms
+  through OpenGFW, negligible beside the 5 s control timeouts. The image
+  is the large part: the repository's Dockerfile bundles Zeek, Suricata
+  and Snort and failed to build in 12 GB of free Docker disk, so the
+  scenario builds the flake's slim image (`nix build .#docker-live`,
+  about 2 GB, 8 minutes cold) instead. It ran on arm64; amd64 is still to
+  be built.
+
+CensorLab is GPL-3.0. It runs as its own container that the harness
+doesn't link against, as OpenGFW (MPL-2.0) does now.
+
+**The ladder.** Each candidate runs against every rung, each rung its own
+middlebox run:
+
+| Rung | Censor | Models |
+|---|---|---|
+| `gfw-2025` | CensorLab script | the GFW in §4.7: inspects only the first datagram of a 5-tuple flow unseen for 60 s, and only when the source port is above the destination port; decrypts a v1 Initial (v2 passes) and reads the SNI from that datagram alone, never across datagrams; on a match, drops client-to-server packets on (src IP, dst IP, dst port) for 180 s |
+| `tspu-2026` | CensorLab script | the TSPU in §4.7: inspects v1 Initials (v2 passes) anywhere in a flow, on all ports; on a match, drops the 4-tuple for 420 s, refreshed by each packet; IPv4 fragments buffered the TSPU way |
+| `next-sni` | CensorLab script | a stronger SNI censor nobody has deployed: reassembles CRYPTO frames across datagrams (CensorLab's `quic.new_reassembler()`) and within one, decrypts v1 and v2, ignores ports, and inspects every Initial in the flow's first N datagrams |
+| `next-shape` | CensorLab script with an ONNX classifier | a censor that blocks on the shape of a flow's first datagrams (sizes, timing, entropy), trained on unshaped Hysteria2 against background QUIC, not on any parsed field. Later than the others: it needs a training set |
+| `opengfw` | OpenGFW, pinned | real censor code that we didn't write, as a check on our own scripts |
+
+The scripts live beside the scenario, pinned by hash in the run's snapshot
+with CensorLab's image ID, as OpenGFW's rules are now. Each one cites the
+row of §4.7 or the hypothesis it encodes, so a rung that disagrees with a
+newer measurement can be found and changed.
+
+Two places where CensorLab's parser, not the script, would decide a
+verdict, and each rung must decide instead:
+
+- **Splits within a datagram.** `parse_initial` always reassembles CRYPTO
+  frames within one datagram, and exposes no frame details. The GFW
+  doesn't, so `gfw-2025` blocks a split inside one datagram that the real
+  GFW misses: it is stricter than the GFW there, never looser. Matching it
+  exactly needs a CensorLab option to parse frames one at a time, which we
+  can contribute upstream.
+- **Initials the parser refuses.** `parse_initial` raises on an Initial it
+  finds malformed, such as one with the reserved header bits set. In the
+  feasibility run that alone let a reserved-bits seed through, one that
+  OpenGFW blocked. A rung must say what such a datagram gets. The measured
+  rungs pass it only where §4.7's measurements show the real censor
+  passing it, and block it otherwise. `next-sni` drops any v1 or v2
+  Initial it can't parse, since a strict censor can afford to.
+
+The censors disagree on more than parse failures. With the same simple
+SNI script, CensorLab blocked three seeds that OpenGFW let through (an
+Initial decoy, an ACK before the CRYPTO frame, a decoy at a high offset),
+and let through the reserved-bits seed OpenGFW blocked. Disagreement is
+what the ladder is for, but it means G4a's docker test, which expects seed
+08 to pass, must expect a verdict per rung.
+
+**Controls, per rung.** G4a's positive control was a framing builtin, a
+spec known to evade. On a hypothetical rung no spec is known to evade, so
+the controls change to test the path and the censor separately:
+
+- the empty spec with the blocked SNI must be blocked, proving the censor
+  works;
+- the empty spec with an SNI not on the list must pass, proving the path
+  and server work.
+
+Either going the wrong way voids that rung's batch, as in §19.4. Every
+run, control or candidate, uses a fresh server port, since `gfw-2025`
+blocks a destination port for 180 s and a control's block would otherwise
+fail the next run.
+
+**The score.** A candidate's offline fitness is the mean of its success
+rates over the rungs, so beating a hypothetical rung counts as much as
+beating a measured one. The archive gets a feature for the highest rung
+of the ladder passed in order (`gfw-2025`, `tspu-2026`, `next-sni`,
+`next-shape`), so a spec that beats only `next-sni` is kept in its own
+cell rather than crowded out by the many that beat the first two. OpenGFW
+counts toward the mean but not toward that feature, since it models no
+country.
+
+**What it doesn't change.** It remains an offline fitness in its own
+archive (§19.3). Beating `next-sni` says a spec survives a censor we
+imagined, which is what makes it worth an in-country run; it doesn't put
+it in front of users.
+
+### 19.10 Open questions
 
 - **Which model.** CircumVolve used GPT-5.1. The prompt is generated from
   the schema, so the fork can run any model OpenEvolve supports. We should
