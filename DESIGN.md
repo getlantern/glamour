@@ -3333,8 +3333,13 @@ reassembles them before CensorLab's queue sees them, so the ladder would
 score Linux's reassembly rather than any censor. The network keeps a
 1,500-byte MTU, as real paths do, and a candidate that sends a datagram
 larger than the path allows fails every rung: no deployment can count on
-fragments getting through. The harness's wrapper also passes the socket
-through, so glamour's Don't Fragment applies where it would in a client.
+fragments getting through. The check is in the harness's counting
+wrapper, which every write passes through, periodic and injected ones
+included: it records the largest datagram the client attempted, before
+the kernel fragments it or refuses it, so a byte-exact transfer can't hide
+an oversized write. The wrapper keeps hiding the socket from glamour: with
+it, glamour would set Don't Fragment and also consume the port-unreachable
+errors that the controls rely on (below).
 
 Two places where CensorLab's parser, not the script, would decide a
 verdict, and each rung must decide instead:
@@ -3408,33 +3413,35 @@ rates over the rungs, so beating a hypothetical rung counts as much as
 beating a measured one. A candidate is scored only once every rung has a
 valid batch: a voided rung's batch runs again a bounded number of times,
 and a candidate with any rung still void at the end gets no score and
-isn't cached. G4a does only half of that today: it leaves a void
-uncached but returns a zero, which OpenEvolve still adds to the database,
-where it can take an empty cell and be chosen as a parent. G4a2 marks a
-void result so that the fork keeps it out of the database. OpenEvolve's
-own deadline can end an evaluation first: four rungs, each with its
-controls, its runs and their retries, take far longer than one batch. So
-the evaluation's timeout is set from the enabled rungs, the runs per
-batch, the trial time and the retries, with a margin, and a result
-OpenEvolve marks as timed out is kept out of the database the same way.
-That timeout can't stop the work: OpenEvolve gives up waiting, but the
-synchronous evaluation keeps its worker and containers, and could still
-write its cache entry afterwards, which a later evaluation would return
-as a score. The scenario therefore enforces its own deadline, shorter
-than OpenEvolve's: when it passes, it stops its containers, returns a
-void, and writes no cache entry. Only an evaluation that finished within
-its deadline writes one, and the write itself is checked: the cache
-writes a temporary file and then renames it into place, so the scenario
-checks its deadline after the temporary file is written and before the
-rename, and discards the file if the deadline has passed. Dropping the rung would
-score candidates over different rungs, and scoring it zero would charge
-the candidate for a failed control. The archive gets a feature for the
-highest rung passed by its position in the ladder (`gfw-2025`,
-`tspu-2026`, `next-sni`, `next-shape`), whether or not the rungs below it
-were passed, so a spec that beats only `next-sni` is kept in its own cell
-rather than crowded out by the many that beat the first two. OpenGFW
-counts toward the mean but not toward that feature, since it models no
-country.
+isn't cached. Dropping the rung would score candidates over different
+rungs, and scoring it zero would charge the candidate for a failed
+control. The archive gets a feature for the highest rung passed by its
+position in the ladder (`gfw-2025`, `tspu-2026`, `next-sni`,
+`next-shape`), whether or not the rungs below it were passed, so a spec
+that beats only `next-sni` is kept in its own cell rather than crowded
+out by the many that beat the first two. OpenGFW counts toward the mean
+but not toward that feature, since it models no country.
+
+**Voids and deadlines.** G4a does only half of the void rule today: it
+leaves a void uncached but returns a zero, which OpenEvolve still adds to
+the database, where it can take an empty cell and be chosen as a parent.
+G4a2 marks a void result so that the fork keeps it out of the database.
+OpenEvolve's own deadline can end an evaluation first: four rungs, each
+with its controls, its runs and their retries, take far longer than one
+batch. So the evaluation's timeout is set from the enabled rungs, the
+runs per batch, the trial time and the retries, with a margin, and a
+result OpenEvolve marks as timed out is kept out of the database the same
+way. That timeout can't stop the work: OpenEvolve gives up waiting, but
+the synchronous evaluation keeps its worker and containers, and could
+still write its cache entry afterwards, which a later evaluation would
+return as a score. The scenario therefore enforces its own deadline,
+shorter than OpenEvolve's: when it passes, it stops its containers,
+returns a void, and writes no cache entry. What makes that safe is the
+margin between the two deadlines, not a check at the end: the scenario's
+deadline, its cache write included, ends well before OpenEvolve's (a
+minute, against writes that take milliseconds), so a result OpenEvolve
+gave up on was never cached. A check before the rename alone couldn't
+promise that, since the rename can still land after it.
 
 **What it doesn't change.** It remains an offline fitness in its own
 archive (§19.3). Beating `next-sni` says a spec survives a censor we
