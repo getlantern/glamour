@@ -3335,15 +3335,25 @@ score Linux's reassembly rather than any censor. The network keeps a
 larger than the path allows fails every rung: no deployment can count on
 fragments getting through. The check is in the harness's counting
 wrapper, which every write passes through, periodic and injected ones
-included: it records the largest datagram the client attempted, before
-the kernel fragments it or refuses it, so a byte-exact transfer can't hide
-an oversized write. A timer write can still be under way when the
-connection closes, so the harness seals the wrapper before it closes the
-socket: under the wrapper's lock it takes the final counts and marks the
-wrapper sealed, and the wrapper refuses any later write without sending
-or counting it. Every write before the seal reaches an open socket and is
-counted, and none after it goes out, so the counts are exactly what went
-to the wire, however the timers are scheduled. The wrapper keeps hiding the socket from glamour: with
+included. It keeps two records apart:
+
+- **attempts:** the largest datagram the client tried to send, noted
+  before the write reaches the socket, so a write the kernel fragments or
+  refuses still fails the candidate;
+- **sends:** the bytes and datagrams the socket accepted, as G4a counts
+  them now, which the controls use to tell whether traffic left the
+  client.
+
+A timer write can still be under way when the connection closes, so the
+harness seals the wrapper before it closes the socket. The seal is a flag
+set atomically, not a lock held across writes, so it never waits behind a
+write blocked on a full socket: once it is set, a new write is refused
+without being noted or sent, and closing the socket then releases any
+write already blocked. The harness reads the final records after the
+close returns. A write that was noted before the seal counts as an
+attempt whether or not the socket took it, and nothing after the seal is
+noted or sent, so the attempts don't depend on how the timers are
+scheduled. The wrapper keeps hiding the socket from glamour: with
 it, glamour would set Don't Fragment and also consume the port-unreachable
 errors that the controls rely on (below).
 
