@@ -2491,7 +2491,9 @@ correct answer arrives, through the same compile-first and repeat rules.
    network test, and a compile note counts against it.
 2. **The real stack on both ends.** The client is the glamour-wrapped
    transport a Lantern client runs, and the server is a glamour inbound
-   (§8.2), so engine specs get their normalizer.
+   (§8.2), so engine specs get their normalizer. G4b's in-country stage is
+   an exception, recorded in §19.10: it runs G4a's `glamour-loop`, and the
+   check on this stack waits for G4b2.
 3. **A full handshake.** A blocked or failed handshake scores zero.
 4. **A data transfer.** After the handshake, the connection carries a
    random 50–100 KB, checked byte for byte. This catches:
@@ -3146,7 +3148,9 @@ free of lantern-box (§17.4). It has two roles:
   already present. The harness's client therefore turns SNI cutting and
   Chrome parroting off, which needs an option in lantern-box's QUIC
   options (G4b2). A spec that wins is checked again on the production stack
-  at confirmation, since that is what users run.
+  at confirmation, since that is what users run. Under G4b, whose
+  confirmation runs still use `glamour-loop` (§19.10), that check moves to
+  G4b2, and no G4b elite becomes a track (G4d) without it.
 
 The coordinator runs beside CircumVolve and drives the agents over SSH, as
 CircumVolve's remote mode does today. It owns three things:
@@ -3253,7 +3257,7 @@ points, dates, controls and timings. Before one becomes a track:
 | G4b2 | `glamour-eval` client and server in lantern-box, on `hysteria2x`, with a QUIC option turning off SNI cutting and Chrome parroting for the harness's client, once lantern-box's `hysteria2x` has glamour; it replaces `glamour-loop` in the in-country stage and unblocks `next-shape` (§19.9) |
 | G4c | Russia, starting on a standing machine and then at a second ISP, then the confirmation vantage points; the DNS scenario on `DNSClient` (§17.7: scored by the right answer) |
 | G4d | The path to a track: the evidence export, review, canary tracks through lantern-cloud, and the weekly regression |
-| Later | Iran, once a vantage point is sourced; TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
+| Later | Iran, once a vantage point is sourced and `next-sni` is enabled, since an Iran scenario gates on it (§19.10); TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
 
 ### 19.9 The censor ladder (G4a2)
 
@@ -3546,9 +3550,11 @@ for `glamour-eval` on lantern-box's `hysteria2x`, which needs glamour in
 carrying the blocked SNI, which is what the measured censors act on, so it
 tests what the gate decided. It can't test a censor that judges the shape
 of Hysteria2 traffic, since its echo protocol isn't Hysteria2, and its
-client stack isn't the one users run. A spec that wins is confirmed on
-the production stack before it becomes a track, as §19.4 already
-requires, and `glamour-eval` replaces `glamour-loop` once G4b2 ships. The
+client stack isn't the one users run. G4b's elites are therefore
+evidence about the censor, not about the production stack: the
+production-stack check §19.4 and §17.7 require waits for G4b2, when
+`glamour-eval` replaces `glamour-loop`, and no G4b elite becomes a track
+(G4d) before it passes that check. The
 in-country stage builds on G4a2's harness changes, the late exchange and
 the oversized-datagram check, but G4b still has to add what a real censor
 needs and a docker rung doesn't: §19.4's datagram traces, probes and
