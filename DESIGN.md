@@ -3313,7 +3313,7 @@ compared only with itself.
 | Rung | Censor | Models |
 |---|---|---|
 | `gfw-2025` | CensorLab script | the GFW in §4.7: inspects only the first datagram of a 5-tuple flow unseen for 60 s, and only when the source port is above the destination port; decrypts a v1 Initial (v2 passes) and reads the SNI from that datagram alone, never across datagrams; on a match, lets the Initial through and, after the short delay §4.7 records, drops client-to-server packets on (src IP, dst IP, dst port) for 180 s |
-| `tspu-2026` | CensorLab script | the TSPU in §4.7: inspects v1 Initials (v2 passes) anywhere in a flow, on all ports; on a match, drops the 4-tuple for 420 s, refreshed by each packet. CensorLab's TSPU-style IPv4 fragment buffering is left off: glamour's `fragment` splits datagrams, not IP packets, and its sockets set Don't Fragment, so no candidate sends IP fragments, and the middlebox's connection tracking would reassemble them before the queue anyway |
+| `tspu-2026` | CensorLab script | the TSPU in §4.7: inspects v1 Initials (v2 passes) anywhere in a flow, on all ports; on a match, drops the 4-tuple for 420 s, refreshed by each packet. CensorLab's TSPU-style IPv4 fragment buffering is left off, and no rung models IP fragments (see below) |
 | `next-sni` | CensorLab script | a stronger SNI censor nobody has deployed: reassembles CRYPTO frames across datagrams (CensorLab's `quic.new_reassembler()`) and within one, decrypts v1 and v2, ignores ports, and inspects every Initial in the flow's first N datagrams |
 | `next-shape` | CensorLab script with an ONNX classifier | a censor that blocks on the shape of a flow's first datagrams (sizes, timing, entropy), not on any parsed field, trained on the unshaped traffic of the harness it scores against background QUIC. G4a's harness sends its own echo protocol (ALPN `glamour-loop`), not Hysteria2, so this rung waits for a harness that runs `hysteria2x` (§19.4, G4b); trained on the echo protocol, it would score differences users never send |
 | `opengfw` | OpenGFW, pinned | real censor code that we didn't write, as a check on our own scripts |
@@ -3322,6 +3322,19 @@ The scripts live beside the scenario, pinned by hash in the run's snapshot
 with CensorLab's image ID, as OpenGFW's rules are now. Each one cites the
 row of §4.7 or the hypothesis it encodes, so a rung that disagrees with a
 newer measurement can be found and changed.
+
+**No IP fragments.** A candidate can still put IP fragments on the wire.
+Glamour sets Don't Fragment only on framing specs, and only when it can
+reach the UDP socket; G4a's harness hands it a counting wrapper that hides
+the socket. So an unframed spec can inject a datagram up to the
+2,048-byte wire cap, which a 1,500-byte path fragments. No rung models
+what a censor does with fragments, and the middlebox's connection tracking
+reassembles them before CensorLab's queue sees them, so the ladder would
+score Linux's reassembly rather than any censor. The network keeps a
+1,500-byte MTU, as real paths do, and a candidate that sends a datagram
+larger than the path allows fails every rung: no deployment can count on
+fragments getting through. The harness's wrapper also passes the socket
+through, so glamour's Don't Fragment applies where it would in a client.
 
 Two places where CensorLab's parser, not the script, would decide a
 verdict, and each rung must decide instead:
@@ -3410,7 +3423,10 @@ write its cache entry afterwards, which a later evaluation would return
 as a score. The scenario therefore enforces its own deadline, shorter
 than OpenEvolve's: when it passes, it stops its containers, returns a
 void, and writes no cache entry. Only an evaluation that finished within
-its deadline writes one. Dropping the rung would
+its deadline writes one, and the write itself is checked: the cache
+writes a temporary file and then renames it into place, so the scenario
+checks its deadline after the temporary file is written and before the
+rename, and discards the file if the deadline has passed. Dropping the rung would
 score candidates over different rungs, and scoring it zero would charge
 the candidate for a failed control. The archive gets a feature for the
 highest rung passed by its position in the ladder (`gfw-2025`,
