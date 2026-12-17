@@ -3338,10 +3338,12 @@ wrapper, which every write passes through, periodic and injected ones
 included: it records the largest datagram the client attempted, before
 the kernel fragments it or refuses it, so a byte-exact transfer can't hide
 an oversized write. A timer write can still be under way when the
-connection closes, so the harness seals the wrapper when it takes its
-final counts: under the wrapper's lock it records them and marks the
-wrapper closed, and the wrapper refuses any later write. No datagram
-reaches the wire uncounted, and the counts don't depend on scheduling. The wrapper keeps hiding the socket from glamour: with
+connection closes, so the harness seals the wrapper before it closes the
+socket: under the wrapper's lock it takes the final counts and marks the
+wrapper sealed, and the wrapper refuses any later write without sending
+or counting it. Every write before the seal reaches an open socket and is
+counted, and none after it goes out, so the counts are exactly what went
+to the wire, however the timers are scheduled. The wrapper keeps hiding the socket from glamour: with
 it, glamour would set Don't Fragment and also consume the port-unreachable
 errors that the controls rely on (below).
 
