@@ -3333,31 +3333,24 @@ reassembles them before CensorLab's queue sees them, so the ladder would
 score Linux's reassembly rather than any censor. The network keeps a
 1,500-byte MTU, as real paths do, and a candidate that sends a datagram
 larger than the path allows fails every rung: no deployment can count on
-fragments getting through. The check is in the harness's counting
-wrapper, which every write passes through, periodic and injected ones
-included. It keeps two records apart:
+fragments getting through. The check belongs in the harness's
+counting wrapper, which every write passes through, periodic and injected
+ones included, and it has two requirements:
 
-- **attempts:** the largest datagram the client tried to send, noted
-  before the write reaches the socket, so a write the kernel fragments or
-  refuses still fails the candidate;
-- **sends:** the bytes and datagrams the socket accepted, as G4a counts
-  them now, which the controls use to tell whether traffic left the
-  client.
+- **It sees every attempted datagram.** The MTU check uses the largest
+  datagram the client tried to send, including writes the kernel
+  fragments or refuses, kept apart from the bytes the socket accepted,
+  which the controls use to tell whether traffic left the client.
+- **Its final counts are complete.** They include every write admitted
+  before the connection shut down, timer writes still in progress
+  included, and nothing after, so a verdict doesn't depend on how the
+  timers are scheduled. Teardown must not wait behind a write blocked on a
+  full socket, since closing the socket is what releases it.
 
-A timer write can still be under way when the connection closes, so the
-harness seals the wrapper before it closes the socket. The seal is a flag
-set atomically, not a lock held across writes, so it never waits behind a
-write blocked on a full socket: once it is set, a new write is refused
-without being noted or sent, and closing the socket then releases any
-write already blocked. A write that saw the flag clear can still be
-inside the wrapper, so the wrapper also counts the writes in progress,
-and the harness reads the final records only once that count is zero,
-which closing the socket guarantees it will reach. A write that was noted before the seal counts as an
-attempt whether or not the socket took it, and nothing after the seal is
-noted or sent, so the attempts don't depend on how the timers are
-scheduled. The wrapper keeps hiding the socket from glamour: with
-it, glamour would set Don't Fragment and also consume the port-unreachable
-errors that the controls rely on (below).
+How the wrapper meets them, and the tests that pin them, belong to G4a2's
+code. The wrapper keeps hiding the socket from glamour: with it, glamour
+would set Don't Fragment and also consume the port-unreachable errors
+that the controls rely on (below).
 
 Two places where CensorLab's parser, not the script, would decide a
 verdict, and each rung must decide instead:
