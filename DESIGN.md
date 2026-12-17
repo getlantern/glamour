@@ -3587,7 +3587,28 @@ batch's controls, retries and confirmation runs, not only its candidates.
 A batch that would cross the limit isn't dispatched: its spec is void,
 not zero, since it never ran, and stays out of the archive (§19.9), and
 the run reports that it reached its limit. Raising the limit is a new
-approval, not a setting the run changes itself. The run also reports how
+approval, not a setting the run changes itself.
+
+A check before dispatch bounds runs but not VPS-hours, since an
+instance costs while it exists, not only while it runs a batch: through
+model calls, ladder retries and offline work between live batches. So
+VPS-hours are counted as instance lifetimes, confirmation instances
+included, from provisioning to release, and the coordinator enforces them
+on its own clock rather than at dispatch:
+
+- an instance idle for longer than a set time, 10 minutes by default, is
+  released, and provisioned again when a batch next needs one, which also
+  brings a fresh IP;
+- when the lifetimes, with the time the live instances would take to
+  release, reach the limit, every instance is released at once, whether a
+  batch is waiting or not, and no more are provisioned;
+- the run has a teardown deadline, after which every instance it
+  provisioned is released, whether the run is still going, has failed or
+  was stopped. A sweep by tag catches instances a crashed coordinator left
+  behind.
+
+The standing Russia machine isn't provisioned or released, so its runs
+count against the run limit only. The run also reports how
 many specs passed the gate and how many the sample sent, so a gate that
 lets nearly everything through, which would mean the ladder isn't
 discriminating, is visible early.
