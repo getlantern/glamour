@@ -2521,7 +2521,7 @@ correct answer arrives, through the same compile-first and repeat rules.
 | G1 | The grammar core on QUIC: `rules`, triggers on `quic.datagram`, `quic.initial` and flow events, the `client_only` actions (`split`, `reorder`, `insert` PING, `pad`, `encode`, `inject`, `delay` on created units, `drop`, `duplicate`, `choose`), `defs`, the caps, and `glamour vocab`. `prelude` and `initial` stay as they are, and a test checks that each builtin can be written as rules |
 | G2 | `engine` actions on QUIC: the generic normalizer (§17.4 item 7), then `insert` fake ACK and decoy CRYPTO, `tamper` on the header, and the lower decoy floor with a HelloRetryRequest test |
 | G3 | One format language for framing fields and layer schemas, with declared layers (§17.3). Then the coded layers: DNS, TLS on its first backend, TCP write segmentation and HTTP. G3a: the field-kind registry behind headers, templates and the vocab, and declared layouts for the built-in contents. G3a2: template elements (masked consts, `hex`, `choice`, long random runs, lengths of the rest, varint lengths) and a variable tail, with every built-in content declared as a layout (`glamour_v1.6`). G3a3: the outermost framing header takes them too, parsed by the server (`glamour_v1.7`). G3b1: the `dns.query` unit and its actions (`glamour_v1.8`); G3b2: `DNSClient`, a standalone shaped UDP resolver client that learns per resolver which strategies it answers; lantern-box's `dnspool` wraps it (glamour stays usable without lantern-box); G3b3: `DNSProfile`, a country's resolvers, strategies and rejected addresses, measured in-country by `glamour dns probe` and `select`; G3b4: lantern-cloud delivers profiles in its per-country DNS section, and lantern-box wraps the client as a `dnspool` member. G3c1: the `tls.client_hello` unit's wire layer, on `prog.WrapStream`: records split and TCP writes segmented, at named positions, with delays (`glamour_v1.9`); G3c2: content edits to a harvested hello. Rules that target a declared layer's fields wait: such a layer is glamour's own, so it evolves by changing its declaration |
-| G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7. Designed in §19: G4a, the fork emitting specs and a loopback search; G4b, the `glamour-eval` harness and coordinator at one China vantage point; G4c, Russia and DNS; G4d, the path from a result to a track |
+| G4 | CircumVolve emits rule specs from `glamour vocab`; the evaluator harness of §17.7. Designed in §19: G4a, the fork emitting specs and a loopback search; G4a2, the censor ladder; G4b, the in-country stage behind the ladder's gate, first with `glamour-loop` at China vantage points; G4b2, the `glamour-eval` harness on `hysteria2x`; G4c, Russia and DNS; G4d, the path from a result to a track |
 | G5 | Stream framing and stream masquerade (§18): a spec describes a TCP stream's whole wire image (opening flights, record framing, decoys) and the server splices unauthenticated connections to a real service. Its forcing function is a BIP324 lookalike. G5a: the stream section and its client codec on `prog.WrapStream`; G5b: the server codec, classification and the pluggable masquerade with its `dial` and `transparent` splices, and lantern-box's `glamour` inbound; G5c: the `bip324-like` builtin, checked against Bitcoin Core's own sizes and timing |
 
 C1a (PR #9) ships in `initial`, which stays. G1 and G3's DNS layer don't
@@ -3104,8 +3104,9 @@ scored live.
    the connection, as engine operations can (§3.4), without spending an
    in-country run. The docker censor ladder (§19.9) can join this stage as
    a cheap pre-filter for a live search, but its verdict is only a hint.
-3. **In country.** The agent at the scenario's vantage point runs the spec
-   k times (§19.4). Specs that reach a success rate of at least one half
+3. **In country.** A spec reaches this stage only through the ladder's
+   gate (§19.10), apart from a sample of the specs the gate stops. The
+   agent at the scenario's vantage point runs the spec k times (§19.4). Specs that reach a success rate of at least one half
    are run k more times, and at a second vantage point in the same
    country, before the archive counts them as elites. If the controls void
    the batch (§19.4), the evaluation waits and runs it again, a bounded
@@ -3196,7 +3197,7 @@ province (the Fujian reports).
 
 | Tier | Where | What it proves |
 |---|---|---|
-| Search | One in-country VPS per country, plus a second for confirmation (§19.3) | The spec evades the censor on a datacenter path |
+| Search | One in-country VPS per country, plus a second for confirmation (§19.3); how each is sourced is in §19.10 | The spec evades the censor on a datacenter path |
 | Validation | Residential proxies (oxylabs, packetstream) for TCP specs. A proxy ends the TCP connection and writes the stream again in its own segments, so only a spec's record splits survive it, not its TCP write cuts. Most residential proxies can't carry UDP, so QUIC specs skip this tier | The spec's record-level shaping evades it on consumer paths |
 | Canary | A track lantern-cloud assigns to a small share of clients that advertise the spec's level (§8.4), measured by the bandit | It works for users, across their ISPs |
 
@@ -3242,10 +3243,11 @@ points, dates, controls and timings. Before one becomes a track:
 |---|---|
 | G4a | The fork emits specs: the spec-as-candidate scenario, the generated prompt from `glamour vocab`, the compile stage and the loopback stage. In glamour, `glamour check --max-level` and a `Program` method listing the vocab entries a spec uses. A search runs end to end against OpenGFW in docker, with no VPS |
 | G4a2 | The censor ladder (§19.9): CensorLab as the docker censor, with scripts for the measured GFW and TSPU and for stronger hypothetical censors, and OpenGFW kept as one rung |
-| G4b | `glamour-eval` client and server in lantern-box, with a QUIC option turning off SNI cutting and Chrome parroting for the harness's client, and the coordinator with ports, controls and onset. One China vantage point |
-| G4c | Russia, at two ISPs, then the confirmation vantage points; the DNS scenario on `DNSClient` (§17.7: scored by the right answer) |
+| G4b | The in-country stage behind the ladder's gate (§19.10), first with G4a's `glamour-loop` as the in-country client: the gate, the sample of gate failures, the coordinator with ports, controls and onset, and China vantage points provisioned per run through Alibaba Cloud |
+| G4b2 | `glamour-eval` client and server in lantern-box, on `hysteria2x`, with a QUIC option turning off SNI cutting and Chrome parroting for the harness's client, once lantern-box's `hysteria2x` has glamour; it replaces `glamour-loop` in the in-country stage and unblocks `next-shape` (§19.9) |
+| G4c | Russia, starting on a standing machine and then at a second ISP, then the confirmation vantage points; the DNS scenario on `DNSClient` (§17.7: scored by the right answer) |
 | G4d | The path to a track: the evidence export, review, canary tracks through lantern-cloud, and the weekly regression |
-| Later | Iran; TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
+| Later | Iran, once a vantage point is sourced; TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
 
 ### 19.9 The censor ladder (G4a2)
 
@@ -3478,10 +3480,79 @@ cache, however long its writes take.
 
 **What it doesn't change.** It remains an offline fitness in its own
 archive (§19.3). Beating `next-sni` says a spec survives a censor we
-imagined, which is what makes it worth an in-country run; it doesn't put
-it in front of users.
+imagined, which is what makes it worth an in-country run (§19.10); it
+doesn't put it in front of users.
 
-### 19.10 Open questions
+### 19.10 From the ladder to the country (G4b)
+
+The search ends in the country. The ladder is cheap, and a VPS run is not:
+it costs a fresh server port, minutes of onset wait, and a vantage point
+that a censor may learn and that may cost money to replace. So the stages
+of §19.3 run cheapest first, and each gates the next:
+
+1. compile;
+2. loopback;
+3. the ladder, every enabled rung;
+4. in country, at the scenario's vantage point, then at a second one to
+   confirm.
+
+**The gate.** A live search sends a spec in country only if it passes the
+rung that models the scenario's country (`gfw-2025` for China,
+`tspu-2026` for Russia) or a stronger rung (`next-sni`, once enabled).
+Two kinds of ladder verdict don't count as failures at the gate:
+
+- **Approximations.** A `gfw-2025` block labelled an approximation
+  (§19.9) is a verdict where our model is stricter than the GFW, so the
+  spec goes through.
+- **Voids.** A spec whose ladder evaluation is void has no verdict, so it
+  is evaluated again, as §19.9 does, not stopped.
+
+Iran has no measured rung yet. Until it does, an Iran scenario gates on
+`next-sni`, the strongest rung there is, and its sample (below) is larger.
+
+**The sample.** A gate that only ever sends ladder passes in country would
+never learn where the ladder is wrong. So a fixed share of the specs the
+gate stops, 10% by default, goes in country anyway, chosen at random from
+a seed recorded in the run. Sampled specs are scored like any other. One
+that passes in country while failing its country's rung is a disagreement
+between our model and the censor, and the run records it with both
+verdicts and the spec, for someone to fix the rung's script. A spec the
+gate stops and the sample skips scores zero in the live archive, as §19.3
+scores every spec stage 3 didn't run, and its artifact names the rung that
+stopped it, so the model sees why.
+
+**The client.** G4b starts with G4a's `glamour-loop` as the in-country
+client, against a test server outside the country, rather than waiting
+for `glamour-eval` on lantern-box's `hysteria2x`, which needs glamour in
+`hysteria2x` first (G4b2). `glamour-loop` makes a real QUIC v1 handshake
+carrying the blocked SNI, which is what the measured censors act on, so it
+tests what the gate decided. It can't test a censor that judges the shape
+of Hysteria2 traffic, since its echo protocol isn't Hysteria2, and its
+client stack isn't the one users run. A spec that wins is confirmed on
+the production stack before it becomes a track, as §19.4 already
+requires, and `glamour-eval` replaces `glamour-loop` once G4b2 ships. The
+in-country stage reuses G4a2's harness changes: the late exchange made
+after the measured onset (§19.4), fresh server ports from the pool below
+the client's source ports, and the oversized-datagram check. Its controls
+are §19.4's, since a real censor keeps no log we can read: the empty spec
+must fail and a framing builtin must pass.
+
+**Vantage points.**
+
+| Country | Source | Notes |
+|---|---|---|
+| China | Alibaba Cloud instances, provisioned through its API for each run and released after it | A fresh instance brings a fresh IP, which a censor hasn't seen probing or flagged, and a region can be chosen per run. Each run's cost is approved before it starts |
+| Russia | A standing machine we already have | One ISP at first; a second at another ISP before results count as confirmed (§19.5, G4c) |
+| Iran | Not sourced yet | Iran comes later (§19.8) |
+
+**Budget.** The gate is also how a run stays within its VPS budget: the
+in-country stage runs only for gate passes and the sample, so its cost
+scales with how many specs the ladder lets through, not with the
+iterations. The run reports both counts, so a run whose gate lets
+nearly everything through, which would mean the ladder isn't
+discriminating, is visible before it spends.
+
+### 19.11 Open questions
 
 - **Which model.** CircumVolve used GPT-5.1. The prompt is generated from
   the schema, so the fork can run any model OpenEvolve supports. We should
