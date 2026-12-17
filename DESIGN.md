@@ -2491,9 +2491,9 @@ correct answer arrives, through the same compile-first and repeat rules.
    network test, and a compile note counts against it.
 2. **The real stack on both ends.** The client is the glamour-wrapped
    transport a Lantern client runs, and the server is a glamour inbound
-   (§8.2), so engine specs get their normalizer. G4b's in-country stage is
-   an exception, recorded in §19.10: it runs G4a's `glamour-loop`, and the
-   check on this stack waits for G4b2.
+   (§8.2), so engine specs get their normalizer. G4b's loopback and
+   in-country stages are an exception, recorded in §19.10: they run G4a's
+   `glamour-loop`, and the check on this stack waits for G4b2.
 3. **A full handshake.** A blocked or failed handshake scores zero.
 4. **A data transfer.** After the handshake, the connection carries a
    random 50–100 KB, checked byte for byte. This catches:
@@ -3105,8 +3105,11 @@ scored live.
    candidate. A result is reused only within the same run, vantage point
    and day: censorship changes by the hour, so an older score says little.
 2. **Loopback.** A client and a server in docker with no censor: the full
-   handshake and transfer through `hysteria2x` and the glamour inbound,
-   normalizer included. It rejects the many specs that compile but break
+   handshake and transfer through the same client and server the
+   in-country stage uses, so a spec that passes here can run there. That
+   is G4a's `glamour-loop` through G4b, as G4a's search already runs it,
+   and `hysteria2x` with the glamour inbound, normalizer included, from
+   G4b2 (§19.10). It rejects the many specs that compile but break
    the connection, as engine operations can (§3.4), without spending an
    in-country run.
 3. **The ladder.** Every enabled rung of §19.9, in docker. In a live
@@ -3543,10 +3546,13 @@ archive, as §19.3 scores every spec the in-country stage (stage 4) didn't
 run, and its artifact names the rung that stopped it, so the model sees
 why.
 
-**The client.** G4b starts with G4a's `glamour-loop` as the in-country
-client, against a test server outside the country, rather than waiting
-for `glamour-eval` on lantern-box's `hysteria2x`, which needs glamour in
-`hysteria2x` first (G4b2). `glamour-loop` makes a real QUIC v1 handshake
+**The client.** G4b starts with G4a's `glamour-loop` as the client of
+both its loopback and in-country stages, against a test server outside
+the country in the latter, rather than waiting for `glamour-eval` on
+lantern-box's `hysteria2x`, which needs glamour in `hysteria2x` first
+(G4b2). Loopback has to move with it: a loopback on `hysteria2x` would
+both need that integration and vouch for a stack the in-country stage
+doesn't run. `glamour-loop` makes a real QUIC v1 handshake
 carrying the blocked SNI, which is what the measured censors act on, so it
 tests what the gate decided. It can't test a censor that judges the shape
 of Hysteria2 traffic, since its echo protocol isn't Hysteria2, and its
@@ -3572,12 +3578,19 @@ must fail and a framing builtin must pass.
 | Russia | A standing machine we already have | One ISP at first; a second at another ISP before results count as confirmed (§19.5, G4c) |
 | Iran | Not sourced yet | Iran comes later (§19.8) |
 
-**Budget.** The gate is also how a run stays within its VPS budget: the
-in-country stage runs only for gate passes and the sample, so its cost
-scales with how many specs the ladder lets through, not with the
-iterations. The run reports both counts, so a run whose gate lets
-nearly everything through, which would mean the ladder isn't
-discriminating, is visible before it spends.
+**Budget.** The gate cuts how much in-country work a run asks for, but it
+can't bound it: a gate can pass nearly everything, and even with no
+passes the sample grows with the iterations. So each run starts with an
+approved limit on its live work, in in-country runs and in VPS-hours, and
+the coordinator checks it before dispatching any batch, counting the
+batch's controls, retries and confirmation runs, not only its candidates.
+A batch that would cross the limit isn't dispatched: its spec is void,
+not zero, since it never ran, and stays out of the archive (§19.9), and
+the run reports that it reached its limit. Raising the limit is a new
+approval, not a setting the run changes itself. The run also reports how
+many specs passed the gate and how many the sample sent, so a gate that
+lets nearly everything through, which would mean the ladder isn't
+discriminating, is visible early.
 
 ### 19.11 Open questions
 
