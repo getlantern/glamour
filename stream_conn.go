@@ -176,7 +176,7 @@ func (p *Program) newStreamConn(c net.Conn, env Env, me int) (*streamConn, error
 		return nil, fmt.Errorf("glamour: seeding the stream: %w", err)
 	}
 	cfg := p.stream
-	tagKey, err := hkdf.Key(sha256.New, k.master, nil, cfg.info+"/tag", 32)
+	tagKey, err := streamTagKey(k.master, cfg.info)
 	if err != nil {
 		return nil, err
 	}
@@ -787,4 +787,14 @@ func (s halfCloseFramed) CloseWrite() error {
 	}
 	s.wclosed = true
 	return nil
+}
+
+// streamTagLabel is the HKDF info of the stream tag's key. Its prefix keeps
+// it apart from every other key glamour derives from the master key, which
+// all use fixed "glamour/..." labels: with info "glamour", a bare info+"/tag"
+// would be "glamour/tag", the SipHash tag key's label.
+func streamTagLabel(info string) string { return "glamour/stream/" + info + "/tag" }
+
+func streamTagKey(master []byte, info string) ([]byte, error) {
+	return hkdf.Key(sha256.New, master, nil, streamTagLabel(info), 32)
 }

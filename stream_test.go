@@ -349,7 +349,7 @@ func TestStreamGolden(t *testing.T) {
 		t.Fatalf("client garbage %d", g)
 	}
 	rc := w[0][:64]
-	tk, _ := hkdf.Key(sha256.New, streamKey, nil, "glamour/bip324-like/tag", 32)
+	tk, _ := hkdf.Key(sha256.New, streamKey, nil, "glamour/stream/glamour/bip324-like/tag", 32)
 	m := hmac.New(sha256.New, tk)
 	m.Write(rc)
 	var e [8]byte
@@ -1227,5 +1227,27 @@ func TestStreamHandshakeTimeoutError(t *testing.T) {
 	_, err = c.Write([]byte("x"))
 	if errors.As(err, &ne) && ne.Timeout() {
 		t.Errorf("a write failure reported as a timeout: %v", err)
+	}
+}
+
+func TestStreamTagKeyIsItsOwn(t *testing.T) {
+	master := bytes.Repeat([]byte{7}, 32)
+	for _, label := range []string{"glamour/tag", "glamour/decoy-tag", "glamour/iv-pad"} {
+		other, err := hkdf.Key(sha256.New, master, nil, label, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, info := range []string{"glamour", "glamour/decoy", "x"} {
+			if label == streamTagLabel(info) {
+				t.Fatalf("info %q gives the label %q", info, label)
+			}
+			k, err := streamTagKey(master, info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(k[:16], other) {
+				t.Fatalf("info %q: the stream tag key starts with the %q key", info, label)
+			}
+		}
 	}
 }

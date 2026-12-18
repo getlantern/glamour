@@ -295,8 +295,9 @@ server must run glamour. It can't also have `rules`, `prelude`, `framing`,
   the tag.
 - `keys` salts HKDF-SHA256 over the spec's key with both sides' opening
   bytes, in the order named, and expands `info` into a length key, an AEAD
-  key and a terminator per side. The tag's key is HKDF over the spec's key,
-  unsalted, with `info` + `/tag`.
+  key and a terminator per side. The tag's key is HKDF over the spec's master key,
+  unsalted, with `glamour/stream/` + `info` + `/tag`, a namespace no other
+  glamour key's label can share.
 - `records`: an enciphered length (2 or 3 bytes, ChaCha20), a header byte
   whose `decoy_bit` marks a decoy the receiver drops, and ChaCha20-Poly1305
   over the header and contents. Each direction's record counter, as a
