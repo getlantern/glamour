@@ -1,0 +1,825 @@
+package glamour
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// spliceRec is a masquerade that records what it is handed and closes it.
+type spliceRec struct {
+	mu       sync.Mutex
+	prefixes [][]byte
+	at       []time.Time
+}
+
+func (m *spliceRec) Splice(conn net.Conn, prefix []byte) error {
+	m.mu.Lock()
+	m.prefixes = append(m.prefixes, bytes.Clone(prefix))
+	m.at = append(m.at, time.Now())
+	m.mu.Unlock()
+	return conn.Close()
+}
+
+func (m *spliceRec) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.prefixes)
+}
+
+// streamClock is a wall clock a test moves.
+type streamClock struct{ off atomic.Int64 }
+
+func (c *streamClock) env(seed byte) Env {
+	e := streamEnv(seed, streamWall)
+	e.Clock = func() int64 { return c.off.Load() }
+	return e
+}
+
+func (c *streamClock) epochs(n int64) { c.off.Add(n * 600 * 1e9) }
+
+type serverOpts struct {
+	env  Env
+	dir  string
+	boot string
+	masq StreamMasquerade
+}
+
+func newTestServer(t *testing.T, p *Program, o serverOpts) *StreamServer {
+	t.Helper()
+	if o.env.Key == nil {
+		o.env = streamEnv(50, streamWall)
+	}
+	if o.boot == "" {
+		o.boot = "boot-a"
+	}
+	if o.masq == nil {
+		o.masq = &spliceRec{}
+	}
+	srv, err := p.NewStreamServer(StreamServerConfig{Env: o.env, Masquerade: o.masq, StateDir: o.dir, BootID: func() (string, error) { return o.boot, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	return srv
+}
+
+type accepted struct {
+	c   net.Conn
+	err error
+}
+
+func acceptAsync(srv *StreamServer, conn net.Conn) chan accepted {
+	ch := make(chan accepted, 1)
+	go func() {
+		c, err := srv.Accept(conn)
+		ch <- accepted{c, err}
+	}()
+	return ch
+}
+
+// servedPair runs a client through WrapStream against srv.Accept over
+// pipe, and returns both once the server has classified the client.
+func servedPair(t *testing.T, p *Program, srv *StreamServer, ce Env, pipe func() (net.Conn, net.Conn)) (net.Conn, net.Conn, *recorder, *recorder) {
+	t.Helper()
+	a, b := pipe()
+	cw, sw := &recorder{Conn: a}, &recorder{Conn: b}
+	var sconn net.Conn = sw
+	if _, ok := b.(*net.TCPConn); ok {
+		sconn = halfCloseRecorder{sw}
+	}
+	c, err := p.WrapStream(cw, ce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := acceptAsync(srv, sconn)
+	go c.(interface{ Handshake() error }).Handshake()
+	r := <-ch
+	if r.err != nil {
+		t.Fatalf("accept: %v", r.err)
+	}
+	t.Cleanup(func() { c.Close(); r.c.Close() })
+	return c, r.c, cw, sw
+}
+
+type halfCloseRecorder struct{ *recorder }
+
+func (h halfCloseRecorder) CloseWrite() error { return h.Conn.(*net.TCPConn).CloseWrite() }
+
+func netPipe() (net.Conn, net.Conn) { return net.Pipe() }
+
+// TestStreamServerGolden checks the served side's wire image against
+// §18.3's sizes and keys derived here, and that it is byte for byte what
+// the server-side codec G5a's tests check writes from the same seed.
+func TestStreamServerGolden(t *testing.T) {
+	p := streamProg(t, nil)
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir()})
+	c, s, cw, sw := servedPair(t, p, srv, streamEnv(1, streamWall), netPipe)
+	done := echo(s)
+	if _, err := c.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(c, got); err != nil || string(got) != "hello" {
+		t.Fatalf("echo: %q %v", got, err)
+	}
+	c.Close()
+	<-done
+
+	w, sv := cw.writes, sw.writes
+	rc, rs := w[0][:64], sv[0][:64]
+	ref := streamRefKeys(t, "glamour/bip324-like", rc, rs)
+	gs := len(sv[0]) - 64 - 16 - 20
+	if gs < 0 || gs > 4095 || !bytes.Equal(sv[0][64+gs:64+gs+16], ref.term[sideServer]) {
+		t.Fatalf("server flight %d bytes", len(sv[0]))
+	}
+	if hdr, body, n := ref.open(t, sideServer, 0, sv[0][64+gs+16:], sv[0][64:64+gs]); hdr != 0 || len(body) != 0 || n != 20 {
+		t.Fatalf("server version record: %x %x %d", hdr, body, n)
+	}
+	off := 0
+	for i, want := range []int{115, 13, 13, 13} {
+		_, body, n := ref.open(t, sideServer, uint64(1+i), sv[1][off:], nil)
+		if len(body) != want {
+			t.Fatalf("server opening record %d: %d bytes", i, len(body))
+		}
+		off += n
+	}
+	if _, body, _ := ref.open(t, sideServer, 5, sv[2], nil); string(body) != "hello" {
+		t.Fatalf("echoed record %q", body)
+	}
+
+	// The same client against the codec as G5a's tests drive it, seeded
+	// as the server seeds its first connection, writes the same bytes.
+	seed := [32]byte{50}
+	binary.LittleEndian.PutUint64(seed[24:], 1)
+	se := streamEnv(0, streamWall)
+	se.Seed = &seed
+	c2, s2, cw2, sw2 := streamPair(t, p, p, streamEnv(1, streamWall), se)
+	done = echo(s2)
+	c2.Write([]byte("hello"))
+	io.ReadFull(c2, got)
+	c2.Close()
+	<-done
+	for i := range 3 {
+		if !bytes.Equal(sw2.writes[i], sv[i]) || !bytes.Equal(cw2.writes[i], w[i]) {
+			t.Fatalf("write %d differs from G5a's server", i)
+		}
+	}
+}
+
+// TestStreamServerRoundTrip carries data both ways at every record size
+// boundary, over a pipe and over TCP.
+func TestStreamServerRoundTrip(t *testing.T) {
+	for _, maxc := range []int{100, 16384} {
+		p := streamProg(t, func(s *Spec) {
+			s.Stream.Records.MaxContents = maxc
+			s.Stream.Opening[0].Records = []int{min(115, maxc)}
+			s.Stream.Opening[1].Records = []int{min(115, maxc), 13, 13, 13}
+		})
+		for name, pipe := range map[string]func() (net.Conn, net.Conn){
+			"pipe": netPipe,
+			"tcp":  func() (net.Conn, net.Conn) { a, b := tcpPair(t); return a, b },
+		} {
+			srv := newTestServer(t, p, serverOpts{dir: t.TempDir()})
+			c, s, _, _ := servedPair(t, p, srv, streamEnv(3, streamWall), pipe)
+			done := echo(s)
+			var sizes []int
+			for _, k := range []int{0, 1, 2, 3} {
+				for _, d := range []int{-1, 0, 1} {
+					if n := k*maxc + d; n >= 0 {
+						sizes = append(sizes, n)
+					}
+				}
+			}
+			sizes = append(sizes, streamWriteBatch-1, streamWriteBatch, streamWriteBatch+1, 3*streamWriteBatch+7)
+			var sent []byte
+			got := make(chan []byte)
+			total := 0
+			for _, n := range sizes {
+				total += n
+			}
+			go func() {
+				all := make([]byte, total)
+				_, err := io.ReadFull(c, all)
+				if err != nil {
+					all = nil
+				}
+				got <- all
+			}()
+			r := rand.New(rand.NewPCG(1, uint64(maxc)))
+			for _, n := range sizes {
+				b := make([]byte, n)
+				for i := range b {
+					b[i] = byte(r.Uint32())
+				}
+				if k, err := c.Write(b); err != nil || k != n {
+					t.Fatalf("%s %d: write %d: %d %v", name, maxc, n, k, err)
+				}
+				sent = append(sent, b...)
+			}
+			if all := <-got; !bytes.Equal(all, sent) {
+				t.Fatalf("%s %d: got %d bytes back, sent %d", name, maxc, len(all), len(sent))
+			}
+			c.Close()
+			<-done
+		}
+	}
+}
+
+// clientOpening returns a client's opening flight.
+func clientOpening(t *testing.T, p *Program, env Env) []byte {
+	t.Helper()
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	c, err := p.WrapStream(a, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go c.Write([]byte("x"))
+	buf := make([]byte, 8192)
+	n, err := b.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return buf[:n]
+}
+
+// probe sends b on a fresh connection to srv, then waits, and returns
+// what Accept returned.
+func probe(t *testing.T, srv *StreamServer, b []byte, closeAfter bool) accepted {
+	t.Helper()
+	a, s := net.Pipe()
+	t.Cleanup(func() { a.Close(); s.Close() })
+	ch := acceptAsync(srv, s)
+	if len(b) > 0 {
+		go func() {
+			a.Write(b)
+			if closeAfter {
+				a.Close()
+			}
+		}()
+	} else if closeAfter {
+		a.Close()
+	}
+	go io.Copy(io.Discard, a)
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(3 * time.Second):
+		t.Fatal("Accept didn't return")
+	}
+	return accepted{}
+}
+
+// TestStreamServerProbers checks everything but a fresh opening with a
+// valid tag goes to the masquerade, with the bytes read, never served.
+func TestStreamServerProbers(t *testing.T) {
+	p := streamProg(t, nil)
+	need := 64 + 32
+	garbage := make([]byte, 300)
+	newPRNG([32]byte{60}).fill(garbage)
+	good := clientOpening(t, p, streamEnv(61, streamWall))
+	wrongKey := streamEnv(62, streamWall)
+	wrongKey.Key = bytes.Repeat([]byte{7}, 32)
+	for _, tc := range []struct {
+		name   string
+		send   []byte
+		close  bool
+		prefix []byte
+		wait   time.Duration // the least time to the splice
+	}{
+		{"garbage", garbage, false, garbage[:need], 0},
+		{"truncated opening", good[:50], false, good[:50], 50 * time.Millisecond},
+		{"truncated opening, closed", good[:10], true, good[:10], 0},
+		{"nothing", nil, false, nil, 300 * time.Millisecond},
+		{"nothing, closed", nil, true, nil, 0},
+		{"two epochs late", clientOpening(t, p, streamEnv(63, streamWall-1200e9)), false, nil, 0},
+		{"two epochs early", clientOpening(t, p, streamEnv(64, streamWall+1200e9)), false, nil, 0},
+		{"wrong key", clientOpening(t, p, wrongKey), false, nil, 0},
+		{"tag flipped", append(append(bytes.Clone(good[:95]), good[95]^1), good[96:]...), false, nil, 0},
+		{"opening bytes flipped", append([]byte{good[0] ^ 1}, good[1:]...), false, nil, 0},
+	} {
+		m := &spliceRec{}
+		srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), masq: m})
+		start := time.Now()
+		r := probe(t, srv, tc.send, tc.close)
+		if r.c != nil || !errors.Is(r.err, ErrStreamSpliced) || m.count() != 1 {
+			t.Fatalf("%s: served %v, err %v, splices %d", tc.name, r.c != nil, r.err, m.count())
+		}
+		want := tc.prefix
+		if want == nil && len(tc.send) >= need {
+			want = tc.send[:need]
+		}
+		if !bytes.Equal(m.prefixes[0], want) {
+			t.Fatalf("%s: prefix %d bytes, want %d", tc.name, len(m.prefixes[0]), len(want))
+		}
+		if el := m.at[0].Sub(start); el < tc.wait || el > tc.wait+250*time.Millisecond {
+			t.Fatalf("%s: spliced after %v, want about %v", tc.name, el, tc.wait)
+		}
+	}
+	// A valid opening, then its replay.
+	m := &spliceRec{}
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), masq: m})
+	if r := probe(t, srv, good, false); r.c == nil || r.err != nil {
+		t.Fatalf("valid opening: %v", r.err)
+	}
+	if r := probe(t, srv, good, false); r.c != nil || !errors.Is(r.err, ErrStreamSpliced) || !bytes.Equal(m.prefixes[0], good[:need]) {
+		t.Fatalf("replay: served %v, %v", r.c != nil, r.err)
+	}
+}
+
+// TestStreamServerEpochs checks the tag checks out for the server's epoch
+// and the one either side, and no further.
+func TestStreamServerEpochs(t *testing.T) {
+	p := streamProg(t, nil)
+	mid := streamWall - streamWall%600e9 + 300e9
+	for d, ok := range map[int64]bool{-2: false, -1: true, 0: true, 1: true, 2: false} {
+		srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), env: streamEnv(70, mid)})
+		r := probe(t, srv, clientOpening(t, p, streamEnv(71, mid+d*600e9)), false)
+		if (r.c != nil) != ok {
+			t.Fatalf("client %d epochs off: served %v, %v", d, r.c != nil, r.err)
+		}
+	}
+}
+
+func openingKey(b []byte) streamReplayKey {
+	s := sha256.Sum256(b[:64])
+	return streamReplayKey(s[:16])
+}
+
+// TestStreamReplayBuckets checks openings are kept by the epoch their tag
+// checked out under, as long as it can check out, and a full bucket fails
+// closed.
+func TestStreamReplayBuckets(t *testing.T) {
+	r, err := openStreamReplay(t.TempDir(), "b", nil, 2, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	k := func(i byte) streamReplayKey { return streamReplayKey{i} }
+	// A tag for 101, arriving in 100, is still valid in 102.
+	if !r.admit(k(1), 101, 100) {
+		t.Fatal("fresh opening refused")
+	}
+	if r.admit(k(1), 101, 100) || r.admit(k(1), 101, 102) {
+		t.Fatal("replay within the tag's life admitted")
+	}
+	// Outside the window, nothing is admitted.
+	if r.admit(k(2), 98, 100) || r.admit(k(2), 102, 100) {
+		t.Fatal("tag epoch outside the window admitted")
+	}
+	// Bucket 101 holds k(1); a second fills it.
+	if !r.admit(k(3), 101, 101) || r.admit(k(4), 101, 101) {
+		t.Fatal("full bucket didn't fail closed")
+	}
+	if !r.admit(k(4), 102, 101) {
+		t.Fatal("another bucket refused")
+	}
+	// At 103, bucket 101 can't be accepted, so it is dropped, file and all.
+	r.admit(k(9), 103, 103)
+	if _, ok := r.buckets[101]; ok {
+		t.Fatal("bucket 101 kept past its life")
+	}
+	if _, err := os.Stat(r.bucketPath(101)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("bucket 101's file: %v", err)
+	}
+	if _, ok := r.buckets[102]; !ok {
+		t.Fatal("bucket 102 dropped while live")
+	}
+}
+
+// TestStreamReplayRestart checks the cache survives a process restart,
+// and a reboot, an unreadable file, no directory or no boot ID holds
+// serving until three epochs past the start.
+func TestStreamReplayRestart(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	good := clientOpening(t, p, clk.env(81))
+	if r := probe(t, srv, good, false); r.c == nil {
+		t.Fatalf("first start: %v", r.err)
+	}
+	srv.Close()
+
+	// Same boot: the replay is remembered, and serving goes on.
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if r := probe(t, srv, good, false); r.c != nil {
+		t.Fatal("replay served after a restart")
+	}
+	if r := probe(t, srv, clientOpening(t, p, clk.env(82)), false); r.c == nil {
+		t.Fatalf("fresh opening after a restart: %v", r.err)
+	}
+	srv.Close()
+
+	held := func(name string, srv *StreamServer, seed byte) {
+		t.Helper()
+		for i := range 3 {
+			if r := probe(t, srv, clientOpening(t, p, clk.env(seed+byte(i))), false); r.c != nil {
+				t.Fatalf("%s: served %d epochs after the start", name, i)
+			}
+			clk.epochs(1)
+		}
+		if r := probe(t, srv, clientOpening(t, p, clk.env(seed+3)), false); r.c == nil {
+			t.Fatalf("%s: not served three epochs after the start: %v", name, r.err)
+		}
+	}
+	// A reboot: held through E+2, served at E+3.
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80), boot: "boot-b"})
+	held("reboot", srv, 90)
+	srv.Close()
+
+	// A restart during the hold keeps it.
+	clk.epochs(5)
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80), boot: "boot-c"})
+	srv.Close()
+	clk.epochs(1)
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80), boot: "boot-c"})
+	if r := probe(t, srv, clientOpening(t, p, clk.env(100)), false); r.c != nil {
+		t.Fatal("hold lost across a restart")
+	}
+	clk.epochs(2)
+	if r := probe(t, srv, clientOpening(t, p, clk.env(101)), false); r.c == nil {
+		t.Fatalf("hold outlasted E+3: %v", r.err)
+	}
+	srv.Close()
+
+	// A bucket that can't be read.
+	clk.epochs(1)
+	files, _ := filepath.Glob(filepath.Join(dir, streamBucketPrefix+"*"))
+	if len(files) == 0 {
+		t.Fatal("no bucket files")
+	}
+	if err := os.WriteFile(files[len(files)-1], []byte("glamour-stream-replay v1 boot-c\nshort"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80), boot: "boot-c"})
+	held("bad bucket", srv, 110)
+	srv.Close()
+
+	// No directory, and no boot ID.
+	srv = newTestServer(t, p, serverOpts{env: clk.env(80)})
+	held("no directory", srv, 120)
+	srv2, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: t.TempDir(), BootID: func() (string, error) { return "", errors.New("none") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Close()
+	held("no boot ID", srv2, 130)
+}
+
+// TestStreamServerFullBucket checks a full bucket splices.
+func TestStreamServerFullBucket(t *testing.T) {
+	p := streamProg(t, func(s *Spec) { s.Stream.Classify.ReplayPerEpoch = 2 })
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir()})
+	for i, want := range []bool{true, true, false} {
+		if r := probe(t, srv, clientOpening(t, p, streamEnv(byte(140+i), streamWall)), false); (r.c != nil) != want {
+			t.Fatalf("opening %d: served %v", i, r.c != nil)
+		}
+	}
+}
+
+// TestStreamServerHandshakeDeadline checks the caller's deadline bounds
+// the served handshake, with a timeout error.
+func TestStreamServerHandshakeDeadline(t *testing.T) {
+	p := streamProg(t, nil)
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir()})
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	go func() {
+		a.Write(clientOpening(t, p, streamEnv(150, streamWall)))
+		io.Copy(io.Discard, a) // and never sends its terminator
+	}()
+	c, err := srv.Accept(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetDeadline(time.Now().Add(100 * time.Millisecond))
+	err = c.(interface{ Handshake() error }).Handshake()
+	var ne net.Error
+	if !errors.Is(err, ErrStreamHandshake) || !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("handshake: %v", err)
+	}
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, ErrStreamHandshake) {
+		t.Fatalf("after: %v", err)
+	}
+}
+
+// TestStreamServerCloseWrite checks a served stream half-closes over TCP,
+// and not before its handshake.
+func TestStreamServerCloseWrite(t *testing.T) {
+	p := streamProg(t, nil)
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir()})
+	a, b := tcpPair(t)
+	c, _ := p.WrapStream(a, streamEnv(160, streamWall))
+	go c.(interface{ Handshake() error }).Handshake()
+	s, err := srv.Accept(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc, ok := s.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatal("no CloseWrite over TCP")
+	}
+	if err := hc.CloseWrite(); !errors.Is(err, errStreamEarlyCloseWrite) {
+		t.Fatalf("CloseWrite before the handshake: %v", err)
+	}
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	s.SetDeadline(time.Now().Add(3 * time.Second))
+	go func() {
+		c.Write([]byte("up"))
+		c.(interface{ CloseWrite() error }).CloseWrite()
+	}()
+	up, err := io.ReadAll(s)
+	if err != nil || string(up) != "up" {
+		t.Fatalf("server read %q %v", up, err)
+	}
+	s.Write([]byte("down"))
+	if err := hc.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("write after CloseWrite: %v", err)
+	}
+	down, err := io.ReadAll(c)
+	if err != nil || string(down) != "down" {
+		t.Fatalf("client read %q %v", down, err)
+	}
+}
+
+// TestStreamServerConcurrent accepts many connections at once over TCP,
+// half of them replays of one opening, of which exactly one is served.
+func TestStreamServerConcurrent(t *testing.T) {
+	p := streamProg(t, nil)
+	m := &spliceRec{}
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), masq: m})
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var served atomic.Int32
+	var wg sync.WaitGroup
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s, err := srv.Accept(conn)
+				if err != nil {
+					return
+				}
+				served.Add(1)
+				s.SetDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 1<<16)
+				for {
+					n, err := s.Read(buf)
+					if err != nil {
+						s.Close()
+						return
+					}
+					s.Write(buf[:n])
+				}
+			}()
+		}
+	}()
+	replay := clientOpening(t, p, streamEnv(170, streamWall))
+	var cw sync.WaitGroup
+	errs := make(chan error, 40)
+	for i := range 20 {
+		cw.Add(2)
+		go func() {
+			defer cw.Done()
+			conn, err := net.Dial("tcp", l.Addr().String())
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer conn.Close()
+			conn.Write(replay)
+			io.Copy(io.Discard, conn)
+		}()
+		go func() {
+			defer cw.Done()
+			conn, err := net.Dial("tcp", l.Addr().String())
+			if err != nil {
+				errs <- err
+				return
+			}
+			c, _ := p.WrapStream(conn, streamEnv(byte(i), streamWall))
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(5 * time.Second))
+			msg := bytes.Repeat([]byte{byte(i)}, 40000+i)
+			go c.Write(msg)
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, msg) {
+				errs <- fmt.Errorf("client %d: %v", i, err)
+			}
+		}()
+	}
+	cw.Wait()
+	l.Close()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if served.Load() != 21 || m.count() != 19 {
+		t.Fatalf("served %d, spliced %d; want 21 and 19", served.Load(), m.count())
+	}
+}
+
+// fakeNode is a fake upstream that answers name, then echoes, and reports
+// when its peer half-closes.
+func fakeNode(t *testing.T, name string) (string, chan []byte) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	got := make(chan []byte, 16)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.Write([]byte(name + ":"))
+				b, _ := io.ReadAll(c) // until the peer half-closes
+				c.Write(b)
+				got <- b
+			}()
+		}
+	}()
+	return l.Addr().String(), got
+}
+
+// TestStreamServerDialSplice runs probers through a server with a dial
+// masquerade: the node gets every byte they sent, in order, and their
+// half-close, and they get its replies.
+func TestStreamServerDialSplice(t *testing.T) {
+	p := streamProg(t, nil)
+	addr, got := fakeNode(t, "node")
+	m, err := NewDialMasquerade(DialMasqueradeConfig{Upstreams: []string{addr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), masq: m})
+	for _, n := range []int{5000, 40, 0} {
+		a, b := tcpPair(t)
+		ch := acceptAsync(srv, b)
+		sent := make([]byte, n)
+		newPRNG([32]byte{byte(n)}).fill(sent)
+		a.SetDeadline(time.Now().Add(3 * time.Second))
+		a.Write(sent)
+		if n < 96 {
+			time.Sleep(400 * time.Millisecond) // past the classify deadlines
+		}
+		a.CloseWrite()
+		back, err := io.ReadAll(a)
+		if err != nil || !bytes.Equal(back, append([]byte("node:"), sent...)) {
+			t.Fatalf("%d bytes: back %d bytes, %v", n, len(back), err)
+		}
+		if b := <-got; !bytes.Equal(b, sent) {
+			t.Fatalf("%d bytes: node got %d", n, len(b))
+		}
+		if r := <-ch; r.c != nil || !errors.Is(r.err, ErrStreamSpliced) {
+			t.Fatalf("%d bytes: %v", n, r.err)
+		}
+	}
+}
+
+// TestDialMasqueradeChoice checks a peer's every connection goes to the
+// same upstream, by its address and not its port, and peers spread.
+func TestDialMasqueradeChoice(t *testing.T) {
+	m, err := NewDialMasquerade(DialMasqueradeConfig{Upstreams: []string{"a:1", "b:1", "c:1"}, Seed: []byte("seed")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i := range 64 {
+		ip := fmt.Sprintf("192.0.2.%d", i)
+		first := m.upstream(&net.TCPAddr{IP: net.ParseIP(ip), Port: 1000})
+		for port := 1001; port < 1010; port++ {
+			if u := m.upstream(&net.TCPAddr{IP: net.ParseIP(ip), Port: port}); u != first {
+				t.Fatalf("%s: port %d went to %s, not %s", ip, port, u, first)
+			}
+		}
+		// The same address as IPv4-mapped IPv6 is the same peer.
+		if u := m.upstream(&net.TCPAddr{IP: net.ParseIP("::ffff:" + ip), Port: 9}); u != first {
+			t.Fatalf("%s mapped went to %s", ip, u)
+		}
+		seen[first] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("64 peers reached %d upstreams", len(seen))
+	}
+	m2, _ := NewDialMasquerade(DialMasqueradeConfig{Upstreams: []string{"a:1", "b:1", "c:1"}, Seed: []byte("seed")})
+	if a := (&net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 1}); m.upstream(a) != m2.upstream(a) {
+		t.Fatal("same seed, different choice")
+	}
+	if _, err := NewDialMasquerade(DialMasqueradeConfig{}); err == nil {
+		t.Fatal("no upstreams accepted")
+	}
+	// A splice whose dial fails closes the connection.
+	m3, _ := NewDialMasquerade(DialMasqueradeConfig{Upstreams: []string{"x:1"}, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("refused")
+	}})
+	a, b := net.Pipe()
+	if err := m3.Splice(b, []byte("x")); err == nil {
+		t.Fatal("failed dial: no error")
+	}
+	if _, err := a.Write([]byte("y")); err == nil {
+		t.Fatal("connection left open")
+	}
+}
+
+// TestTransparentMasquerade checks the splice binds the prober's own
+// address and port, in its family, and needs Linux and a mark.
+func TestTransparentMasquerade(t *testing.T) {
+	m := &TransparentMasquerade{cfg: TransparentMasqueradeConfig{Upstream: "10.9.0.2:8333", Mark: 7}}
+	for from, want := range map[string]string{
+		"203.0.113.5:40001":        "tcp4 203.0.113.5:40001",
+		"[::ffff:203.0.113.5]:443": "tcp4 203.0.113.5:443",
+		"[2001:db8::1]:51000":      "tcp6 [2001:db8::1]:51000",
+	} {
+		ap := netipMust(t, from)
+		d, network, err := m.dialer(net.TCPAddrFromAddrPort(ap))
+		if err != nil || network+" "+d.LocalAddr.String() != want || d.Control == nil {
+			t.Fatalf("%s: %s %v %v", from, network, d, err)
+		}
+	}
+	if _, _, err := m.dialer(pipeAddr{}); err == nil {
+		t.Fatal("a non-IP peer accepted")
+	}
+	_, err := NewTransparentMasquerade(TransparentMasqueradeConfig{Upstream: "10.9.0.2:8333", Mark: 7})
+	if transparentSupported != (err == nil) {
+		t.Fatalf("NewTransparentMasquerade: %v", err)
+	}
+	if transparentSupported {
+		if _, err := NewTransparentMasquerade(TransparentMasqueradeConfig{Upstream: "10.9.0.2:8333"}); err == nil {
+			t.Fatal("no mark accepted")
+		}
+	}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+func netipMust(t *testing.T, s string) netip.AddrPort {
+	t.Helper()
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ap
+}
+
+// TestStreamBootID checks this host has a boot ID, stable across reads.
+func TestStreamBootID(t *testing.T) {
+	a, err := streamBootID()
+	if err != nil {
+		t.Skipf("no boot ID here: %v", err)
+	}
+	if b, _ := streamBootID(); a == "" || a != b {
+		t.Fatalf("boot IDs %q and %q", a, b)
+	}
+}
+
+// TestStreamServerConfig checks the server's preconditions.
+func TestStreamServerConfig(t *testing.T) {
+	p := streamProg(t, nil)
+	if _, err := p.NewStreamServer(StreamServerConfig{Env: streamEnv(1, streamWall)}); err == nil {
+		t.Fatal("no masquerade accepted")
+	}
+	if _, err := p.NewStreamServer(StreamServerConfig{Masquerade: &spliceRec{}}); err == nil {
+		t.Fatal("no key accepted")
+	}
+	q, _ := CompileJSON([]byte(`{"shaping":1}`), CompileOptions{})
+	if _, err := q.NewStreamServer(StreamServerConfig{Env: streamEnv(1, streamWall), Masquerade: &spliceRec{}}); err == nil {
+		t.Fatal("a spec with no stream section accepted")
+	}
+}
