@@ -2839,15 +2839,17 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    since the file may lack an opening or hold a torn record. The poisoned
    epochs are kept in the boot file, written and synced like the
    high-water epoch, so a restart keeps them, and their buckets aren't
-   read at load. When that write fails too, the server removes the boot
-   file, so the next start holds until E + 3. And a start first probes
+   read at load. When that write fails too, the boot file still says the
+   run is `running` (below), so the next start holds, from the high-water
+   epoch it keeps. And a start first probes
    that the directory takes a write (create, write, sync, remove); one
    that fails, as on a read-only filesystem, is untrusted and holds.
 
-   The boot file also records an ID of what numbers the epochs and keys
-   the tags: a hash of `classify.epoch_s` and an HMAC under the tag key,
-   never the key. State written under another ID, after a change of
-   `epoch_s` or of the key, means nothing in the new epochs, so the start
+   The boot file also records an ID of what numbers the epochs, sizes the
+   buckets and keys the tags: a hash of `classify.epoch_s`,
+   `classify.replay_per_epoch` and an HMAC under the tag key, never the
+   key. State written under another ID means nothing in the new epochs,
+   or would give a full bucket room for an opening it spliced, so the start
    holds until E + 3 in the new units, rewriting the boot file before it
    drops the old buckets, and says so through the server's `Logf`. And it
    records the run's state: `running`, synced at the start before anything

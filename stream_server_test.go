@@ -96,7 +96,7 @@ func testStateID(t *testing.T, p *Program, key []byte) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return streamStateID(p.stream.epochS, tk)
+	return streamStateID(p.stream.epochS, p.stream.classify.ReplayPerEpoch, tk)
 }
 
 // seedStateDir writes the boot file a past run of boot would have left at
@@ -1249,32 +1249,86 @@ func TestSpliceRelayReset(t *testing.T) {
 	}
 }
 
-// TestStreamReplayPoisonUnrecorded checks an append that fails before
-// writing a byte, with a boot write that fails too, still leaves the next
-// start held, so the spliced opening isn't served when replayed.
+// kill ends srv as a crash would: the lock goes with the process, but
+// nothing else runs.
+func kill(srv *StreamServer) {
+	r := srv.replay
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closeBuckets()
+	r.lock.Close()
+	r.lock, r.closed = nil, true
+}
+
+// TestStreamReplayPoisonUnrecorded checks a poison that can't be written
+// during a hold, then a crash, leaves the next start held from the
+// high-water epoch the boot file keeps, not from the clock: when a clock
+// that ran ahead to H is corrected, serving still waits until past H+3.
 func TestStreamReplayPoisonUnrecorded(t *testing.T) {
 	p := streamProg(t, nil)
 	var clk streamClock
 	dir := t.TempDir()
+	start := func() *StreamServer {
+		t.Helper()
+		srv, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	clk.epochs(10) // H
 	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
 	if !servedAt(t, p, srv, &clk, 81) {
-		t.Fatal("not served")
+		t.Fatal("not served at H")
 	}
+	kill(srv)
+	srv = start() // held until H+3
+	clk.epochs(1)
 	srv.replay.appendFault = func(*os.File, []byte) error { return errors.New("ENOSPC") }
 	srv.replay.bootFault = func() error { return errors.New("ENOSPC") }
-	x := clientOpening(t, p, clk.env(82))
+	if servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("served during the hold")
+	}
+	kill(srv)
+	clk.epochs(-11) // the clock corrected
+	srv = start()
+	defer srv.Close()
+	clk.epochs(3)
+	if servedAt(t, p, srv, &clk, 83) {
+		t.Fatal("served three epochs after the corrected clock, before H+3")
+	}
+	clk.epochs(11) // H+4: past the hold from high-water H+1
+	if !servedAt(t, p, srv, &clk, 84) {
+		t.Fatal("not served past the hold")
+	}
+}
+
+// TestStreamReplayPerEpochRaise checks a clean restart that raises
+// replay_per_epoch holds, so an opening spliced for a full bucket isn't
+// served when replayed into the room the raise makes.
+func TestStreamReplayPerEpochRaise(t *testing.T) {
+	p2 := streamProg(t, func(s *Spec) { s.Stream.Classify.ReplayPerEpoch = 2 })
+	p4 := streamProg(t, func(s *Spec) { s.Stream.Classify.ReplayPerEpoch = 4 })
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p2, serverOpts{dir: dir, env: clk.env(80)})
+	for i := range 2 {
+		if !servedAt(t, p2, srv, &clk, byte(81+i)) {
+			t.Fatalf("opening %d not served", i)
+		}
+	}
+	x := clientOpening(t, p2, clk.env(83))
 	if servedOpening(t, srv, x) {
-		t.Fatal("served though its append failed")
+		t.Fatal("served into a full bucket")
 	}
 	srv.Close()
-	// Not newTestServer, which would write a boot file where there is none.
-	srv, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
+	srv4, err := p4.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
-	if servedOpening(t, srv, x) {
-		t.Fatal("spliced opening served after a restart with its poison unrecorded")
+	defer srv4.Close()
+	if servedOpening(t, srv4, x) {
+		t.Fatal("opening spliced for a full bucket served after raising replay_per_epoch")
 	}
 }
 
@@ -1333,7 +1387,7 @@ func TestStreamReplayEpochChange(t *testing.T) {
 		if servedAt(t, step.p, srv, &clk, byte(90+i)) {
 			t.Fatalf("epoch_s now %d: served at once", step.epochS)
 		}
-		if len(logged) != 1 || !strings.Contains(logged[0], "another epoch_s or key") {
+		if len(logged) != 1 || !strings.Contains(logged[0], "another epoch_s, replay_per_epoch or key") {
 			t.Fatalf("epoch_s now %d: logged %q", step.epochS, logged)
 		}
 		clk.off.Add(3 * step.epochS * 1e9)
@@ -1375,7 +1429,6 @@ func TestStreamReplayUncleanRun(t *testing.T) {
 	fail := func() error { return errors.New("EROFS") }
 	srv.replay.appendFault = func(*os.File, []byte) error { return fail() }
 	srv.replay.bootFault = fail
-	srv.replay.removeBoot = fail
 	x := clientOpening(t, p, clk.env(83))
 	if servedOpening(t, srv, x) {
 		t.Fatal("served though its append failed")
@@ -1401,12 +1454,7 @@ func TestStreamReplayKilled(t *testing.T) {
 	if !servedAt(t, p, srv, &clk, 81) {
 		t.Fatal("not served")
 	}
-	// Killed: the lock goes with the process, but nothing else runs.
-	srv.replay.mu.Lock()
-	srv.replay.closeBuckets()
-	srv.replay.lock.Close()
-	srv.replay.lock, srv.replay.closed = nil, true
-	srv.replay.mu.Unlock()
+	kill(srv)
 	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
 	if servedAt(t, p, srv, &clk, 82) {
 		t.Fatal("served after a run that was killed")
@@ -1423,7 +1471,6 @@ func TestStreamReplayCloseAfterFailures(t *testing.T) {
 	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
 	fail := func() error { return errors.New("EIO") }
 	srv.replay.bootFault = fail
-	srv.replay.removeBoot = fail
 	clk.epochs(1)
 	if servedAt(t, p, srv, &clk, 81) {
 		t.Fatal("served with the boot file behind")

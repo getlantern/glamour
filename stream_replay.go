@@ -41,14 +41,15 @@ const (
 var streamCRC = crc32.MakeTable(crc32.Castagnoli)
 
 // streamStateID names what the cache's state depends on: the epoch's
-// length, which numbers the epochs, and the tag's key, by an ID derived
-// from it, never the key itself. State written under another ID is
-// untrusted.
-func streamStateID(epochS int64, tagKey []byte) string {
+// length, which numbers the epochs, a bucket's size, which decides what
+// was spliced for lack of room, and the tag's key, by an ID derived from
+// it, never the key itself. State written under another ID is untrusted.
+func streamStateID(epochS int64, perEpoch int, tagKey []byte) string {
 	m := hmac.New(sha256.New, tagKey)
 	m.Write([]byte("glamour/stream/state-id"))
 	h := sha256.New()
 	fmt.Fprintf(h, "epoch_s=%d\n", epochS)
+	fmt.Fprintf(h, "replay_per_epoch=%d\n", perEpoch)
 	h.Write(m.Sum(nil))
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
@@ -114,7 +115,6 @@ type streamReplay struct {
 	retry       time.Duration
 	clock       func() time.Time
 	bootFault   func() error                       // tests: fails writeBoot
-	removeBoot  func() error                       // removes the boot file; tests fail it
 	appendFault func(f *os.File, rec []byte) error // tests: writes rec, or fails partway
 }
 
@@ -133,7 +133,6 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64, 
 		logf = func(string, ...any) {}
 	}
 	r := &streamReplay{dir: dir, boot: boot, id: id, max: perEpoch, logf: logf, buckets: map[int64]*streamBucket{}, poisoned: map[int64]bool{}, high: now, retry: streamBootRetry, clock: time.Now, state: streamRunning}
-	r.removeBoot = func() error { return os.Remove(filepath.Join(r.dir, streamBootFile)) }
 	if dir == "" {
 		r.hold = now + 3
 		return r, nil
@@ -202,7 +201,7 @@ func (r *streamReplay) load(bootErr error, now int64) (trusted bool, hold, high 
 	if lines[5] != r.id {
 		// The epochs were numbered, or the tags keyed, otherwise: the
 		// stored epochs mean nothing now.
-		r.logf("glamour: stream state in %s was written for another epoch_s or key; holding until epoch %d", r.dir, now+3)
+		r.logf("glamour: stream state in %s was written for another epoch_s, replay_per_epoch or key; holding until epoch %d", r.dir, now+3)
 		return false, 0, now, nil
 	}
 	hold, err1 := strconv.ParseInt(lines[2], 10, 64)
@@ -422,13 +421,10 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		}
 		r.poisoned[tagEpoch] = true
 		r.dirty, r.lastTry = true, time.Time{}
+		// If the poison can't be written, the boot file still says running,
+		// and Close won't say clean while it is unwritten, so the next start
+		// holds, from the high-water epoch the file keeps.
 		r.flushBoot()
-		if r.dirty {
-			// The poison isn't durable, and the bucket may be intact but
-			// for this opening: without a boot file, the next start holds.
-			r.removeBoot()
-			streamSyncDir(r.dir) // best effort: the removal is what matters
-		}
 		return false
 	}
 	return !r.dirty && now >= r.hold && now >= r.high-1

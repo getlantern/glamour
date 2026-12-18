@@ -360,7 +360,7 @@ check out. So `StateDir` must be durable, on a volume that outlives the
 container, and a new server's first start holds about three epochs. So
 does a restart after a crash or kill, or after a run whose state writes
 failed, since only `Close` records a clean shutdown, and a start after a
-change of `classify.epoch_s` or of the key, which renumbers the epochs.
+change of `classify.epoch_s`, `classify.replay_per_epoch` or the key.
 `StreamServerConfig.Logf` says why a start holds. The
 server also splices while its clock reads more than an epoch behind the
 latest it has shown, which it keeps in `StateDir` too. It locks
