@@ -69,12 +69,28 @@ func newTestServer(t *testing.T, p *Program, o serverOpts) *StreamServer {
 	if o.masq == nil {
 		o.masq = &spliceRec{}
 	}
+	if o.dir != "" {
+		// A directory a past run left, so the server needn't hold.
+		if _, err := os.Stat(filepath.Join(o.dir, streamBootFile)); errors.Is(err, os.ErrNotExist) {
+			seedStateDir(t, o.dir, o.boot, (o.env.WallStart+o.env.Clock())/1e9/600)
+		}
+	}
 	srv, err := p.NewStreamServer(StreamServerConfig{Env: o.env, Masquerade: o.masq, StateDir: o.dir, BootID: func() (string, error) { return o.boot, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { srv.Close() })
 	return srv
+}
+
+// seedStateDir writes the boot file a past run of boot would have left at
+// epoch high, with no hold.
+func seedStateDir(t *testing.T, dir, boot string, high int64) {
+	t.Helper()
+	body := fmt.Sprintf("%s\n%s\n0\n%d\n", streamBootMagic, boot, high)
+	if err := os.WriteFile(filepath.Join(dir, streamBootFile), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type accepted struct {
@@ -365,7 +381,9 @@ func openingKey(b []byte) streamReplayKey {
 // checked out under, as long as it can check out, and a full bucket fails
 // closed.
 func TestStreamReplayBuckets(t *testing.T) {
-	r, err := openStreamReplay(t.TempDir(), "b", nil, 2, 100)
+	dir := t.TempDir()
+	seedStateDir(t, dir, "b", 100)
+	r, err := openStreamReplay(dir, "b", nil, 2, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,12 +393,12 @@ func TestStreamReplayBuckets(t *testing.T) {
 	if !r.admit(k(1), 101, 100) {
 		t.Fatal("fresh opening refused")
 	}
-	if r.admit(k(1), 101, 100) || r.admit(k(1), 101, 102) {
-		t.Fatal("replay within the tag's life admitted")
-	}
 	// Outside the window, nothing is admitted.
 	if r.admit(k(2), 98, 100) || r.admit(k(2), 102, 100) {
 		t.Fatal("tag epoch outside the window admitted")
+	}
+	if r.admit(k(1), 101, 100) || r.admit(k(1), 101, 102) {
+		t.Fatal("replay within the tag's life admitted")
 	}
 	// Bucket 101 holds k(1); a second fills it.
 	if !r.admit(k(3), 101, 101) || r.admit(k(4), 101, 101) {
@@ -821,5 +839,209 @@ func TestStreamServerConfig(t *testing.T) {
 	q, _ := CompileJSON([]byte(`{"shaping":1}`), CompileOptions{})
 	if _, err := q.NewStreamServer(StreamServerConfig{Env: streamEnv(1, streamWall), Masquerade: &spliceRec{}}); err == nil {
 		t.Fatal("a spec with no stream section accepted")
+	}
+}
+
+// servedAt probes srv with a fresh opening at the clock's time.
+func servedAt(t *testing.T, p *Program, srv *StreamServer, clk *streamClock, seed byte) bool {
+	t.Helper()
+	return probe(t, srv, clientOpening(t, p, clk.env(seed)), false).c != nil
+}
+
+// TestStreamReplayHoldBeforeRemoval checks an untrusted start makes its
+// hold durable before it removes a bucket, so a start that fails between
+// the two still holds the next time.
+func TestStreamReplayHoldBeforeRemoval(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 81) {
+		t.Fatal("first start didn't serve")
+	}
+	srv.Close()
+	files, _ := filepath.Glob(filepath.Join(dir, streamBucketPrefix+"*"))
+	if len(files) != 1 {
+		t.Fatalf("%d bucket files", len(files))
+	}
+	os.WriteFile(files[0], []byte("glamour-stream-replay v1 boot-a\nshort"), 0o600)
+	// The boot file can't be replaced, so this start fails.
+	tmp := filepath.Join(dir, streamBootFile+".tmp")
+	os.Mkdir(tmp, 0o700)
+	if _, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }}); err == nil {
+		t.Fatal("start with an unwritable boot file succeeded")
+	}
+	os.Remove(tmp)
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("served after a failed untrusted start")
+	}
+}
+
+// TestStreamReplayClockBack checks a clock that steps back serves nothing
+// until it is within an epoch of the latest it showed, even across a
+// restart, and never serves an opening whose bucket went while it was
+// ahead.
+func TestStreamReplayClockBack(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	good := clientOpening(t, p, clk.env(81))
+	if probe(t, srv, good, false).c == nil {
+		t.Fatal("first opening not served")
+	}
+	clk.epochs(5)
+	if !servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("not served five epochs on")
+	}
+	clk.epochs(-5)
+	if probe(t, srv, good, false).c != nil {
+		t.Fatal("replay served after the clock stepped back")
+	}
+	if servedAt(t, p, srv, &clk, 83) {
+		t.Fatal("served five epochs behind the high-water mark")
+	}
+	// Two epochs behind, not even a tag for high-water - 1 is served.
+	clk.epochs(3)
+	ahead := clk.env(87)
+	ahead.WallStart += 600e9
+	if probe(t, srv, clientOpening(t, p, ahead), false).c != nil {
+		t.Fatal("served two epochs behind the high-water mark")
+	}
+	clk.epochs(1)
+	if !servedAt(t, p, srv, &clk, 84) {
+		t.Fatal("not served an epoch behind the high-water mark")
+	}
+	srv.Close()
+
+	// A tag for an epoch below high-water - 1 is never served, though the
+	// clock is back within an epoch of it: its bucket went.
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	old := clientOpening(t, p, clk.env(88))
+	if probe(t, srv, old, false).c == nil {
+		t.Fatal("not served")
+	}
+	clk.epochs(2)
+	if !servedAt(t, p, srv, &clk, 89) {
+		t.Fatal("not served two epochs on")
+	}
+	clk.epochs(-1)
+	if probe(t, srv, old, false).c != nil {
+		t.Fatal("replay of a dropped bucket served")
+	}
+	clk.epochs(-1)
+	srv.Close()
+
+	// A forward step, a restart, and the clock put back.
+	clk.epochs(3)
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 85) {
+		t.Fatal("not served after the forward step")
+	}
+	srv.Close()
+	clk.epochs(-7)
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if servedAt(t, p, srv, &clk, 86) {
+		t.Fatal("served after a restart behind the high-water mark")
+	}
+	srv.Close()
+
+	// The high-water mark a run reaches is saved as it moves, not only at
+	// the start.
+	dir2 := t.TempDir()
+	srv = newTestServer(t, p, serverOpts{dir: dir2, env: clk.env(80)})
+	clk.epochs(5)
+	if !servedAt(t, p, srv, &clk, 92) {
+		t.Fatal("not served five epochs on")
+	}
+	srv.Close()
+	clk.epochs(-5)
+	srv = newTestServer(t, p, serverOpts{dir: dir2, env: clk.env(80)})
+	if servedAt(t, p, srv, &clk, 93) {
+		t.Fatal("served after a restart behind a high-water mark reached in the run")
+	}
+}
+
+// TestStreamReplayRecordsWhileHeld checks an opening spliced during the
+// hold is recorded, so its replay after the hold is spliced too.
+func TestStreamReplayRecordsWhileHeld(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)}).Close()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80), boot: "boot-b"})
+	clk.epochs(2)
+	x := clientOpening(t, p, clk.env(90))
+	if probe(t, srv, x, false).c != nil {
+		t.Fatal("served during the hold")
+	}
+	clk.epochs(1)
+	if probe(t, srv, x, false).c != nil {
+		t.Fatal("an opening spliced during the hold served after it")
+	}
+	if !servedAt(t, p, srv, &clk, 91) {
+		t.Fatal("not served after the hold")
+	}
+}
+
+// TestStreamStateLock checks one server at a time holds a state directory.
+func TestStreamStateLock(t *testing.T) {
+	p := streamProg(t, nil)
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir})
+	cfg := StreamServerConfig{Env: streamEnv(50, streamWall), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }}
+	if _, err := p.NewStreamServer(cfg); !errors.Is(err, errStreamStateInUse) {
+		t.Fatalf("second server on the directory: %v", err)
+	}
+	srv.Close()
+	srv2, err := p.NewStreamServer(cfg)
+	if err != nil {
+		t.Fatalf("after Close: %v", err)
+	}
+	srv2.Close()
+}
+
+// TestStreamReplayFreshDirHolds checks a directory with no boot file, a
+// first start or a wiped one, holds until three epochs past the start.
+func TestStreamReplayFreshDirHolds(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	srv, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: t.TempDir(), BootID: func() (string, error) { return "boot-a", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for i := range 3 {
+		if servedAt(t, p, srv, &clk, byte(100+i)) {
+			t.Fatalf("fresh directory served %d epochs after the start", i)
+		}
+		clk.epochs(1)
+	}
+	if !servedAt(t, p, srv, &clk, 103) {
+		t.Fatal("fresh directory not served three epochs after the start")
+	}
+}
+
+// TestDialMasqueradeIPv6Prefix checks an IPv6 peer is chosen for by its
+// /64, so rotating within it shows one node, while /64s spread.
+func TestDialMasqueradeIPv6Prefix(t *testing.T) {
+	m, err := NewDialMasquerade(DialMasqueradeConfig{Upstreams: []string{"a:1", "b:1", "c:1"}, Seed: []byte("seed")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i := range 64 {
+		first := m.upstream(&net.TCPAddr{IP: net.ParseIP(fmt.Sprintf("2001:db8:0:%x::1", i)), Port: 1})
+		for j := range 16 {
+			ip := net.ParseIP(fmt.Sprintf("2001:db8:0:%x:%x:%x:%x:%x", i, j*977, j*31, j, (j*7919)&0xffff))
+			if u := m.upstream(&net.TCPAddr{IP: ip, Port: 1000 + j}); u != first {
+				t.Fatalf("%s went to %s, not %s, from the same /64", ip, u, first)
+			}
+		}
+		seen[first] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("64 /64s reached %d upstreams", len(seen))
 	}
 }

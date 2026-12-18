@@ -349,11 +349,20 @@ side, and whose opening bytes the replay cache hasn't seen, once the cache
 has recorded them; the handshake then runs as on the client. Anything else
 it hands, with the bytes it read, to the masquerade, and returns once the
 splice ends. The cache keeps a bucket per tag epoch, each a file in
-`StateDir` headed by the host's boot ID, written before the server answers.
-After a reboot, or with no `StateDir`, no boot ID, or a bucket it can't
-read, the server splices every opening until three epochs past its start,
-when no tag it might have accepted before can still check out.
-`DialMasquerade` relays to an upstream chosen by the peer's IP;
+`StateDir` headed by the host's boot ID. Every opening with a valid tag is
+recorded there, served or not, before the server answers. After a reboot,
+on a first start or a wiped `StateDir`, or with no `StateDir`, no boot ID,
+or a file it can't read, the server splices every opening until three
+epochs past its start, when no tag it might have accepted before can still
+check out. So `StateDir` must be durable, on a volume that outlives the
+container, and a new server's first start holds about three epochs. The
+server also splices while its clock reads more than an epoch behind the
+latest it has shown, which it keeps in `StateDir` too. It locks
+`StateDir`, so a second server on it fails to start: one `StreamServer`
+serves all of a server's listeners, IPv4 and IPv6 alike, and a reload
+closes the old one before making the new.
+`DialMasquerade` relays to an upstream chosen by the peer's IPv4 address
+or IPv6 /64;
 `TransparentMasquerade` (Linux, `CAP_NET_ADMIN`) dials the node from the
 peer's own address and port with `IP_TRANSPARENT` and `SO_MARK`, and the
 host's routing brings the replies back. The `bip324-like` builtin (G5c)

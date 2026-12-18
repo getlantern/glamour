@@ -41,9 +41,13 @@ type StreamServerConfig struct {
 	// Masquerade takes every connection the server doesn't serve.
 	Masquerade StreamMasquerade
 	// StateDir holds the replay cache, so it survives a restart (§18.6).
-	// It belongs to this server alone. Empty keeps the cache in memory, and
-	// then every start serves nothing for up to three epochs, since an
-	// opening served before it could otherwise be replayed.
+	// It must be durable: on a volume that outlives the process and the
+	// container. The server locks it, and NewStreamServer fails while
+	// another holds it. A start with no state the server can trust (the
+	// first start, a wiped or unreadable directory, or a reboot) serves
+	// nothing for up to three epochs, since an opening served before it
+	// could otherwise be replayed; so does every start with StateDir
+	// empty, which keeps the cache in memory.
 	StateDir string
 	// BootID returns the host's boot ID; nil reads the system's. A
 	// failure counts as a reboot on every start.
@@ -52,8 +56,10 @@ type StreamServerConfig struct {
 
 // StreamServer is the server side of a spec's stream section (§18.6):
 // it classifies each accepted connection from its opening, then serves it
-// or splices it to the masquerade. One StreamServer serves every
-// connection on a listener, since the replay cache spans them.
+// or splices it to the masquerade. One StreamServer serves all of a
+// server's listeners (IPv4 and IPv6 alike), since an opening served on one
+// must not be served again on another, and a reload hands its StateDir on
+// by closing the old server before making the new.
 type StreamServer struct {
 	p      *Program
 	env    Env
@@ -106,8 +112,8 @@ func (p *Program) NewStreamServer(cfg StreamServerConfig) (*StreamServer, error)
 	return s, nil
 }
 
-// Close releases the replay cache's files. Connections already served
-// carry on.
+// Close releases the replay cache's files and the lock on StateDir. Later
+// openings are spliced; connections already served carry on.
 func (s *StreamServer) Close() error {
 	s.replay.close()
 	return nil

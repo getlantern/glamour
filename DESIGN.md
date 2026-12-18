@@ -2818,12 +2818,31 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
 
    G5b1 settles what this leaves open. A bucket entry is the first 16
    bytes of SHA-256 over the opening bytes. A bucket is a file per epoch,
-   its first line the boot ID. A separate boot file, synced, holds the
-   boot ID of the run that wrote the buckets and the epoch serving resumes
-   at, so a process restart during the hold keeps it. A state directory
-   with no boot file and no buckets is a first start, and serves at once.
-   With no state directory, or no boot ID on the platform, every start
-   holds until E + 3. A failed append splices the connection.
+   its first line the boot ID. Every opening whose tag checks out is
+   recorded when its bucket has room, during the hold too, so one spliced
+   then can't be served when replayed after it. A separate boot file holds
+   the boot ID of the run that wrote the buckets, the epoch serving resumes
+   at, so a process restart during the hold keeps it, and a high-water
+   epoch, below. It is written and synced before any bucket is removed, so
+   a start that dies between the two still holds. A state directory with
+   no boot file holds as a reboot does: it may be a first start, or a
+   wiped one whose openings from the last epochs could otherwise be
+   replayed. So the directory must be durable, and a new server's first
+   start holds until E + 3. With no state directory, or no boot ID on the
+   platform, every start holds so. A failed append splices the connection.
+
+   Buckets go by a high-water epoch, the latest the clock has shown, kept
+   in the boot file as it moves, not by the clock: a clock that steps
+   ahead, then back, would otherwise have dropped buckets whose tags check
+   out again. A tag for an epoch below high-water - 1 is never served, and
+   while the clock reads below high-water - 1, nothing is. A clock set far
+   ahead by mistake thus splices everything until real time catches up,
+   which fails closed.
+
+   The server locks its state directory, and a second server on it fails
+   to start: two caches over one key would each serve an opening the
+   other has served. One server serves all of a host's listeners, IPv4 and
+   IPv6 alike.
 3. **On the serve path, mirror a node's failures.** A peer that sends
    garbage with no terminator within 4095 + 16 bytes is dropped, as Core drops
    it, and so is a handshake not finished within Core's 60-second connect
@@ -2885,9 +2904,11 @@ configuration, which clients never see (as on QUIC, §8.2):
 - **`dial`**: an ordinary connection to an upstream from a list, chosen
   per peer by the peer's source address, as spark's egress does (spark
   `upstream.rs`), so a prober sees one node's user agent and height across
-  connections. The choice is an HMAC of the IP, not the port, under a seed
-  the configuration can pin so that it survives restarts. It runs anywhere, unprivileged, and has all three tells
-  above.
+  connections. The choice is an HMAC of the IPv4 address or the IPv6 /64,
+  not the port, under a seed the configuration can pin so that it survives
+  restarts: a host is commonly given a /64, and a prober rotating through
+  it would otherwise see several nodes behind one server. It runs
+  anywhere, unprivileged, and has all three tells above.
 - **`transparent`** (Linux only): a connection from the prober's own
   address, so the node sees, answers and bans the real peer. glamour binds
   with `IP_TRANSPARENT` and sets the socket's mark (`SO_MARK`); the

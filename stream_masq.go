@@ -20,7 +20,7 @@ const streamSpliceDialTimeout = 5 * time.Second
 // DialMasqueradeConfig configures a DialMasquerade.
 type DialMasqueradeConfig struct {
 	// Upstreams are the real services, host:port. Each peer goes to one
-	// of them, chosen by its source address.
+	// of them, chosen by its IPv4 address or its IPv6 /64.
 	Upstreams []string
 	// Seed keys the choice; empty draws one, so the choice changes when the
 	// process restarts. Set it to keep each peer on its upstream across
@@ -66,12 +66,17 @@ func NewDialMasquerade(cfg DialMasqueradeConfig) (*DialMasquerade, error) {
 	return m, nil
 }
 
-// upstream is the upstream for a peer at addr: by its IP, not its port,
-// so its every connection goes to the same one.
+// upstream is the upstream for a peer at addr: by its IPv4 address or
+// its IPv6 /64, not its port, so its every connection goes to the same
+// one, even when it rotates through the /64 a single host is given.
 func (m *DialMasquerade) upstream(addr net.Addr) string {
 	h := hmac.New(sha256.New, m.seed)
 	if ap, err := netip.ParseAddrPort(addr.String()); err == nil {
-		b := ap.Addr().Unmap().As16()
+		ip := ap.Addr().Unmap().WithZone("")
+		if ip.Is6() {
+			ip = netip.PrefixFrom(ip, 64).Masked().Addr()
+		}
+		b := ip.As16()
 		h.Write(b[:])
 	} else {
 		h.Write([]byte(addr.String()))
