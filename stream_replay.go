@@ -8,9 +8,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // streamReplayKey identifies an opening in the replay cache: the first
@@ -24,6 +26,11 @@ const (
 	streamBootMagic    = "glamour-stream-boot v2"
 	streamBucketMagic  = "glamour-stream-replay v1 "
 )
+
+// streamBootRetry is how long a server whose boot file failed to update
+// waits before trying again: until then it splices at once, rather than
+// have every Accept wait on a failing disk.
+const streamBootRetry = 5 * time.Second
 
 // errStreamStateInUse: another StreamServer holds the state directory.
 var errStreamStateInUse = errors.New("glamour: the stream state directory is in use by another server")
@@ -61,6 +68,11 @@ type streamReplay struct {
 	high    int64 // the latest epoch seen
 	dirty   bool  // high moved and the boot file doesn't have it yet
 	closed  bool
+
+	lastTry   time.Time // the last write of the boot file that failed
+	retry     time.Duration
+	clock     func() time.Time
+	bootFault func() error // tests: fails writeBoot
 }
 
 type streamBucket struct {
@@ -72,7 +84,7 @@ type streamBucket struct {
 // exclusively until close. bootErr is the error reading the host's boot
 // ID, if any: without it, a reboot can't be ruled out.
 func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64) (*streamReplay, error) {
-	r := &streamReplay{dir: dir, boot: boot, max: perEpoch, buckets: map[int64]*streamBucket{}, high: now}
+	r := &streamReplay{dir: dir, boot: boot, max: perEpoch, buckets: map[int64]*streamBucket{}, high: now, retry: streamBootRetry, clock: time.Now}
 	if dir == "" {
 		r.hold = now + 3
 		return r, nil
@@ -209,6 +221,11 @@ func (r *streamReplay) removeBuckets(drop func(int64) bool) error {
 // durably, so a later start can tell a process restart from a reboot, and
 // a clock that stepped back from one that didn't.
 func (r *streamReplay) writeBoot() error {
+	if r.bootFault != nil {
+		if err := r.bootFault(); err != nil {
+			return err
+		}
+	}
 	body := fmt.Sprintf("%s\n%s\n%d\n%d\n", streamBootMagic, r.boot, r.hold, r.high)
 	tmp := filepath.Join(r.dir, streamBootFile+".tmp")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -221,15 +238,28 @@ func (r *streamReplay) writeBoot() error {
 		err = os.Rename(tmp, filepath.Join(r.dir, streamBootFile))
 	}
 	if err == nil {
-		if d, derr := os.Open(r.dir); derr == nil {
-			d.Sync() // best effort: not every filesystem syncs directories
-			d.Close()
-		}
+		err = streamSyncDir(r.dir)
 	}
 	if err != nil {
 		return fmt.Errorf("glamour: stream replay: %w", err)
 	}
 	return nil
+}
+
+// syncDir makes a rename in dir durable, so the old boot file, with an
+// older high-water epoch, can't come back after a reboot. Windows can't
+// fsync a directory, and NTFS journals the rename, so there it is skipped.
+var streamSyncDir = syncDir
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }
 
 // admit records the opening k, whose tag checked out under epoch tagEpoch,
@@ -245,11 +275,18 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 	if now > r.high {
 		r.high, r.dirty = now, r.dir != ""
 	}
-	if r.dirty && r.writeBoot() == nil {
-		r.dirty = false
+	if r.dirty && (r.lastTry.IsZero() || r.clock().Sub(r.lastTry) >= r.retry) {
+		if r.writeBoot() == nil {
+			r.dirty, r.lastTry = false, time.Time{}
+		} else {
+			r.lastTry = r.clock()
+		}
 	}
+	// Buckets go only once the boot file holds the high-water epoch that
+	// retires them: a restart would otherwise trust the older one, and the
+	// missing buckets with it.
 	for e, b := range r.buckets {
-		if e < r.high-1 {
+		if e < r.high-1 && !r.dirty {
 			if b.f != nil {
 				b.f.Close()
 			}

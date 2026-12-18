@@ -1045,3 +1045,80 @@ func TestDialMasqueradeIPv6Prefix(t *testing.T) {
 		t.Fatalf("64 /64s reached %d upstreams", len(seen))
 	}
 }
+
+// TestStreamReplayBootWriteFails checks a high-water epoch the boot file
+// couldn't record retires no bucket, so a restart with the clock put back
+// still has it.
+func TestStreamReplayBootWriteFails(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	good := clientOpening(t, p, clk.env(81))
+	if probe(t, srv, good, false).c == nil {
+		t.Fatal("not served")
+	}
+	srv.replay.bootFault = func() error { return errors.New("disk full") }
+	clk.epochs(2)
+	if servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("served with the high-water epoch unrecorded")
+	}
+	srv.Close()
+	clk.epochs(-2)
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if probe(t, srv, good, false).c != nil {
+		t.Fatal("replay served after a failed boot write and the clock put back")
+	}
+}
+
+// TestStreamReplayBootRetry checks a failing boot write is retried at most
+// once per interval, splicing meanwhile, and serving resumes once it lands.
+func TestStreamReplayBootRetry(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), env: clk.env(80)})
+	r := srv.replay
+	var tries atomic.Int32
+	fail := atomic.Bool{}
+	fail.Store(true)
+	r.bootFault = func() error {
+		tries.Add(1)
+		if fail.Load() {
+			return errors.New("EIO")
+		}
+		return nil
+	}
+	wall := time.Unix(1_000_000, 0)
+	var mu sync.Mutex
+	r.clock = func() time.Time { mu.Lock(); defer mu.Unlock(); return wall }
+	clk.epochs(1)
+	for i := range 3 {
+		if servedAt(t, p, srv, &clk, byte(100+i)) {
+			t.Fatal("served while the boot file is stale")
+		}
+	}
+	if tries.Load() != 1 {
+		t.Fatalf("%d boot writes within the interval, want 1", tries.Load())
+	}
+	fail.Store(false)
+	mu.Lock()
+	wall = wall.Add(streamBootRetry)
+	mu.Unlock()
+	if !servedAt(t, p, srv, &clk, 110) || tries.Load() != 2 {
+		t.Fatalf("after the interval: %d writes", tries.Load())
+	}
+}
+
+// TestStreamReplayDirSync checks a failed directory sync fails the boot
+// write, so the server stays held.
+func TestStreamReplayDirSync(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), env: clk.env(80)})
+	defer func(f func(string) error) { streamSyncDir = f }(streamSyncDir)
+	streamSyncDir = func(string) error { return errors.New("fsync") }
+	clk.epochs(1)
+	if servedAt(t, p, srv, &clk, 120) {
+		t.Fatal("served though the directory sync failed")
+	}
+}
