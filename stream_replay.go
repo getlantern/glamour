@@ -130,6 +130,9 @@ type streamReplay struct {
 	// missing an opening or holding a torn record: no opening with a tag
 	// for one is served until it retires. They are kept in the boot file.
 	poisoned map[int64]bool
+	// unsynced are epochs whose bucket was renamed into place but whose
+	// directory sync failed: the bucket isn't used until a sync succeeds.
+	unsynced map[int64]bool
 
 	lastTry time.Time // the last write of the boot file that failed
 	retry   time.Duration
@@ -158,7 +161,11 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64, 
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	r := &streamReplay{dir: dir, boot: boot, id: id, max: perEpoch, logf: logf, buckets: map[int64]*streamBucket{}, poisoned: map[int64]bool{}, high: now, retry: streamBootRetry, clock: time.Now, state: streamRunning}
+	if bootErr == nil && boot == "" {
+		// An empty ID would match any boot that also gave none: it is no ID.
+		bootErr = errors.New("glamour: the host's boot ID is empty")
+	}
+	r := &streamReplay{dir: dir, boot: boot, id: id, max: perEpoch, logf: logf, buckets: map[int64]*streamBucket{}, poisoned: map[int64]bool{}, unsynced: map[int64]bool{}, high: now, retry: streamBootRetry, clock: time.Now, state: streamRunning}
 	if dir == "" {
 		r.hold = now + 3
 		return r, nil
@@ -550,6 +557,7 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 				b.f.Close()
 			}
 			delete(r.buckets, e)
+			delete(r.unsynced, e)
 			retired = true
 			if r.dir != "" {
 				os.Remove(r.bucketPath(e))
@@ -671,6 +679,13 @@ func (r *streamReplay) appendLocked(b *streamBucket, e int64, k streamReplayKey)
 // the epoch the run reached.
 func (r *streamReplay) openBucket(e int64) (*os.File, error) {
 	path := r.bucketPath(e)
+	if r.unsynced[e] {
+		// The rename may not be durable: sync again before using it.
+		if err := streamSyncDir(r.dir); err != nil {
+			return nil, err
+		}
+		delete(r.unsynced, e)
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
 	if !errors.Is(err, fs.ErrNotExist) {
 		return f, err
@@ -693,10 +708,11 @@ func (r *streamReplay) openBucket(e int64) (*os.File, error) {
 	if err == nil {
 		err = os.Rename(tmp, path)
 	}
-	if err == nil {
-		err = streamSyncDir(r.dir)
-	}
 	if err != nil {
+		return nil, err
+	}
+	if err := streamSyncDir(r.dir); err != nil {
+		r.unsynced[e] = true
 		return nil, err
 	}
 	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)

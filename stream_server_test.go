@@ -1958,3 +1958,59 @@ func TestStreamReplayFullVolumeRestart(t *testing.T) {
 		r.close()
 	}
 }
+
+// TestStreamReplayEmptyBootID checks an empty boot ID with no error counts
+// as no boot ID: a restart after a clean Close still holds.
+func TestStreamReplayEmptyBootID(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	start := func() *StreamServer {
+		t.Helper()
+		srv, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "", nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	srv := start()
+	clk.epochs(3)
+	if !servedAt(t, p, srv, &clk, 81) {
+		t.Fatal("not served three epochs after the first start")
+	}
+	srv.Close()
+	srv = start()
+	defer srv.Close()
+	if servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("served after a clean Close with an empty boot ID")
+	}
+}
+
+// TestStreamReplayBucketDirSync checks a new bucket whose directory sync
+// fails isn't used, at the same epoch, until a sync succeeds: the append
+// reserve's retry syncs again, and if that fails too the epoch is
+// poisoned and the opening spliced.
+func TestStreamReplayBucketDirSync(t *testing.T) {
+	p := streamProg(t, nil)
+	defer func(f func(string) error) { streamSyncDir = f }(streamSyncDir)
+	for _, failures := range []int32{1 << 20, 1} {
+		var clk streamClock
+		srv := newTestServer(t, p, serverOpts{dir: t.TempDir(), env: clk.env(80)})
+		var calls atomic.Int32
+		streamSyncDir = func(string) error {
+			if calls.Add(1) <= failures {
+				return errors.New("fsync")
+			}
+			return nil
+		}
+		served := servedAt(t, p, srv, &clk, 81)
+		streamSyncDir = syncDir
+		if failures > 1 && served {
+			t.Fatal("served though the bucket's directory sync kept failing")
+		}
+		if failures == 1 && !served {
+			t.Fatal("not served though the directory sync succeeded on the retry")
+		}
+		srv.Close()
+	}
+}

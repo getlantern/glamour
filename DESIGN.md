@@ -2929,7 +2929,16 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    run, a boot write that the boot reserve can't save, being gone or too
    small, may take the append reserve's room too, or a volume left full
    with only the append reserve would fail every restart; while serving,
-   a boot write never does. A tag for an epoch below high-water - 1 is never served, and
+   a boot write never does.
+
+   One residual risk is accepted. If the boot write and the bucket's
+   creation both fail, on a volume that takes no writes, then the server
+   crashes, then it restarts with the clock rolled back four epochs or
+   more, an opening that was spliced but never recorded can be served
+   when replayed. That is a distinguisher for an active prober, not a
+   risk to clients, and it needs three faults at once, the first of them
+   made rare by the boot reserve. Operators keep the state directory on a
+   healthy volume and alert on its write errors. A tag for an epoch below high-water - 1 is never served, and
    while the clock reads below high-water - 1, nothing is. A clock set far
    ahead by mistake thus splices everything until real time catches up,
    which fails closed.

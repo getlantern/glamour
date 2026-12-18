@@ -370,7 +370,12 @@ read-only, fails `NewStreamServer`: hand connections straight to the
 masquerade until it is fixed. Two small reserve files in `StateDir`, one
 for the boot file and one for appends, neither spent by the other's
 writes, let the server record its state on a full volume, so serving
-resumes there. Without a `StateDir` the latest epoch is lost on restart, so a
+resumes there. One residual risk remains: if a volume takes no writes at
+all, so both the boot write and a bucket's creation fail, and the server
+then crashes and restarts with the clock rolled back four or more epochs,
+an opening spliced but never recorded can be served on replay. That lets
+an active prober tell the server apart, but doesn't endanger clients;
+keep `StateDir` on a healthy volume and alert on its write errors. Without a `StateDir` the latest epoch is lost on restart, so a
 restart with the clock rolled back can serve an opening again once the
 hold ends: in production, always set a durable `StateDir`.
 `StreamServerConfig.Logf` says why a start holds. The

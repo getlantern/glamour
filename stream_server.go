@@ -66,7 +66,7 @@ type StreamServerConfig struct {
 	// fills.
 	StateDir string
 	// BootID returns the host's boot ID; nil reads the system's. A
-	// failure counts as a reboot on every start.
+	// failure, or an empty ID, counts as a reboot on every start.
 	BootID func() (string, error)
 	// Logf, if set, says why a start holds.
 	Logf func(format string, args ...any)
