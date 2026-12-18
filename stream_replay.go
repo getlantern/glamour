@@ -32,7 +32,7 @@ const (
 	streamBootMagic    = "glamour-stream-boot v4"
 	streamRunning      = "running"
 	streamClean        = "clean"
-	streamBucketMagic  = "glamour-stream-replay v2 "
+	streamBucketMagic  = "glamour-stream-replay v3 "
 	// streamRecord is a bucket record: the key, then its CRC-32C, so a
 	// torn or misaligned record is caught rather than read as a key.
 	streamRecord = 16 + 4
@@ -161,13 +161,21 @@ func (r *streamReplay) open(bootErr error, now int64) error {
 		r.logf("glamour: stream state directory %s fails a write; holding until epoch %d", r.dir, max(high, now)+3)
 		trusted = false
 	}
-	if !trusted && units {
+	if !trusted {
 		// The last run may have moved past the high-water epoch the boot
-		// file has, if writing it failed: a bucket or poison names an epoch
-		// it reached. Hold from the latest, before any bucket goes, or the
-		// openings in those buckets check out again once the clock does.
+		// file has, if writing it failed, or the boot file may be gone: a
+		// bucket or poison names an epoch it reached. Hold from the latest,
+		// before any bucket goes, or the openings in those buckets check out
+		// again once the clock does. Only epochs in this server's units
+		// count: a bucket written under another state ID could hold the
+		// server for centuries.
 		epochs, _ := r.bucketEpochs()
-		for _, e := range append(epochs, poisoned...) {
+		for _, e := range epochs {
+			if units || r.bucketInUnits(e) {
+				high = max(high, e)
+			}
+		}
+		for _, e := range poisoned {
 			high = max(high, e)
 		}
 	}
@@ -274,6 +282,27 @@ func (r *streamReplay) bucketEpochs() ([]int64, error) {
 	return out, nil
 }
 
+// bucketHead is a bucket file's first line: the state ID, so its epochs
+// can be read in the right units without the boot file, and the boot ID.
+func (r *streamReplay) bucketHead() string {
+	return streamBucketMagic + r.id + " " + r.boot + "\n"
+}
+
+// bucketInUnits reports whether bucket e was written under this state ID,
+// so its epoch counts in this server's epochs, whatever else is wrong
+// with it.
+func (r *streamReplay) bucketInUnits(e int64) bool {
+	f, err := os.Open(r.bucketPath(e))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	want := streamBucketMagic + r.id + " "
+	got := make([]byte, len(want))
+	_, err = io.ReadFull(f, got)
+	return err == nil && string(got) == want
+}
+
 // loadBucket reads bucket e. It reports false if the file isn't one this
 // boot wrote whole, every record intact.
 func (r *streamReplay) loadBucket(e int64) bool {
@@ -281,7 +310,7 @@ func (r *streamReplay) loadBucket(e int64) bool {
 	if err != nil {
 		return false
 	}
-	head := streamBucketMagic + r.boot + "\n"
+	head := r.bucketHead()
 	body, ok := bytes.CutPrefix(b, []byte(head))
 	if !ok || len(body)%streamRecord != 0 || len(body)/streamRecord > r.max {
 		return false
@@ -464,7 +493,7 @@ func (r *streamReplay) appendLocked(b *streamBucket, e int64, k streamReplayKey)
 		}
 		st, err := f.Stat()
 		if err == nil && st.Size() == 0 {
-			_, err = f.WriteString(streamBucketMagic + r.boot + "\n")
+			_, err = f.WriteString(r.bucketHead())
 		}
 		if err != nil {
 			f.Close()
