@@ -360,7 +360,13 @@ check out. So `StateDir` must be durable, on a volume that outlives the
 container, and a new server's first start holds about three epochs. So
 does a restart after a crash or kill, or after a run whose state writes
 failed, since only `Close` records a clean shutdown, and a start after a
-change of `classify.epoch_s`, `classify.replay_per_epoch` or the key.
+change of `classify.epoch_s`, `classify.replay_per_epoch` or the key; a
+change of `replay_per_epoch` alone keeps the latest epoch the server has
+shown, and holds three past it. A `StateDir` that fails a test write
+holds the same way, but one the server can't record that hold in, as when
+read-only, fails `NewStreamServer`: hand connections straight to the
+masquerade until it is fixed. A small reserve file in `StateDir` lets the
+server record its state on a full volume, so serving resumes there.
 `StreamServerConfig.Logf` says why a start holds. The
 server also splices while its clock reads more than an epoch behind the
 latest it has shown, which it keeps in `StateDir` too. It locks

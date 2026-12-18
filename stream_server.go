@@ -44,12 +44,22 @@ type StreamServerConfig struct {
 	// It must be durable: on a volume that outlives the process and the
 	// container. The server locks it, and NewStreamServer fails while
 	// another holds it. A start with no state the server can trust (the
-	// first start, a wiped or unreadable directory, a reboot, a crash or
-	// kill of the last run, which Close didn't end cleanly, or a change of
-	// classify.epoch_s, classify.replay_per_epoch or the key) serves nothing for up to three
-	// epochs, since an opening served before it could otherwise be
-	// replayed; so does every start with StateDir empty, which keeps the
-	// cache in memory.
+	// first start, a wiped or unreadable directory, one that fails a test
+	// write, a reboot, a crash or kill of the last run, which Close didn't
+	// end cleanly, or a change of classify.epoch_s, classify.replay_per_epoch
+	// or the key) serves nothing for up to three epochs, since an opening
+	// served before it could otherwise be replayed; so does every start
+	// with StateDir empty, which keeps the cache in memory.
+	//
+	// Such a start still returns a server, which splices every connection
+	// until the hold ends, as long as it can record the hold in StateDir.
+	// When it can't, as in a read-only directory, NewStreamServer returns
+	// an error and no server, so there is nothing to Accept with: the
+	// caller should keep the cover up by handing each connection straight
+	// to the masquerade (Splice with a nil prefix) while it fixes the
+	// directory or retries NewStreamServer, and must not serve without one.
+	// The server keeps a small reserve file in StateDir, which it gives up
+	// to record its state when the volume fills.
 	StateDir string
 	// BootID returns the host's boot ID; nil reads the system's. A
 	// failure counts as a reboot on every start.
@@ -110,7 +120,7 @@ func (p *Program) NewStreamServer(cfg StreamServerConfig) (*StreamServer, error)
 		bootID = streamBootID
 	}
 	boot, bootErr := bootID()
-	if s.replay, err = openStreamReplay(cfg.StateDir, boot, bootErr, c.classify.ReplayPerEpoch, s.epoch(), streamStateID(c.epochS, c.classify.ReplayPerEpoch, tagKey), cfg.Logf); err != nil {
+	if s.replay, err = openStreamReplay(cfg.StateDir, boot, bootErr, c.classify.ReplayPerEpoch, s.epoch(), streamUnitsID(c.epochS, tagKey), cfg.Logf); err != nil {
 		return nil, err
 	}
 	return s, nil

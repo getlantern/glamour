@@ -29,10 +29,14 @@ const (
 	streamBootFile     = "boot"
 	streamLockFile     = "lock"
 	streamBucketPrefix = "replay-"
-	streamBootMagic    = "glamour-stream-boot v4"
+	streamReserveFile  = "reserve"
+	streamBootMagic    = "glamour-stream-boot v5"
 	streamRunning      = "running"
 	streamClean        = "clean"
-	streamBucketMagic  = "glamour-stream-replay v3 "
+	streamBucketMagic  = "glamour-stream-replay v4 "
+	// streamReserveSize is the reserve file's size: room for a few boot
+	// writes, at a block or more each, once the volume is full.
+	streamReserveSize = 64 << 10
 	// streamRecord is a bucket record: the key, then its CRC-32C, so a
 	// torn or misaligned record is caught rather than read as a key.
 	streamRecord = 16 + 4
@@ -40,16 +44,17 @@ const (
 
 var streamCRC = crc32.MakeTable(crc32.Castagnoli)
 
-// streamStateID names what the cache's state depends on: the epoch's
-// length, which numbers the epochs, a bucket's size, which decides what
-// was spliced for lack of room, and the tag's key, by an ID derived from
-// it, never the key itself. State written under another ID is untrusted.
-func streamStateID(epochS int64, perEpoch int, tagKey []byte) string {
+// streamUnitsID names what the cache's epochs and entries mean: the
+// epoch's length, which numbers the epochs, and the tag's key, by an ID
+// derived from it, never the key itself. State written under another
+// units ID means nothing now. The bucket size, replay_per_epoch, is kept
+// beside it: it decides only what a bucket holds, not what its epoch
+// means.
+func streamUnitsID(epochS int64, tagKey []byte) string {
 	m := hmac.New(sha256.New, tagKey)
-	m.Write([]byte("glamour/stream/state-id"))
+	m.Write([]byte("glamour/stream/units-id"))
 	h := sha256.New()
 	fmt.Fprintf(h, "epoch_s=%d\n", epochS)
-	fmt.Fprintf(h, "replay_per_epoch=%d\n", perEpoch)
 	h.Write(m.Sum(nil))
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
@@ -93,8 +98,8 @@ var errStreamStateInUse = errors.New("glamour: the stream state directory is in 
 type streamReplay struct {
 	dir  string
 	boot string
-	id   string // streamStateID
-	max  int
+	id   string // streamUnitsID
+	max  int    // replay_per_epoch
 	lock io.Closer
 	logf func(format string, args ...any)
 
@@ -113,6 +118,8 @@ type streamReplay struct {
 
 	lastTry     time.Time // the last write of the boot file that failed
 	retry       time.Duration
+	reserved    bool      // the reserve file is in place
+	reserveTry  time.Time // the last failed attempt to put it back
 	clock       func() time.Time
 	bootFault   func() error                       // tests: fails writeBoot
 	appendFault func(f *os.File, rec []byte) error // tests: writes rec, or fails partway
@@ -126,7 +133,7 @@ type streamBucket struct {
 // openStreamReplay loads dir's buckets at epoch now, holding dir
 // exclusively until close. bootErr is the error reading the host's boot
 // ID, if any: without it, a reboot can't be ruled out.
-// id is the streamStateID the state must match, and logf, if not nil,
+// id is the streamUnitsID the state must match, and logf, if not nil,
 // says why a start holds.
 func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64, id string, logf func(string, ...any)) (*streamReplay, error) {
 	if logf == nil {
@@ -145,6 +152,9 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64, 
 		return nil, err
 	}
 	r.lock = lock
+	if err := r.makeReserve(); err != nil {
+		r.logf("glamour: stream state directory %s has no room for its reserve: %v", r.dir, err)
+	}
 	if err := r.open(bootErr, now); err != nil {
 		r.dirty = true // not a clean run: close mustn't say it was
 		r.close()
@@ -154,7 +164,7 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64, 
 }
 
 func (r *streamReplay) open(bootErr error, now int64) error {
-	trusted, units, hold, high, poisoned := r.load(bootErr, now)
+	trusted, hold, high, poisoned := r.load(bootErr, now)
 	// A directory that can't be written can't record what this run
 	// serves, nor, on a failure, that it couldn't.
 	if trusted && streamProbeDir(r.dir) != nil {
@@ -167,11 +177,12 @@ func (r *streamReplay) open(bootErr error, now int64) error {
 		// bucket or poison names an epoch it reached. Hold from the latest,
 		// before any bucket goes, or the openings in those buckets check out
 		// again once the clock does. Only epochs in this server's units
-		// count: a bucket written under another state ID could hold the
-		// server for centuries.
+		// count, by each bucket's own header: a matching boot file vouches
+		// only for its own epochs, and a bucket an interrupted start under
+		// other units left could hold the server for centuries.
 		epochs, _ := r.bucketEpochs()
 		for _, e := range epochs {
-			if units || r.bucketInUnits(e) {
+			if r.bucketInUnits(e) {
 				high = max(high, e)
 			}
 		}
@@ -204,59 +215,66 @@ func (r *streamReplay) open(bootErr error, now int64) error {
 }
 
 // load reads the boot file and the live buckets. trusted is false when a
-// bucket may be missing writes. units is true when the boot file was
-// written under this state ID, so its epochs, and the buckets', count in
-// this server's epochs. A poisoned epoch's bucket isn't read: no
-// opening for it is served anyway.
-func (r *streamReplay) load(bootErr error, now int64) (trusted, units bool, hold, high int64, poisoned []int64) {
+// bucket may be missing writes. hold, high and poisoned are the boot
+// file's when it was written in this server's units, whether or not the
+// rest can be trusted. A poisoned epoch's bucket isn't read: no opening
+// for it is served anyway.
+func (r *streamReplay) load(bootErr error, now int64) (trusted bool, hold, high int64, poisoned []int64) {
 	b, err := os.ReadFile(filepath.Join(r.dir, streamBootFile))
 	if err != nil {
-		return false, false, 0, now, nil // a first start, a wiped directory, or a lost file
+		return false, 0, now, nil // a first start, a wiped directory, or a lost file
 	}
 	lines := strings.Split(string(b), "\n")
-	if len(lines) != 8 || lines[0] != streamBootMagic || lines[7] != "" {
+	if len(lines) != 9 || lines[0] != streamBootMagic || lines[8] != "" {
 		r.logf("glamour: stream state in %s unreadable; holding until epoch %d", r.dir, now+3)
-		return false, false, 0, now, nil
+		return false, 0, now, nil
 	}
 	if lines[5] != r.id {
 		// The epochs were numbered, or the tags keyed, otherwise: the
 		// stored epochs mean nothing now.
-		r.logf("glamour: stream state in %s was written for another epoch_s, replay_per_epoch or key; holding until epoch %d", r.dir, now+3)
-		return false, false, 0, now, nil
+		r.logf("glamour: stream state in %s was written for another epoch_s or key; holding until epoch %d", r.dir, now+3)
+		return false, 0, now, nil
 	}
 	hold, err1 := strconv.ParseInt(lines[2], 10, 64)
 	high, err2 := strconv.ParseInt(lines[3], 10, 64)
 	if err1 != nil || err2 != nil {
-		return false, false, 0, now, nil
+		return false, 0, now, nil
 	}
 	if lines[4] != "" {
 		for _, f := range strings.Split(lines[4], ",") {
 			e, err := strconv.ParseInt(f, 10, 64)
 			if err != nil {
-				return false, false, 0, now, nil
+				return false, 0, now, nil
 			}
 			poisoned = append(poisoned, e)
 		}
 	}
+	if lines[6] != strconv.Itoa(r.max) {
+		// The epochs still mean what they did, so the high-water epoch
+		// stands, but a bucket's contents don't: one that was full may
+		// have spliced an opening the new size would serve.
+		r.logf("glamour: stream state in %s was written for another replay_per_epoch; holding until epoch %d", r.dir, max(high, now)+3)
+		return false, hold, high, poisoned
+	}
 	if bootErr != nil || lines[1] != r.boot {
 		r.logf("glamour: stream state in %s from another boot; holding until epoch %d", r.dir, max(high, now)+3)
-		return false, true, hold, high, poisoned
+		return false, hold, high, poisoned
 	}
-	if lines[6] != streamClean {
+	if lines[7] != streamClean {
 		r.logf("glamour: stream server in %s didn't shut down cleanly; holding until epoch %d", r.dir, max(high, now)+3)
-		return false, true, hold, high, poisoned
+		return false, hold, high, poisoned
 	}
 	live := max(high, now) - 1
 	epochs, err := r.bucketEpochs()
 	if err != nil {
-		return false, true, hold, high, poisoned
+		return false, hold, high, poisoned
 	}
 	for _, e := range epochs {
 		if e >= live && !slices.Contains(poisoned, e) && !r.loadBucket(e) {
-			return false, true, hold, high, poisoned
+			return false, hold, high, poisoned
 		}
 	}
-	return true, true, hold, high, poisoned
+	return true, hold, high, poisoned
 }
 
 func (r *streamReplay) bucketPath(e int64) string {
@@ -282,13 +300,14 @@ func (r *streamReplay) bucketEpochs() ([]int64, error) {
 	return out, nil
 }
 
-// bucketHead is a bucket file's first line: the state ID, so its epochs
-// can be read in the right units without the boot file, and the boot ID.
+// bucketHead is a bucket file's first line: the units ID, so its epochs
+// can be read in the right units without the boot file, the bucket size
+// it was filled under, and the boot ID.
 func (r *streamReplay) bucketHead() string {
-	return streamBucketMagic + r.id + " " + r.boot + "\n"
+	return streamBucketMagic + r.id + " " + strconv.Itoa(r.max) + " " + r.boot + "\n"
 }
 
-// bucketInUnits reports whether bucket e was written under this state ID,
+// bucketInUnits reports whether bucket e was written under this units ID,
 // so its epoch counts in this server's epochs, whatever else is wrong
 // with it.
 func (r *streamReplay) bucketInUnits(e int64) bool {
@@ -344,8 +363,44 @@ func (r *streamReplay) removeBuckets(drop func(int64) bool) error {
 
 // writeBoot records this boot's ID, the hold and the high-water epoch,
 // durably, so a later start can tell a process restart from a reboot, and
-// a clock that stepped back from one that didn't.
+// a clock that stepped back from one that didn't. When the write fails, as
+// on a full volume, it frees the reserve and tries once more: until the
+// boot file lands no bucket retires, so nothing else would free room.
 func (r *streamReplay) writeBoot() error {
+	err := r.writeBootFile()
+	if err == nil || !r.reserved {
+		return err
+	}
+	r.reserved = false
+	if rerr := os.Remove(filepath.Join(r.dir, streamReserveFile)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		return err
+	}
+	streamSyncDir(r.dir) // commits the removal, so its room can be had; writeBootFile's own sync reports a failure
+	return r.writeBootFile()
+}
+
+// makeReserve puts the reserve file in place: room on the volume kept for
+// the boot file. One a past run left whole is kept.
+func (r *streamReplay) makeReserve() error {
+	path := filepath.Join(r.dir, streamReserveFile)
+	if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() == streamReserveSize {
+		r.reserved = true
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(make([]byte, streamReserveSize))
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		os.Remove(path)
+		return err
+	}
+	r.reserved = true
+	return nil
+}
+
+func (r *streamReplay) writeBootFile() error {
 	if r.bootFault != nil {
 		if err := r.bootFault(); err != nil {
 			return err
@@ -356,7 +411,7 @@ func (r *streamReplay) writeBoot() error {
 		poisoned = append(poisoned, strconv.FormatInt(e, 10))
 	}
 	slices.Sort(poisoned)
-	body := fmt.Sprintf("%s\n%s\n%d\n%d\n%s\n%s\n%s\n", streamBootMagic, r.boot, r.hold, r.high, strings.Join(poisoned, ","), r.id, r.state)
+	body := fmt.Sprintf("%s\n%s\n%d\n%d\n%s\n%s\n%d\n%s\n", streamBootMagic, r.boot, r.hold, r.high, strings.Join(poisoned, ","), r.id, r.max, r.state)
 	tmp := filepath.Join(r.dir, streamBootFile+".tmp")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -439,6 +494,15 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		if e < r.high-1 && !r.dirty {
 			delete(r.poisoned, e)
 			os.Remove(r.bucketPath(e))
+		}
+	}
+	// A reserve spent on the boot file goes back once retiring buckets has
+	// made room, at most once per retry interval while that fails.
+	if r.dir != "" && !r.reserved && !r.dirty && (r.reserveTry.IsZero() || r.clock().Sub(r.reserveTry) >= r.retry) {
+		if r.makeReserve() == nil {
+			r.reserveTry = time.Time{}
+		} else {
+			r.reserveTry = r.clock()
 		}
 	}
 	if tagEpoch < now-1 || tagEpoch > now+1 || tagEpoch < r.high-1 || r.poisoned[tagEpoch] {

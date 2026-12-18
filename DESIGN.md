@@ -2842,16 +2842,32 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    read at load. When that write fails too, the boot file still says the
    run is `running` (below), so the next start holds, from the high-water
    epoch it keeps. And a start first probes
-   that the directory takes a write (create, write, sync, remove); one
-   that fails, as on a read-only filesystem, is untrusted and holds.
+   that the directory takes a write (create, write, sync, remove). One
+   that fails is untrusted, but that alone is a serving hold, not a
+   startup error: if the start can still write and sync the boot file
+   recording the hold, `NewStreamServer` returns a server that splices
+   until it ends. If that write fails too, as in a read-only directory,
+   `NewStreamServer` returns an error and no server, since it can't make
+   the hold survive a restart. The caller then has no `Accept`: it keeps
+   the cover up by handing each connection straight to the masquerade
+   (`Splice` with no prefix) while it repairs the directory or retries
+   `NewStreamServer`, and serves nothing meanwhile.
 
-   The boot file also records an ID of what numbers the epochs, sizes the
-   buckets and keys the tags: a hash of `classify.epoch_s`,
-   `classify.replay_per_epoch` and an HMAC under the tag key, never the
-   key. State written under another ID means nothing in the new epochs,
-   or would give a full bucket room for an opening it spliced, so the start
-   holds until E + 3 in the new units, rewriting the boot file before it
-   drops the old buckets, and says so through the server's `Logf`. And it
+   The boot file also records what its epochs and entries mean, in two
+   parts. The units ID, a hash of `classify.epoch_s` and an HMAC under
+   the tag key, never the key, numbers the epochs and keys the tags:
+   state under another units ID means nothing in the new epochs, so the
+   start drops all of it and holds until E + 3 in the new units, rewriting
+   the boot file before it drops the old buckets, and says so through the
+   server's `Logf`. The capacity, `classify.replay_per_epoch`, decides
+   only what a bucket holds: a bigger one would give a full bucket room
+   for an opening it spliced. A start that finds only the capacity changed
+   keeps the stored high-water epoch and poisons, since the epochs still
+   mean what they did, treats the buckets' contents as untrusted, and
+   holds until three past the latest of the high-water epoch and the
+   buckets' epochs. Otherwise a clock rolled back across a capacity change
+   would lose the high-water epoch and serve again an opening served
+   before the rollback. And it
    records the run's state: `running`, synced at the start before anything
    is served, and `clean`, written by `Close` only when every state write
    of the run landed. A start that finds `running` holds until E + 3, as
@@ -2867,12 +2883,23 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    appends didn't, or be lost, so an untrusted start holds from the latest
    epoch the stored high-water epoch, a surviving bucket or a poison
    names, before it removes anything. Each bucket's first line carries the
-   state ID, so its epoch counts without a valid boot file; a bucket under
-   another ID or none is ignored, since its epochs may be in other units
-   and could hold the server for centuries. A bucket goes only once the boot file holding the epoch that
+   units ID and the capacity, and the scan checks every bucket's own
+   units ID, even when the boot file's matches: a boot file vouches only
+   for its own epochs, and a start that changed `epoch_s` and died before
+   removing the old buckets leaves buckets in the old units beside a boot
+   file in the new. A bucket under another units ID or none counts for
+   nothing, since read in the new units its epoch could hold the server
+   for centuries (epoch 3,000,000 at 600 s read at 3,600 s), and is
+   removed with the rest. A bucket goes only once the boot file holding the epoch that
    retires it is durable, the directory synced after the rename (except on
    Windows, which can't sync a directory). Until then the server splices,
-   retrying the write at most every 5 seconds. A tag for an epoch below high-water - 1 is never served, and
+   retrying the write at most every 5 seconds. On a full volume that rule
+   alone would never let serving resume, since only retiring buckets makes
+   room and they wait on the boot file, so the server keeps a 64 KiB
+   reserve file in the state directory, made at start. When a boot write
+   fails, it deletes the reserve, syncs the directory and tries once more;
+   once a write lands, it retires the expired buckets and puts the reserve
+   back, at most every 5 seconds while that fails. A tag for an epoch below high-water - 1 is never served, and
    while the clock reads below high-water - 1, nothing is. A clock set far
    ahead by mistake thus splices everything until real time catches up,
    which fails closed.
