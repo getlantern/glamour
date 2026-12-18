@@ -2642,8 +2642,12 @@ info, `info` followed by `/client/length`, `/client/aead`,
 `/client/terminator` and the same three for `/server/`, each an Expand of
 the one Extract. The tag's HMAC key is separate and doesn't depend on the
 connection, since the tag must check out before the peer's opening is read:
-HKDF-SHA256 with the spec's key as input keying material, no salt, and
-`info` followed by `/tag`, 32 bytes. Each direction keeps one record
+HKDF-SHA256 with the spec's master key as input keying material, no salt,
+and `glamour/stream/`, then `info`, then `/tag` as its info, 32 bytes. The
+`glamour/stream/` prefix keeps it apart from the keys glamour derives from
+the same master key under fixed labels (`glamour/tag`, `glamour/decoy-tag`,
+`glamour/iv-pad`): without it, `info` of `glamour` would give the SipHash
+tag key's label. Each direction keeps one record
 counter, starting at zero. The AEAD (ChaCha20-Poly1305) takes as nonce
 the counter as a 12-byte little-endian integer. The length cipher
 (ChaCha20) uses the same counter as nonce, with its own key, and encrypts
