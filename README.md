@@ -296,8 +296,9 @@ server must run glamour. It can't also have `rules`, `prelude`, `framing`,
 - `keys` salts HKDF-SHA256 over the spec's key with both sides' opening
   bytes, in the order named, and expands `info` into a length key, an AEAD
   key and a terminator per side. The tag's key is HKDF over the spec's master key,
-  unsalted, with `glamour/stream/` + `info` + `/tag`, a namespace no other
-  glamour key's label can share.
+  unsalted, with `glamour/stream/` + `info` + `/tag/` + `classify.epoch_s`
+  in decimal, a namespace no other glamour key's label can share; the
+  `epoch_s` binds the tag to the epoch's length, not just its number.
 - `records`: an enciphered length (2 or 3 bytes, ChaCha20), a header byte
   whose `decoy_bit` marks a decoy the receiver drops, and ChaCha20-Poly1305
   over the header and contents. Each direction's record counter, as a
@@ -321,8 +322,9 @@ returns an error wrapping `glamour.ErrStreamHandshake`, and the caller
 redials with a fresh opening. `CloseWrite`, where the connection has one,
 fails before the handshake.
 
-The server is `prog.NewStreamServer(cfg)`, one per listener, since its
-replay cache spans connections. `srv.Accept(conn)` classifies each
+The server is `prog.NewStreamServer(cfg)`, one shared by all of a
+server's listeners, since its replay cache spans connections and
+listeners. `srv.Accept(conn)` classifies each
 accepted connection (§18.6):
 
 ```go
@@ -349,7 +351,7 @@ side, and whose opening bytes the replay cache hasn't seen, once the cache
 has recorded them; the handshake then runs as on the client. Anything else
 it hands, with the bytes it read, to the masquerade, and returns once the
 splice ends. The cache keeps a bucket per tag epoch, each a file in
-`StateDir` headed by the host's boot ID. Every opening with a valid tag is
+`StateDir` named for its epoch and created whole, header and all. Every opening with a valid tag is
 recorded there, served or not, before the server answers, each record
 checksummed. An epoch whose append fails is never served again until it
 retires, across restarts too. After a reboot,
@@ -366,7 +368,10 @@ shown, and holds three past it. A `StateDir` that fails a test write
 holds the same way, but one the server can't record that hold in, as when
 read-only, fails `NewStreamServer`: hand connections straight to the
 masquerade until it is fixed. A small reserve file in `StateDir` lets the
-server record its state on a full volume, so serving resumes there.
+server record its state and appends on a full volume, so serving resumes
+there. Without a `StateDir` the latest epoch is lost on restart, so a
+restart with the clock rolled back can serve an opening again once the
+hold ends: in production, always set a durable `StateDir`.
 `StreamServerConfig.Logf` says why a start holds. The
 server also splices while its clock reads more than an epoch behind the
 latest it has shown, which it keeps in `StateDir` too. It locks

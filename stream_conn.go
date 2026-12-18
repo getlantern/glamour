@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -180,7 +181,7 @@ func (p *Program) newStreamConn(c net.Conn, env Env, me int) (*streamConn, error
 		return nil, fmt.Errorf("glamour: seeding the stream: %w", err)
 	}
 	cfg := p.stream
-	tagKey, err := streamTagKey(k.master, cfg.info)
+	tagKey, err := streamTagKey(k.master, cfg.info, cfg.epochS)
 	if err != nil {
 		return nil, err
 	}
@@ -805,9 +806,13 @@ func (s halfCloseFramed) CloseWrite() error {
 // streamTagLabel is the HKDF info of the stream tag's key. Its prefix keeps
 // it apart from every other key glamour derives from the master key, which
 // all use fixed "glamour/..." labels: with info "glamour", a bare info+"/tag"
-// would be "glamour/tag", the SipHash tag key's label.
-func streamTagLabel(info string) string { return "glamour/stream/" + info + "/tag" }
+// would be "glamour/tag", the SipHash tag key's label. Its suffix, the
+// epoch's length in seconds, binds the tag to it: the tag authenticates
+// only the epoch's number, which under another epoch_s names another time.
+func streamTagLabel(info string, epochS int64) string {
+	return "glamour/stream/" + info + "/tag/" + strconv.FormatInt(epochS, 10)
+}
 
-func streamTagKey(master []byte, info string) ([]byte, error) {
-	return hkdf.Key(sha256.New, master, nil, streamTagLabel(info), 32)
+func streamTagKey(master []byte, info string, epochS int64) ([]byte, error) {
+	return hkdf.Key(sha256.New, master, nil, streamTagLabel(info, epochS), 32)
 }

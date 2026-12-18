@@ -33,7 +33,7 @@ const (
 	streamBootMagic    = "glamour-stream-boot v5"
 	streamRunning      = "running"
 	streamClean        = "clean"
-	streamBucketMagic  = "glamour-stream-replay v4 "
+	streamBucketMagic  = "glamour-stream-replay v5 "
 	// streamReserveSize is the reserve file's size: room for a few boot
 	// writes, at a block or more each, once the volume is full.
 	streamReserveSize = 64 << 10
@@ -121,13 +121,15 @@ type streamReplay struct {
 	reserved    bool      // the reserve file is in place
 	reserveTry  time.Time // the last failed attempt to put it back
 	clock       func() time.Time
-	bootFault   func() error                       // tests: fails writeBoot
-	appendFault func(f *os.File, rec []byte) error // tests: writes rec, or fails partway
+	bootFault   func() error                        // tests: fails writeBoot
+	appendFault func(f *os.File, rec []byte) error  // tests: writes rec, or fails partway
+	headFault   func(f *os.File, head []byte) error // tests: writes a new bucket's header, or fails partway
 }
 
 type streamBucket struct {
 	seen map[streamReplayKey]struct{}
 	f    *os.File // opened on the first append
+	size int64    // f's length: a failed append is cut back to it
 }
 
 // openStreamReplay loads dir's buckets at epoch now, holding dir
@@ -165,6 +167,12 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64, 
 
 func (r *streamReplay) open(bootErr error, now int64) error {
 	trusted, hold, high, poisoned := r.load(bootErr, now)
+	// A directory that can't be listed hides the epochs its buckets
+	// record, so the start fails rather than guess.
+	files, err := r.scanBuckets()
+	if err != nil {
+		return err
+	}
 	// A directory that can't be written can't record what this run
 	// serves, nor, on a failure, that it couldn't.
 	if trusted && streamProbeDir(r.dir) != nil {
@@ -177,13 +185,13 @@ func (r *streamReplay) open(bootErr error, now int64) error {
 		// bucket or poison names an epoch it reached. Hold from the latest,
 		// before any bucket goes, or the openings in those buckets check out
 		// again once the clock does. Only epochs in this server's units
-		// count, by each bucket's own header: a matching boot file vouches
+		// count, by each bucket's own name: a matching boot file vouches
 		// only for its own epochs, and a bucket an interrupted start under
-		// other units left could hold the server for centuries.
-		epochs, _ := r.bucketEpochs()
-		for _, e := range epochs {
-			if r.bucketInUnits(e) {
-				high = max(high, e)
+		// other units left could hold the server for centuries. A bucket
+		// whose creation didn't finish counts: its name records the epoch.
+		for _, f := range files {
+			if f.mine {
+				high = max(high, f.epoch)
 			}
 		}
 		for _, e := range poisoned {
@@ -206,12 +214,17 @@ func (r *streamReplay) open(bootErr error, now int64) error {
 	if err := r.writeBoot(); err != nil {
 		return err
 	}
-	if trusted {
-		return r.removeBuckets(func(e int64) bool { return e < r.high-1 })
+	// Untrusted, none is complete, and none matters once the hold ends,
+	// since each holds tags that expire by then. Trusted, a bucket under
+	// other units, or one whose creation didn't finish, holds nothing.
+	for _, f := range files {
+		if !trusted || !f.mine || f.tmp || f.epoch < r.high-1 {
+			if err := os.Remove(filepath.Join(r.dir, f.name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("glamour: stream replay: %w", err)
+			}
+		}
 	}
-	// None is complete, and none matters once the hold ends, since each
-	// holds tags that expire by then.
-	return r.removeBuckets(func(int64) bool { return true })
+	return nil
 }
 
 // load reads the boot file and the live buckets. trusted is false when a
@@ -265,61 +278,66 @@ func (r *streamReplay) load(bootErr error, now int64) (trusted bool, hold, high 
 		return false, hold, high, poisoned
 	}
 	live := max(high, now) - 1
-	epochs, err := r.bucketEpochs()
+	files, err := r.scanBuckets()
 	if err != nil {
 		return false, hold, high, poisoned
 	}
-	for _, e := range epochs {
-		if e >= live && !slices.Contains(poisoned, e) && !r.loadBucket(e) {
+	for _, f := range files {
+		if f.mine && f.epoch >= live && !slices.Contains(poisoned, f.epoch) && (f.tmp || !r.loadBucket(f.epoch)) {
 			return false, hold, high, poisoned
 		}
 	}
 	return true, hold, high, poisoned
 }
 
+// bucketPath is bucket e's file: its name carries the units ID as well as
+// the epoch, so the epoch reads right with no header and no boot file.
 func (r *streamReplay) bucketPath(e int64) string {
-	return filepath.Join(r.dir, streamBucketPrefix+strconv.FormatInt(e, 10))
+	return filepath.Join(r.dir, streamBucketPrefix+r.id+"-"+strconv.FormatInt(e, 10))
 }
 
-// bucketEpochs lists the epochs of the bucket files in the directory.
-func (r *streamReplay) bucketEpochs() ([]int64, error) {
-	ents, err := os.ReadDir(r.dir)
+// streamBucketFile is a bucket file found in the state directory.
+type streamBucketFile struct {
+	name  string
+	epoch int64
+	mine  bool // named in this server's units
+	tmp   bool // a bucket whose creation didn't finish
+}
+
+// streamReadDir lists the state directory; tests fail it.
+var streamReadDir = os.ReadDir
+
+// scanBuckets lists the bucket files in the directory. A file under the
+// bucket prefix whose name doesn't parse fails the scan: the epoch it may
+// record can be neither trusted nor ignored.
+func (r *streamReplay) scanBuckets() ([]streamBucketFile, error) {
+	ents, err := streamReadDir(r.dir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("glamour: stream replay: listing %s: %w", r.dir, err)
 	}
-	var out []int64
+	var out []streamBucketFile
 	for _, ent := range ents {
-		name, ok := strings.CutPrefix(ent.Name(), streamBucketPrefix)
+		rest, ok := strings.CutPrefix(ent.Name(), streamBucketPrefix)
 		if !ok {
 			continue
 		}
-		if e, err := strconv.ParseInt(name, 10, 64); err == nil {
-			out = append(out, e)
+		f := streamBucketFile{name: ent.Name()}
+		rest, f.tmp = strings.CutSuffix(rest, ".tmp")
+		units, num, ok := strings.Cut(rest, "-")
+		e, err := strconv.ParseInt(num, 10, 64)
+		if !ok || units == "" || err != nil {
+			return nil, fmt.Errorf("glamour: stream replay: %s in %s isn't a bucket file; remove it once no tag it may record can check out", ent.Name(), r.dir)
 		}
+		f.epoch, f.mine = e, units == r.id
+		out = append(out, f)
 	}
 	return out, nil
 }
 
-// bucketHead is a bucket file's first line: the units ID, so its epochs
-// can be read in the right units without the boot file, the bucket size
+// bucketHead is a bucket file's first line: the units ID, the bucket size
 // it was filled under, and the boot ID.
 func (r *streamReplay) bucketHead() string {
 	return streamBucketMagic + r.id + " " + strconv.Itoa(r.max) + " " + r.boot + "\n"
-}
-
-// bucketInUnits reports whether bucket e was written under this units ID,
-// so its epoch counts in this server's epochs, whatever else is wrong
-// with it.
-func (r *streamReplay) bucketInUnits(e int64) bool {
-	f, err := os.Open(r.bucketPath(e))
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	want := streamBucketMagic + r.id + " "
-	got := make([]byte, len(want))
-	_, err = io.ReadFull(f, got)
-	return err == nil && string(got) == want
 }
 
 // loadBucket reads bucket e. It reports false if the file isn't one this
@@ -346,21 +364,6 @@ func (r *streamReplay) loadBucket(e int64) bool {
 	return true
 }
 
-func (r *streamReplay) removeBuckets(drop func(int64) bool) error {
-	epochs, err := r.bucketEpochs()
-	if err != nil {
-		return err
-	}
-	for _, e := range epochs {
-		if drop(e) {
-			if err := os.Remove(r.bucketPath(e)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("glamour: stream replay: %w", err)
-			}
-		}
-	}
-	return nil
-}
-
 // writeBoot records this boot's ID, the hold and the high-water epoch,
 // durably, so a later start can tell a process restart from a reboot, and
 // a clock that stepped back from one that didn't. When the write fails, as
@@ -368,15 +371,36 @@ func (r *streamReplay) removeBuckets(drop func(int64) bool) error {
 // boot file lands no bucket retires, so nothing else would free room.
 func (r *streamReplay) writeBoot() error {
 	err := r.writeBootFile()
-	if err == nil || !r.reserved {
+	if err == nil || !r.freeReserve() {
 		return err
+	}
+	return r.writeBootFile()
+}
+
+// freeReserve deletes the reserve file, reporting whether it freed it.
+func (r *streamReplay) freeReserve() bool {
+	if !r.reserved {
+		return false
 	}
 	r.reserved = false
-	if rerr := os.Remove(filepath.Join(r.dir, streamReserveFile)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-		return err
+	if err := os.Remove(filepath.Join(r.dir, streamReserveFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false
 	}
-	streamSyncDir(r.dir) // commits the removal, so its room can be had; writeBootFile's own sync reports a failure
-	return r.writeBootFile()
+	streamSyncDir(r.dir) // commits the removal, so its room can be had; a failure shows in the write after
+	return true
+}
+
+// restoreReserve puts a spent reserve back, at most once per retry
+// interval while that fails, leaving it absent meanwhile.
+func (r *streamReplay) restoreReserve() {
+	if r.reserved || r.dirty || (!r.reserveTry.IsZero() && r.clock().Sub(r.reserveTry) < r.retry) {
+		return
+	}
+	if r.makeReserve() == nil {
+		r.reserveTry = time.Time{}
+	} else {
+		r.reserveTry = r.clock()
+	}
 }
 
 // makeReserve puts the reserve file in place: room on the volume kept for
@@ -494,15 +518,7 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		if e < r.high-1 && !r.dirty {
 			delete(r.poisoned, e)
 			os.Remove(r.bucketPath(e))
-		}
-	}
-	// A reserve spent on the boot file goes back once retiring buckets has
-	// made room, at most once per retry interval while that fails.
-	if r.dir != "" && !r.reserved && !r.dirty && (r.reserveTry.IsZero() || r.clock().Sub(r.reserveTry) >= r.retry) {
-		if r.makeReserve() == nil {
-			r.reserveTry = time.Time{}
-		} else {
-			r.reserveTry = r.clock()
+			os.Remove(r.bucketPath(e) + ".tmp")
 		}
 	}
 	if tagEpoch < now-1 || tagEpoch > now+1 || tagEpoch < r.high-1 || r.poisoned[tagEpoch] {
@@ -517,7 +533,16 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		return false
 	}
 	b.seen[k] = struct{}{}
-	if r.dir != "" && r.appendLocked(b, tagEpoch, k) != nil {
+	if r.dir == "" {
+		return !r.dirty && now >= r.hold && now >= r.high-1
+	}
+	clean, err := r.appendLocked(b, tagEpoch, k)
+	if err != nil && clean && r.freeReserve() {
+		// The volume may be full: try once more in the reserve's room,
+		// rather than poison an epoch, maybe every epoch.
+		_, err = r.appendLocked(b, tagEpoch, k)
+	}
+	if err != nil {
 		// The file may now lack this opening, or hold a torn record: stop
 		// using it, and record durably that its epoch is never served.
 		if b.f != nil {
@@ -532,6 +557,8 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		r.flushBoot()
 		return false
 	}
+	// Only now, with this opening recorded, may the reserve take room back.
+	r.restoreReserve()
 	return !r.dirty && now >= r.hold && now >= r.high-1
 }
 
@@ -548,29 +575,67 @@ func (r *streamReplay) flushBoot() {
 }
 
 // appendLocked appends k to bucket e's file, creating it with this boot's
-// header.
-func (r *streamReplay) appendLocked(b *streamBucket, e int64, k streamReplayKey) error {
+// header. clean reports that a failure left the file as it was, so the
+// append can be tried again.
+func (r *streamReplay) appendLocked(b *streamBucket, e int64, k streamReplayKey) (clean bool, err error) {
 	if b.f == nil {
-		f, err := os.OpenFile(r.bucketPath(e), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		f, err := r.openBucket(e)
 		if err != nil {
-			return err
+			return true, err
 		}
 		st, err := f.Stat()
-		if err == nil && st.Size() == 0 {
-			_, err = f.WriteString(r.bucketHead())
-		}
 		if err != nil {
 			f.Close()
-			return err
+			return true, err
 		}
-		b.f = f
+		b.f, b.size = f, st.Size()
 	}
 	rec := streamRecordOf(k)
 	if r.appendFault != nil {
-		return r.appendFault(b.f, rec[:])
+		err = r.appendFault(b.f, rec[:])
+	} else {
+		_, err = b.f.Write(rec[:])
 	}
-	_, err := b.f.Write(rec[:])
-	return err
+	if err != nil {
+		return b.f.Truncate(b.size) == nil, err
+	}
+	b.size += streamRecord
+	return true, nil
+}
+
+// openBucket opens bucket e's file to append to. A new one appears whole,
+// header and all, or not at all: the header goes into a temporary file,
+// synced, then renamed into place and the directory synced. A temporary
+// file left by a failure stays until its epoch retires: its name records
+// the epoch the run reached.
+func (r *streamReplay) openBucket(e int64) (*os.File, error) {
+	path := r.bucketPath(e)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return f, err
+	}
+	tmp := path + ".tmp"
+	t, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	head := []byte(r.bucketHead())
+	if r.headFault != nil {
+		err = r.headFault(t, head)
+	} else {
+		_, err = t.Write(head)
+	}
+	err = errors.Join(err, t.Sync(), t.Close())
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err == nil {
+		err = streamSyncDir(r.dir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
 }
 
 func (r *streamReplay) closeBuckets() {

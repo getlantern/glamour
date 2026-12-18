@@ -349,7 +349,7 @@ func TestStreamGolden(t *testing.T) {
 		t.Fatalf("client garbage %d", g)
 	}
 	rc := w[0][:64]
-	tk, _ := hkdf.Key(sha256.New, streamKey, nil, "glamour/stream/glamour/bip324-like/tag", 32)
+	tk, _ := hkdf.Key(sha256.New, streamKey, nil, "glamour/stream/glamour/bip324-like/tag/600", 32)
 	m := hmac.New(sha256.New, tk)
 	m.Write(rc)
 	var e [8]byte
@@ -1238,10 +1238,10 @@ func TestStreamTagKeyIsItsOwn(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, info := range []string{"glamour", "glamour/decoy", "x"} {
-			if label == streamTagLabel(info) {
+			if label == streamTagLabel(info, 600) {
 				t.Fatalf("info %q gives the label %q", info, label)
 			}
-			k, err := streamTagKey(master, info)
+			k, err := streamTagKey(master, info, 600)
 			if err != nil {
 				t.Fatal(err)
 			}

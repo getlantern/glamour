@@ -49,7 +49,10 @@ type StreamServerConfig struct {
 	// end cleanly, or a change of classify.epoch_s, classify.replay_per_epoch
 	// or the key) serves nothing for up to three epochs, since an opening
 	// served before it could otherwise be replayed; so does every start
-	// with StateDir empty, which keeps the cache in memory.
+	// with StateDir empty, which keeps the cache in memory. Without StateDir
+	// the latest epoch the clock has shown is lost on a restart too, so
+	// replay protection doesn't survive a restart combined with a clock
+	// rollback: production should always set a durable StateDir.
 	//
 	// Such a start still returns a server, which splices every connection
 	// until the hold ends, as long as it can record the hold in StateDir.
@@ -99,7 +102,7 @@ func (p *Program) NewStreamServer(cfg StreamServerConfig) (*StreamServer, error)
 	if err != nil {
 		return nil, err
 	}
-	tagKey, err := streamTagKey(k.master, c.info)
+	tagKey, err := streamTagKey(k.master, c.info, c.epochS)
 	if err != nil {
 		return nil, err
 	}

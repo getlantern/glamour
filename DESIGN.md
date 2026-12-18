@@ -2643,7 +2643,11 @@ info, `info` followed by `/client/length`, `/client/aead`,
 the one Extract. The tag's HMAC key is separate and doesn't depend on the
 connection, since the tag must check out before the peer's opening is read:
 HKDF-SHA256 with the spec's master key as input keying material, no salt,
-and `glamour/stream/`, then `info`, then `/tag` as its info, 32 bytes. The
+and `glamour/stream/`, then `info`, then `/tag/`, then `classify.epoch_s`
+in decimal as its info, 32 bytes. The tag authenticates only the epoch's
+number, and epoch N under another `epoch_s` is another time: without
+`epoch_s` in the key, an opening served in epoch N at 600 s would check
+out again in epoch N at 601 s, after a reload had cleared its bucket. The
 `glamour/stream/` prefix keeps it apart from the keys glamour derives from
 the same master key under fixed labels (`glamour/tag`, `glamour/decoy-tag`,
 `glamour/iv-pad`): without it, `info` of `glamour` would give the SipHash
@@ -2774,8 +2778,9 @@ accept injected TCP connections, as vless, trojan and Shadowsocks do
 pattern). sing-box marks the inbound `detour` deprecated in favour of rule
 actions (`adapter/inbound.go`), though it works in the pinned version, so
 G5b may inject into the proxy inbound directly instead. In glamour, it is
-`prog.NewStreamServer(cfg)`, made once per listener, since the replay
-cache spans connections, and `srv.Accept(conn)` per connection, which
+`prog.NewStreamServer(cfg)`, made once per server and shared by all of
+its listeners, since the replay cache spans connections and listeners
+(below), and `srv.Accept(conn)` per connection, which
 returns the served stream, or splices and returns `ErrStreamSpliced`:
 
 1. **Read the opening** up to the tag (64 + t bytes), under two deadlines:
@@ -2818,7 +2823,10 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
 
    G5b1 settles what this leaves open. A bucket entry is the first 16
    bytes of SHA-256 over the opening bytes. A bucket is a file per epoch,
-   its first line the boot ID. Every opening whose tag checks out is
+   named for the units ID (below) and the epoch, its first line the units
+   ID, the capacity and the boot ID. A new bucket appears whole or not at
+   all: its first line goes into a temporary file, which is synced, renamed
+   into place, and the directory synced. Every opening whose tag checks out is
    recorded when its bucket has room, during the hold too, so one spliced
    then can't be served when replayed after it. A separate boot file holds
    the boot ID of the run that wrote the buckets, the epoch serving resumes
@@ -2829,7 +2837,11 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    wiped one whose openings from the last epochs could otherwise be
    replayed. So the directory must be durable, and a new server's first
    start holds until E + 3. With no state directory, or no boot ID on the
-   platform, every start holds so.
+   platform, every start holds so. With no state directory, the high-water
+   epoch (below) is lost on a restart too, so a restart with the clock
+   rolled back can serve an opening served before it, once the hold ends:
+   that is inherent without a disk, so production always sets a durable
+   state directory.
 
    A bucket record is the 16-byte entry and its CRC-32C, so a torn or
    misaligned record fails the load, which then holds as for any bucket it
@@ -2882,24 +2894,33 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    out again. The boot file can lag the run, if writing it failed while
    appends didn't, or be lost, so an untrusted start holds from the latest
    epoch the stored high-water epoch, a surviving bucket or a poison
-   names, before it removes anything. Each bucket's first line carries the
-   units ID and the capacity, and the scan checks every bucket's own
-   units ID, even when the boot file's matches: a boot file vouches only
+   names, before it removes anything. A bucket's name carries its units
+   ID, so its epoch reads right with no header and no boot file, and a
+   temporary file a failed creation left counts too: its name records the
+   epoch the run reached, though the poison may not have been written.
+   The scan checks every bucket's own units ID, even when the boot file's
+   matches: a boot file vouches only
    for its own epochs, and a start that changed `epoch_s` and died before
    removing the old buckets leaves buckets in the old units beside a boot
    file in the new. A bucket under another units ID or none counts for
    nothing, since read in the new units its epoch could hold the server
    for centuries (epoch 3,000,000 at 600 s read at 3,600 s), and is
-   removed with the rest. A bucket goes only once the boot file holding the epoch that
+   removed with the rest. A file under the bucket prefix whose name
+   doesn't parse, or a directory that can't be listed, fails the start:
+   the epoch either may record can't be trusted, nor ignored. A bucket goes only once the boot file holding the epoch that
    retires it is durable, the directory synced after the rename (except on
    Windows, which can't sync a directory). Until then the server splices,
    retrying the write at most every 5 seconds. On a full volume that rule
    alone would never let serving resume, since only retiring buckets makes
    room and they wait on the boot file, so the server keeps a 64 KiB
    reserve file in the state directory, made at start. When a boot write
-   fails, it deletes the reserve, syncs the directory and tries once more;
-   once a write lands, it retires the expired buckets and puts the reserve
-   back, at most every 5 seconds while that fails. A tag for an epoch below high-water - 1 is never served, and
+   fails, it deletes the reserve, syncs the directory and tries once more,
+   and an append that fails does the same, the bucket cut back to its
+   length first, before it poisons the epoch. Once a write lands, it
+   retires the expired buckets, and once an append lands, it puts the
+   reserve back, so the reserve never takes the room that append needed;
+   while that fails the reserve stays absent, tried again at most every
+   5 seconds. A tag for an epoch below high-water - 1 is never served, and
    while the clock reads below high-water - 1, nothing is. A clock set far
    ahead by mistake thus splices everything until real time catches up,
    which fails closed.

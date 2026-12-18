@@ -92,7 +92,7 @@ func testUnitsID(t *testing.T, p *Program, key []byte) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tk, err := streamTagKey(k.master, p.stream.info)
+	tk, err := streamTagKey(k.master, p.stream.info, p.stream.epochS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1552,7 +1552,7 @@ func TestStreamReplayRollbackPastHigh(t *testing.T) {
 	// A bucket from another state ID, far ahead, is ignored.
 	var clk streamClock
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s%d", streamBucketPrefix, streamWall/600e9+1000)), []byte(streamBucketMagic+"0123456789abcdef0123456789abcdef 4 boot-a\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s0123456789abcdef0123456789abcdef-%d", streamBucketPrefix, streamWall/600e9+1000)), []byte(streamBucketMagic+"0123456789abcdef0123456789abcdef 4 boot-a\n"), 0o600)
 	srv, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
 	if err != nil {
 		t.Fatal(err)
@@ -1688,5 +1688,116 @@ func TestStreamReplayDiskFull(t *testing.T) {
 	}
 	if st, err := os.Stat(reserve); err != nil || st.Size() != streamReserveSize {
 		t.Fatalf("reserve not put back: %v", err)
+	}
+}
+
+// TestStreamTagBindsEpochS checks a tag made under one epoch_s doesn't
+// check out under another, though the epoch's number matches: epoch N at
+// 601 s comes N seconds after epoch N at 600 s, after a reload that cleared
+// the bucket, with no clock rollback.
+func TestStreamTagBindsEpochS(t *testing.T) {
+	p600 := streamProg(t, nil)
+	p601 := streamProg(t, func(s *Spec) { s.Stream.Classify.EpochS = 601 })
+	n := streamWall / 600e9
+	x := clientOpening(t, p600, streamEnv(81, n*600e9))
+	srv := newTestServer(t, p601, serverOpts{dir: t.TempDir(), env: streamEnv(50, n*601e9)})
+	if servedOpening(t, srv, x) {
+		t.Fatal("a tag made under epoch_s 600 checked out under 601")
+	}
+	if !servedOpening(t, srv, clientOpening(t, p601, streamEnv(82, n*601e9))) {
+		t.Fatal("a tag made under epoch_s 601 didn't check out")
+	}
+}
+
+// TestStreamReplayHeaderWriteFails checks a bucket whose header write
+// failed, with the poison unrecorded too, still records the epoch the run
+// reached: after a crash and a restart with the clock back at E, the
+// opening from E+10 isn't served when the clock gets there. And a state
+// directory that can't be listed, or holds a bucket file whose name
+// doesn't parse, fails the start.
+func TestStreamReplayHeaderWriteFails(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)}) // E
+	clk.epochs(10)
+	srv.replay.bootFault = func() error { return errors.New("ENOSPC") }
+	srv.replay.headFault = func(f *os.File, head []byte) error {
+		f.Write(head[:5])
+		return errors.New("ENOSPC")
+	}
+	x := clientOpening(t, p, clk.env(81))
+	if servedOpening(t, srv, x) {
+		t.Fatal("served though the header write failed")
+	}
+	kill(srv)
+	files, _ := filepath.Glob(filepath.Join(dir, streamBucketPrefix+"*"))
+	for _, f := range files {
+		if b, _ := os.ReadFile(f); !strings.HasSuffix(f, ".tmp") && !strings.HasPrefix(string(b), streamBucketMagic) {
+			t.Fatalf("bucket %s without its header", f)
+		}
+	}
+	clk.epochs(-10)
+	start := func() (*StreamServer, error) {
+		return p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
+	}
+	srv, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.epochs(10)
+	if servedOpening(t, srv, x) {
+		t.Fatal("served at E+10 after a header write and its poison failed")
+	}
+	srv.Close()
+
+	defer func(f func(string) ([]os.DirEntry, error)) { streamReadDir = f }(streamReadDir)
+	streamReadDir = func(string) ([]os.DirEntry, error) { return nil, errors.New("EIO") }
+	if _, err := start(); err == nil {
+		t.Fatal("started with a directory it couldn't list")
+	}
+	streamReadDir = os.ReadDir
+	os.WriteFile(filepath.Join(dir, streamBucketPrefix+"123"), nil, 0o600)
+	if _, err := start(); err == nil {
+		t.Fatal("started with a bucket file whose epoch it can't read")
+	}
+}
+
+// TestStreamReplayAppendUsesReserve checks an append that fails on a full
+// volume gives up the reserve and is tried again rather than poison its
+// epoch, and the reserve goes back only after an append lands: with the
+// volume full while the reserve is in place, every opening is still served.
+func TestStreamReplayAppendUsesReserve(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	reserve := filepath.Join(dir, streamReserveFile)
+	full := func() bool { _, err := os.Stat(reserve); return err == nil }
+	var fails atomic.Int32
+	srv.replay.appendFault = func(f *os.File, rec []byte) error {
+		if full() {
+			fails.Add(1)
+			f.Write(rec[:7])
+			return errors.New("ENOSPC")
+		}
+		_, err := f.Write(rec)
+		return err
+	}
+	for i := range 3 {
+		if !servedAt(t, p, srv, &clk, byte(81+i)) {
+			t.Fatalf("opening %d not served on a full volume", i)
+		}
+		if !full() {
+			t.Fatalf("opening %d: reserve not put back after the append", i)
+		}
+	}
+	if fails.Load() != 3 {
+		t.Fatalf("%d failed appends, want 3", fails.Load())
+	}
+	srv.Close()
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 90) {
+		t.Fatal("held after a run whose appends were retried: a torn record was left")
 	}
 }
