@@ -2774,7 +2774,9 @@ accept injected TCP connections, as vless, trojan and Shadowsocks do
 pattern). sing-box marks the inbound `detour` deprecated in favour of rule
 actions (`adapter/inbound.go`), though it works in the pinned version, so
 G5b may inject into the proxy inbound directly instead. In glamour, it is
-`prog.WrapStreamServer(conn, env, masq)`:
+`prog.NewStreamServer(cfg)`, made once per listener, since the replay
+cache spans connections, and `srv.Accept(conn)` per connection, which
+returns the served stream, or splices and returns `ErrStreamSpliced`:
 
 1. **Read the opening** up to the tag (64 + t bytes), under two deadlines:
    `accept_ms` (a few hundred milliseconds) from the accept, and
@@ -2813,12 +2815,23 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
 
    A connection is classified once and never switches, as §5.1's flows
    aren't.
+
+   G5b1 settles what this leaves open. A bucket entry is the first 16
+   bytes of SHA-256 over the opening bytes. A bucket is a file per epoch,
+   its first line the boot ID. A separate boot file, synced, holds the
+   boot ID of the run that wrote the buckets and the epoch serving resumes
+   at, so a process restart during the hold keeps it. A state directory
+   with no boot file and no buckets is a first start, and serves at once.
+   With no state directory, or no boot ID on the platform, every start
+   holds until E + 3. A failed append splices the connection.
 3. **On the serve path, mirror a node's failures.** A peer that sends
    garbage with no terminator within 4095 + 16 bytes is dropped, as Core drops
    it, and so is a handshake not finished within Core's 60-second connect
    timeout (`-peertimeout`). Only a replay that slips past the cache and the
    epoch can reach this path, and it can't produce a valid record without
-   the key.
+   the key. The 60 seconds are the caller's deadline (`StreamPeerTimeout`),
+   as §18.7 has it for the client: the codec keeps no timer, and the only
+   deadlines it sets are the spec's classify deadlines.
 
 As in spark's design (§5.2 there), the path a prober can reach is real
 software, `bitcoind` itself, and the path that is a reimplementation can't
@@ -2853,7 +2866,10 @@ it.
 #### 18.6.1 The masquerade is pluggable
 
 glamour classifies; the deployment decides where an unauthenticated
-connection goes. `prog.WrapStreamServer` takes a masquerade:
+connection goes. `prog.NewStreamServer` takes a masquerade, which
+`Accept` calls in the caller's goroutine, returning when the splice ends.
+The prefix is what classification read, at most the opening through the
+tag; the rest stays in the socket for the relay:
 
 ```go
 // A StreamMasquerade takes over a connection the server won't serve,
@@ -2869,13 +2885,16 @@ configuration, which clients never see (as on QUIC, §8.2):
 - **`dial`**: an ordinary connection to an upstream from a list, chosen
   per peer by the peer's source address, as spark's egress does (spark
   `upstream.rs`), so a prober sees one node's user agent and height across
-  connections. It runs anywhere, unprivileged, and has all three tells
+  connections. The choice is an HMAC of the IP, not the port, under a seed
+  the configuration can pin so that it survives restarts. It runs anywhere, unprivileged, and has all three tells
   above.
 - **`transparent`** (Linux only): a connection from the prober's own
   address, so the node sees, answers and bans the real peer. glamour binds
   with `IP_TRANSPARENT` and sets the socket's mark (`SO_MARK`); the
   routing that brings the node's replies back is the host's, set up by
-  the deployment, not glamour. It needs `CAP_NET_ADMIN`.
+  the deployment, not glamour. It needs `CAP_NET_ADMIN`. It dials in the
+  prober's family, an IPv4-mapped address as IPv4, and takes a nonzero
+  mark and one upstream, the server's own node-side address.
 
 Those two cover the deployments this cover needs, with no change to
 glamour or to a spec:

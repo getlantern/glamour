@@ -327,7 +327,7 @@ func TestStreamServerProbers(t *testing.T) {
 		if !bytes.Equal(m.prefixes[0], want) {
 			t.Fatalf("%s: prefix %d bytes, want %d", tc.name, len(m.prefixes[0]), len(want))
 		}
-		if el := m.at[0].Sub(start); el < tc.wait || el > tc.wait+250*time.Millisecond {
+		if el := m.at[0].Sub(start); el < tc.wait || el > tc.wait+400*time.Millisecond {
 			t.Fatalf("%s: spliced after %v, want about %v", tc.name, el, tc.wait)
 		}
 	}

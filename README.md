@@ -320,7 +320,44 @@ handshake, including one past a deadline, closes the connection and
 returns an error wrapping `glamour.ErrStreamHandshake`, and the caller
 redials with a fresh opening. `CloseWrite`, where the connection has one,
 fails before the handshake.
-The server side (G5b) and the `bip324-like` builtin (G5c) come later.
+
+The server is `prog.NewStreamServer(cfg)`, one per listener, since its
+replay cache spans connections. `srv.Accept(conn)` classifies each
+accepted connection (§18.6):
+
+```go
+srv, err := prog.NewStreamServer(glamour.StreamServerConfig{
+	Env:        glamour.Env{Key: key},
+	Masquerade: masq,              // glamour.NewDialMasquerade or NewTransparentMasquerade
+	StateDir:   "/var/lib/glamour/stream", // the replay cache, kept across restarts
+})
+// per accepted connection:
+inner, err := srv.Accept(conn)
+if err != nil {
+	return // spliced to the masquerade (errors.Is ErrStreamSpliced), or failed; conn is handled
+}
+inner.SetDeadline(time.Now().Add(glamour.StreamPeerTimeout))
+err = inner.(interface{ Handshake() error }).Handshake()
+inner.SetDeadline(time.Time{})
+// inner's bytes are the inner protocol's
+```
+
+`Accept` reads the opening through the tag under `classify.accept_ms` from
+the call and `classify.deadline_ms` from the first byte. It serves a
+connection whose tag checks out for the server's epoch or the one either
+side, and whose opening bytes the replay cache hasn't seen, once the cache
+has recorded them; the handshake then runs as on the client. Anything else
+it hands, with the bytes it read, to the masquerade, and returns once the
+splice ends. The cache keeps a bucket per tag epoch, each a file in
+`StateDir` headed by the host's boot ID, written before the server answers.
+After a reboot, or with no `StateDir`, no boot ID, or a bucket it can't
+read, the server splices every opening until three epochs past its start,
+when no tag it might have accepted before can still check out.
+`DialMasquerade` relays to an upstream chosen by the peer's IP;
+`TransparentMasquerade` (Linux, `CAP_NET_ADMIN`) dials the node from the
+peer's own address and port with `IP_TRANSPARENT` and `SO_MARK`, and the
+host's routing brings the replies back. The `bip324-like` builtin (G5c)
+comes later.
 
 ## CLI
 
