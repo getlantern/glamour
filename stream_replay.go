@@ -2,13 +2,16 @@ package glamour
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,9 +26,21 @@ const (
 	streamBootFile     = "boot"
 	streamLockFile     = "lock"
 	streamBucketPrefix = "replay-"
-	streamBootMagic    = "glamour-stream-boot v2"
-	streamBucketMagic  = "glamour-stream-replay v1 "
+	streamBootMagic    = "glamour-stream-boot v3"
+	streamBucketMagic  = "glamour-stream-replay v2 "
+	// streamRecord is a bucket record: the key, then its CRC-32C, so a
+	// torn or misaligned record is caught rather than read as a key.
+	streamRecord = 16 + 4
 )
+
+var streamCRC = crc32.MakeTable(crc32.Castagnoli)
+
+func streamRecordOf(k streamReplayKey) [streamRecord]byte {
+	var rec [streamRecord]byte
+	copy(rec[:], k[:])
+	binary.BigEndian.PutUint32(rec[16:], crc32.Checksum(k[:], streamCRC))
+	return rec
+}
 
 // streamBootRetry is how long a server whose boot file failed to update
 // waits before trying again: until then it splices at once, rather than
@@ -69,10 +84,16 @@ type streamReplay struct {
 	dirty   bool  // high moved and the boot file doesn't have it yet
 	closed  bool
 
-	lastTry   time.Time // the last write of the boot file that failed
-	retry     time.Duration
-	clock     func() time.Time
-	bootFault func() error // tests: fails writeBoot
+	// poisoned are epochs whose bucket a failed append may have left
+	// missing an opening or holding a torn record: no opening with a tag
+	// for one is served until it retires. They are kept in the boot file.
+	poisoned map[int64]bool
+
+	lastTry     time.Time // the last write of the boot file that failed
+	retry       time.Duration
+	clock       func() time.Time
+	bootFault   func() error                       // tests: fails writeBoot
+	appendFault func(f *os.File, rec []byte) error // tests: writes rec, or fails partway
 }
 
 type streamBucket struct {
@@ -84,7 +105,7 @@ type streamBucket struct {
 // exclusively until close. bootErr is the error reading the host's boot
 // ID, if any: without it, a reboot can't be ruled out.
 func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64) (*streamReplay, error) {
-	r := &streamReplay{dir: dir, boot: boot, max: perEpoch, buckets: map[int64]*streamBucket{}, high: now, retry: streamBootRetry, clock: time.Now}
+	r := &streamReplay{dir: dir, boot: boot, max: perEpoch, buckets: map[int64]*streamBucket{}, poisoned: map[int64]bool{}, high: now, retry: streamBootRetry, clock: time.Now}
 	if dir == "" {
 		r.hold = now + 3
 		return r, nil
@@ -105,10 +126,13 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64) 
 }
 
 func (r *streamReplay) open(bootErr error, now int64) error {
-	trusted, hold, high := r.load(bootErr, now)
+	trusted, hold, high, poisoned := r.load(bootErr, now)
 	r.high = max(high, now)
 	if trusted {
 		r.hold = min(hold, r.high+3)
+		for _, e := range poisoned {
+			r.poisoned[e] = true
+		}
 	} else {
 		r.hold = max(hold, r.high+3)
 		r.closeBuckets()
@@ -128,35 +152,45 @@ func (r *streamReplay) open(bootErr error, now int64) error {
 }
 
 // load reads the boot file and the live buckets. trusted is false when a
-// bucket may be missing writes.
-func (r *streamReplay) load(bootErr error, now int64) (trusted bool, hold, high int64) {
+// bucket may be missing writes. A poisoned epoch's bucket isn't read: no
+// opening for it is served anyway.
+func (r *streamReplay) load(bootErr error, now int64) (trusted bool, hold, high int64, poisoned []int64) {
 	b, err := os.ReadFile(filepath.Join(r.dir, streamBootFile))
 	if err != nil {
-		return false, 0, now // a first start, a wiped directory, or a lost file
+		return false, 0, now, nil // a first start, a wiped directory, or a lost file
 	}
 	lines := strings.Split(string(b), "\n")
-	if len(lines) != 5 || lines[0] != streamBootMagic || lines[4] != "" {
-		return false, 0, now
+	if len(lines) != 6 || lines[0] != streamBootMagic || lines[5] != "" {
+		return false, 0, now, nil
 	}
 	hold, err1 := strconv.ParseInt(lines[2], 10, 64)
 	high, err2 := strconv.ParseInt(lines[3], 10, 64)
 	if err1 != nil || err2 != nil {
-		return false, 0, now
+		return false, 0, now, nil
+	}
+	if lines[4] != "" {
+		for _, f := range strings.Split(lines[4], ",") {
+			e, err := strconv.ParseInt(f, 10, 64)
+			if err != nil {
+				return false, hold, high, nil
+			}
+			poisoned = append(poisoned, e)
+		}
 	}
 	if bootErr != nil || lines[1] != r.boot {
-		return false, hold, high
+		return false, hold, high, nil
 	}
 	live := max(high, now) - 1
 	epochs, err := r.bucketEpochs()
 	if err != nil {
-		return false, hold, high
+		return false, hold, high, nil
 	}
 	for _, e := range epochs {
-		if e >= live && !r.loadBucket(e) {
-			return false, hold, high
+		if e >= live && !slices.Contains(poisoned, e) && !r.loadBucket(e) {
+			return false, hold, high, nil
 		}
 	}
-	return true, hold, high
+	return true, hold, high, poisoned
 }
 
 func (r *streamReplay) bucketPath(e int64) string {
@@ -183,7 +217,7 @@ func (r *streamReplay) bucketEpochs() ([]int64, error) {
 }
 
 // loadBucket reads bucket e. It reports false if the file isn't one this
-// boot wrote whole.
+// boot wrote whole, every record intact.
 func (r *streamReplay) loadBucket(e int64) bool {
 	b, err := os.ReadFile(r.bucketPath(e))
 	if err != nil {
@@ -191,12 +225,16 @@ func (r *streamReplay) loadBucket(e int64) bool {
 	}
 	head := streamBucketMagic + r.boot + "\n"
 	body, ok := bytes.CutPrefix(b, []byte(head))
-	if !ok || len(body)%len(streamReplayKey{}) != 0 || len(body)/len(streamReplayKey{}) > r.max {
+	if !ok || len(body)%streamRecord != 0 || len(body)/streamRecord > r.max {
 		return false
 	}
-	bk := &streamBucket{seen: make(map[streamReplayKey]struct{}, len(body)/16)}
-	for i := 0; i < len(body); i += 16 {
-		bk.seen[streamReplayKey(body[i:i+16])] = struct{}{}
+	bk := &streamBucket{seen: make(map[streamReplayKey]struct{}, len(body)/streamRecord)}
+	for i := 0; i < len(body); i += streamRecord {
+		k := streamReplayKey(body[i : i+16])
+		if streamRecordOf(k) != [streamRecord]byte(body[i:i+streamRecord]) {
+			return false
+		}
+		bk.seen[k] = struct{}{}
 	}
 	r.buckets[e] = bk
 	return true
@@ -226,7 +264,12 @@ func (r *streamReplay) writeBoot() error {
 			return err
 		}
 	}
-	body := fmt.Sprintf("%s\n%s\n%d\n%d\n", streamBootMagic, r.boot, r.hold, r.high)
+	var poisoned []string
+	for e := range r.poisoned {
+		poisoned = append(poisoned, strconv.FormatInt(e, 10))
+	}
+	slices.Sort(poisoned)
+	body := fmt.Sprintf("%s\n%s\n%d\n%d\n%s\n", streamBootMagic, r.boot, r.hold, r.high, strings.Join(poisoned, ","))
 	tmp := filepath.Join(r.dir, streamBootFile+".tmp")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -275,13 +318,7 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 	if now > r.high {
 		r.high, r.dirty = now, r.dir != ""
 	}
-	if r.dirty && (r.lastTry.IsZero() || r.clock().Sub(r.lastTry) >= r.retry) {
-		if r.writeBoot() == nil {
-			r.dirty, r.lastTry = false, time.Time{}
-		} else {
-			r.lastTry = r.clock()
-		}
-	}
+	r.flushBoot()
 	// Buckets go only once the boot file holds the high-water epoch that
 	// retires them: a restart would otherwise trust the older one, and the
 	// missing buckets with it.
@@ -296,7 +333,13 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 			}
 		}
 	}
-	if tagEpoch < now-1 || tagEpoch > now+1 || tagEpoch < r.high-1 {
+	for e := range r.poisoned {
+		if e < r.high-1 && !r.dirty {
+			delete(r.poisoned, e)
+			os.Remove(r.bucketPath(e))
+		}
+	}
+	if tagEpoch < now-1 || tagEpoch > now+1 || tagEpoch < r.high-1 || r.poisoned[tagEpoch] {
 		return false
 	}
 	b := r.buckets[tagEpoch]
@@ -308,8 +351,31 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		return false
 	}
 	b.seen[k] = struct{}{}
-	recorded := r.dir == "" || r.appendLocked(b, tagEpoch, k) == nil
-	return recorded && !r.dirty && now >= r.hold && now >= r.high-1
+	if r.dir != "" && r.appendLocked(b, tagEpoch, k) != nil {
+		// The file may now lack this opening, or hold a torn record: stop
+		// using it, and record durably that its epoch is never served.
+		if b.f != nil {
+			b.f.Close()
+			b.f = nil
+		}
+		r.poisoned[tagEpoch] = true
+		r.dirty, r.lastTry = true, time.Time{}
+		r.flushBoot()
+		return false
+	}
+	return !r.dirty && now >= r.hold && now >= r.high-1
+}
+
+// flushBoot writes the boot file when it is behind, at most once per
+// retry interval while writes fail.
+func (r *streamReplay) flushBoot() {
+	if r.dirty && (r.lastTry.IsZero() || r.clock().Sub(r.lastTry) >= r.retry) {
+		if r.writeBoot() == nil {
+			r.dirty, r.lastTry = false, time.Time{}
+		} else {
+			r.lastTry = r.clock()
+		}
+	}
 }
 
 // appendLocked appends k to bucket e's file, creating it with this boot's
@@ -330,7 +396,11 @@ func (r *streamReplay) appendLocked(b *streamBucket, e int64, k streamReplayKey)
 		}
 		b.f = f
 	}
-	_, err := b.f.Write(k[:])
+	rec := streamRecordOf(k)
+	if r.appendFault != nil {
+		return r.appendFault(b.f, rec[:])
+	}
+	_, err := b.f.Write(rec[:])
 	return err
 }
 

@@ -166,8 +166,9 @@ func (m *TransparentMasquerade) Splice(conn net.Conn, prefix []byte) error {
 }
 
 // spliceRelay writes prefix to up, then copies both ways until both
-// directions end, passing each end of stream on as a half-close where both
-// connections can, and closes both.
+// directions end, passing each clean end of stream on as a half-close
+// where the other connection can, and closes both. An error either way,
+// such as a reset, closes both at once.
 func spliceRelay(conn net.Conn, prefix []byte, up net.Conn) error {
 	defer conn.Close()
 	defer up.Close()
@@ -179,8 +180,10 @@ func spliceRelay(conn net.Conn, prefix []byte, up net.Conn) error {
 	errc := make(chan error, 2)
 	pipe := func(dst, src net.Conn) {
 		_, err := io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); !ok || cw.CloseWrite() != nil {
-			// No half-close: end both, or the other direction waits forever.
+		// A clean end of stream passes on as a half-close. An error (a
+		// reset, say) or no half-close ends both, or the other direction
+		// could wait forever on an idle peer.
+		if cw, ok := dst.(interface{ CloseWrite() error }); err != nil || !ok || cw.CloseWrite() != nil {
 			conn.Close()
 			up.Close()
 		}

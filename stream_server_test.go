@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,7 +88,7 @@ func newTestServer(t *testing.T, p *Program, o serverOpts) *StreamServer {
 // epoch high, with no hold.
 func seedStateDir(t *testing.T, dir, boot string, high int64) {
 	t.Helper()
-	body := fmt.Sprintf("%s\n%s\n0\n%d\n", streamBootMagic, boot, high)
+	body := fmt.Sprintf("%s\n%s\n0\n%d\n\n", streamBootMagic, boot, high)
 	if err := os.WriteFile(filepath.Join(dir, streamBootFile), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1120,5 +1121,115 @@ func TestStreamReplayDirSync(t *testing.T) {
 	clk.epochs(1)
 	if servedAt(t, p, srv, &clk, 120) {
 		t.Fatal("served though the directory sync failed")
+	}
+}
+
+// TestStreamReplayAppendFails checks a failed append, whole or partway,
+// poisons its epoch, durably: neither the opening it failed on nor one
+// served before is served again, before or after a restart, while other
+// epochs serve on.
+func TestStreamReplayAppendFails(t *testing.T) {
+	p := streamProg(t, nil)
+	for _, part := range []int{0, 7} {
+		var clk streamClock
+		dir := t.TempDir()
+		srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+		next := func(seed byte) []byte {
+			e := clk.env(seed)
+			e.WallStart += 600e9
+			return clientOpening(t, p, e)
+		}
+		good1 := clientOpening(t, p, clk.env(81))
+		if !servedOpening(t, srv, good1) {
+			t.Fatalf("%d: not served", part)
+		}
+		srv.replay.appendFault = func(f *os.File, rec []byte) error {
+			f.Write(rec[:part])
+			return errors.New("ENOSPC")
+		}
+		good2 := clientOpening(t, p, clk.env(82))
+		if servedOpening(t, srv, good2) {
+			t.Fatalf("%d: served though its append failed", part)
+		}
+		srv.replay.appendFault = nil
+		if servedOpening(t, srv, good2) || servedOpening(t, srv, clientOpening(t, p, clk.env(85))) || !servedOpening(t, srv, next(83)) {
+			t.Fatalf("%d: poisoned epoch served, or the next refused", part)
+		}
+		srv.Close()
+		srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+		for i, b := range [][]byte{good1, good2} {
+			if servedOpening(t, srv, b) {
+				t.Fatalf("%d: opening %d served after a restart", part, i+1)
+			}
+		}
+		if !servedOpening(t, srv, next(84)) {
+			t.Fatalf("%d: the next epoch held after a restart", part)
+		}
+		srv.Close()
+	}
+}
+
+func servedOpening(t *testing.T, srv *StreamServer, b []byte) bool {
+	t.Helper()
+	return probe(t, srv, b, false).c != nil
+}
+
+// TestStreamReplayTornRecord checks a bucket holding a record whose
+// checksum fails is rejected, though it is aligned, and the server holds.
+func TestStreamReplayTornRecord(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 81) {
+		t.Fatal("not served")
+	}
+	srv.Close()
+	files, _ := filepath.Glob(filepath.Join(dir, streamBucketPrefix+"*"))
+	f, err := os.OpenFile(files[0], os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write(bytes.Repeat([]byte{0xa5}, streamRecord))
+	f.Close()
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("served with a torn record in a bucket")
+	}
+}
+
+// TestSpliceRelayReset checks a reset on either side ends the splice
+// though the other side stays idle, leaking no goroutine.
+func TestSpliceRelayReset(t *testing.T) {
+	for _, side := range []string{"prober", "node"} {
+		before := runtime.NumGoroutine()
+		a, b := tcpPair(t)
+		u, n := tcpPair(t)
+		done := make(chan error, 1)
+		go func() { done <- spliceRelay(b, nil, u) }()
+		time.Sleep(20 * time.Millisecond)
+		victim, idle := a, n
+		if side == "node" {
+			victim, idle = n, a
+		}
+		victim.SetLinger(0)
+		victim.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s reset: splice still running", side)
+		}
+		idle.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := idle.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("%s reset: the idle side wasn't closed: %v", side, err)
+		}
+		idle.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if g := runtime.NumGoroutine(); g > before {
+			t.Fatalf("%s reset: %d goroutines, %d before", side, g, before)
+		}
 	}
 }

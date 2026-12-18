@@ -350,7 +350,9 @@ has recorded them; the handshake then runs as on the client. Anything else
 it hands, with the bytes it read, to the masquerade, and returns once the
 splice ends. The cache keeps a bucket per tag epoch, each a file in
 `StateDir` headed by the host's boot ID. Every opening with a valid tag is
-recorded there, served or not, before the server answers. After a reboot,
+recorded there, served or not, before the server answers, each record
+checksummed. An epoch whose append fails is never served again until it
+retires, across restarts too. After a reboot,
 on a first start or a wiped `StateDir`, or with no `StateDir`, no boot ID,
 or a file it can't read, the server splices every opening until three
 epochs past its start, when no tag it might have accepted before can still

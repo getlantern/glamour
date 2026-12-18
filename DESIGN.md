@@ -2829,7 +2829,17 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    wiped one whose openings from the last epochs could otherwise be
    replayed. So the directory must be durable, and a new server's first
    start holds until E + 3. With no state directory, or no boot ID on the
-   platform, every start holds so. A failed append splices the connection.
+   platform, every start holds so.
+
+   A bucket record is the 16-byte entry and its CRC-32C, so a torn or
+   misaligned record fails the load, which then holds as for any bucket it
+   can't read. A failed append, whole or partway, poisons its epoch: the
+   connection is spliced, the bucket isn't written again, and no opening
+   whose tag checked out under that epoch is served until it retires,
+   since the file may lack an opening or hold a torn record. The poisoned
+   epochs are kept in the boot file, written and synced like the
+   high-water epoch, so a restart keeps them, and their buckets aren't
+   read at load.
 
    Buckets go by a high-water epoch, the latest the clock has shown, kept
    in the boot file as it moves, not by the clock: a clock that steps
