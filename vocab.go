@@ -20,7 +20,7 @@ func decoyFloor(level int) int64 {
 }
 
 // LevelMax is the highest client level this build compiles to.
-const LevelMax = levelTLS
+const LevelMax = levelStream
 
 // VocabEntry is one entry of the rule grammar's vocabulary (§17.3): a unit,
 // a timer event, a trigger predicate, an action, a frame insert adds, a

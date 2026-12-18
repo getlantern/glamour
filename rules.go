@@ -36,6 +36,9 @@ const (
 	// levelTLS adds the tls.client_hello unit: a TLS-over-TCP ClientHello
 	// split into records and TCP writes, on a stream (§17.6).
 	levelTLS = 9
+	// levelStream adds the stream section: a TCP stream's whole wire image,
+	// framed by WrapStream (§18).
+	levelStream = 10
 )
 
 const (

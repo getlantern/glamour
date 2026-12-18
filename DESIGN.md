@@ -2635,7 +2635,13 @@ material, the client's and server's 64 opening bytes (in that order) as
 salt, and the spec's `info`, expands into six independent outputs, as
 BIP324 derives its own: per direction, a 32-byte length-cipher key and a
 32-byte AEAD key, plus the two 16-byte terminators. No key is used for
-more than one purpose or direction. Each direction keeps one record
+more than one purpose or direction. The six are told apart by their HKDF
+info, `info` followed by `/client/length`, `/client/aead`,
+`/client/terminator` and the same three for `/server/`, each an Expand of
+the one Extract. The tag's HMAC key is separate and doesn't depend on the
+connection, since the tag must check out before the peer's opening is read:
+HKDF-SHA256 with the spec's key as input keying material, no salt, and
+`info` followed by `/tag`, 32 bytes. Each direction keeps one record
 counter, starting at zero. The AEAD (ChaCha20-Poly1305) takes as nonce
 the counter as a 12-byte little-endian integer. The length cipher
 (ChaCha20) uses the same counter as nonce, with its own key, and encrypts
@@ -2939,9 +2945,11 @@ A client whose clock is more than one epoch off gets a tag the server
 rejects, so it is spliced to `bitcoind`, and the flight it gets back
 carries no terminator it can find. The same happens to a client whose
 opening segment is lost and retransmitted past `accept_ms`. It gives up
-once it has scanned 4095 + 16 bytes or its handshake deadline passes, redials
-with a fresh opening, and reports the failure in telemetry, where a run of
-them points at clock skew or interception.
+once it has scanned 4095 + 16 bytes or the deadline its caller set on the
+connection passes, redials with a fresh opening, and reports the failure
+in telemetry, where a run of them points at clock skew or interception.
+The codec keeps no timer of its own: as with crypto/tls, the caller bounds
+the handshake with the connection's deadlines.
 
 `prog.WrapStream` already sits under the TLS stack in lantern-box's
 `glamour` detour outbound. With a `stream` section, it frames the whole
