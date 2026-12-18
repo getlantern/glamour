@@ -2863,7 +2863,10 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    Buckets go by a high-water epoch, the latest the clock has shown, kept
    in the boot file as it moves, not by the clock: a clock that steps
    ahead, then back, would otherwise have dropped buckets whose tags check
-   out again. A bucket goes only once the boot file holding the epoch that
+   out again. The boot file can lag the run, if writing it failed while
+   appends didn't, so an untrusted start holds from the latest epoch the
+   stored high-water epoch, a surviving bucket or a poison names, before
+   it removes anything. A bucket goes only once the boot file holding the epoch that
    retires it is durable, the directory synced after the rename (except on
    Windows, which can't sync a directory). Until then the server splices,
    retrying the write at most every 5 seconds. A tag for an epoch below high-water - 1 is never served, and

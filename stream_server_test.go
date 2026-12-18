@@ -1486,3 +1486,37 @@ func TestStreamReplayCloseAfterFailures(t *testing.T) {
 		t.Fatal("served after a run with a failed state write")
 	}
 }
+
+// TestStreamReplayRollbackPastHigh checks an unclean start holds from the
+// latest epoch a surviving bucket names when the boot file's high-water
+// epoch is behind it: the clock ran on, the boot write failed, an append
+// didn't, and the restart came with the clock back.
+func TestStreamReplayRollbackPastHigh(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)}) // high-water E
+	clk.epochs(10)
+	srv.replay.bootFault = func() error { return errors.New("ENOSPC") }
+	ahead := clk.env(81)
+	ahead.WallStart += 600e9
+	x := clientOpening(t, p, ahead) // tagged E+11, recorded, not served
+	if servedOpening(t, srv, x) {
+		t.Fatal("served with the boot file behind")
+	}
+	kill(srv)
+	clk.epochs(-10)
+	srv2, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Close()
+	clk.epochs(10)
+	if servedOpening(t, srv2, x) {
+		t.Fatal("replay served after a rollback past the stored high-water epoch")
+	}
+	clk.epochs(4) // E+14: past the hold from E+11
+	if !servedAt(t, p, srv2, &clk, 82) {
+		t.Fatal("not served past the hold")
+	}
+}
