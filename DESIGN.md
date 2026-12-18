@@ -2793,7 +2793,7 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    connect, so both deadlines can be short.
 2. **Classify**:
    - **Serve** when the tag checks out for the current epoch or the one
-     before or after, and the 64 opening bytes aren't in the replay cache.
+     before or after, and the bytes it covers aren't in the replay cache.
      The cache is a bucket per epoch, keyed by the epoch the tag checked out
      under, not the epoch it arrived in, and each bucket is dropped whole
      once its epoch can no longer be accepted, so an opening is remembered
@@ -2821,8 +2821,13 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    A connection is classified once and never switches, as §5.1's flows
    aren't.
 
-   G5b1 settles what this leaves open. A bucket entry is the first 16
-   bytes of SHA-256 over the opening bytes. A bucket is a file per epoch,
+   G5b1 settles what this leaves open. A bucket entry, the opening's
+   replay fingerprint, is the first 16 bytes of SHA-256 over exactly the
+   bytes the tag authenticates, less the epoch: the fields its `over`
+   names, in order. Layouts that cover the same bytes share it, as
+   r_c[64] and r_c[32] with pad[32] do, so a reload between them can't
+   serve a captured opening again, and a layout that covers other bytes
+   changes the tag anyway. A bucket is a file per epoch,
    named for the units ID (below) and the epoch, its first line the units
    ID, the capacity and the boot ID. A new bucket appears whole or not at
    all: its first line goes into a temporary file, which is synced, renamed
@@ -2920,11 +2925,17 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    before it poisons the epoch. Neither path ever deletes the other's
    reserve, so an append never takes the boot write's room: appends that
    fill a volume poison their epochs, but the poisons, and the high-water
-   epoch that retires the buckets, still land. The boot reserve goes back
-   once a boot write has landed and the expired buckets have retired, the
-   append reserve once an append lands or buckets retire, and both only
-   after the opening's append, so restoring a reserve never takes an
-   append's room. One that can't be put back stays absent, tried again at
+   epoch that retires the buckets, still land. A boot write replaces the
+   boot file by rename, freeing the old copy, so it costs next to
+   nothing: the boot reserve it spent goes back at once, in the same
+   critical section, before any append, not only once buckets retire, or
+   a rollover on a full volume would let appends take its room until no
+   boot write could land again. While it can't come back, as when
+   something outside took the room, no append runs: the opening is
+   spliced and its epoch poisoned, so an append is never what takes the
+   boot reserve's room. The append reserve goes back once an append lands
+   or buckets retire, after the opening's append, so restoring it never
+   takes that append's room. One that can't be put back stays absent, tried again at
    most every 5 seconds. At the start and in `Close`, where no append can
    run, a boot write that the boot reserve can't save, being gone or too
    small, may take the append reserve's room too, or a volume left full

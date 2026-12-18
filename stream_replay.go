@@ -22,7 +22,7 @@ import (
 )
 
 // streamReplayKey identifies an opening in the replay cache: the first
-// 16 bytes of SHA-256 over the client's opening bytes.
+// 16 bytes of SHA-256 over the bytes its tag covers (streamFingerprint).
 type streamReplayKey [16]byte
 
 const (
@@ -85,6 +85,10 @@ func streamRecordOf(k streamReplayKey) [streamRecord]byte {
 // waits before trying again: until then it splices at once, rather than
 // have every Accept wait on a failing disk.
 const streamBootRetry = 5 * time.Second
+
+// errStreamNoBootReserve: the boot reserve is spent and can't come back,
+// so an append would take the boot file's room.
+var errStreamNoBootReserve = errors.New("glamour: stream replay: no room for the boot reserve")
 
 // errStreamStateInUse: another StreamServer holds the state directory.
 var errStreamStateInUse = errors.New("glamour: the stream state directory is in use by another server")
@@ -421,7 +425,7 @@ func (r *streamReplay) freeReserve(res *streamReserve) bool {
 	if !res.held {
 		return false
 	}
-	res.held = false
+	res.held, res.try = false, time.Time{} // the next restore tries at once
 	if err := os.Remove(filepath.Join(r.dir, res.name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
@@ -587,7 +591,16 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 	if r.dir == "" {
 		return !r.dirty && now >= r.hold && now >= r.high-1
 	}
-	clean, err := r.appendLocked(b, tagEpoch, k)
+	// No append may take the boot reserve's room. A boot write that spent
+	// it replaced the boot file by rename, freeing the old copy, so the
+	// room is nearly all there: take it back now, before the append. While
+	// it can't come back, the volume is full, and the opening is spliced
+	// and its epoch poisoned as for a failed append.
+	r.restoreReserve(&r.bootRes)
+	clean, err := false, errStreamNoBootReserve
+	if r.bootRes.held {
+		clean, err = r.appendLocked(b, tagEpoch, k)
+	}
 	if err != nil && clean && r.freeReserve(&r.appendRes) {
 		// The volume may be full: try once more in the append reserve's
 		// room, never the boot reserve's, rather than poison an epoch,

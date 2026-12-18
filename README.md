@@ -347,8 +347,9 @@ inner.SetDeadline(time.Time{})
 `Accept` reads the opening through the tag under `classify.accept_ms` from
 the call and `classify.deadline_ms` from the first byte. It serves a
 connection whose tag checks out for the server's epoch or the one either
-side, and whose opening bytes the replay cache hasn't seen, once the cache
-has recorded them; the handshake then runs as on the client. Anything else
+side, and whose fingerprint, a hash of exactly the bytes the tag covers
+less the epoch, the replay cache hasn't seen, once the cache has recorded
+it (so a reload to a layout covering the same bytes keeps it); the handshake then runs as on the client. Anything else
 it hands, with the bytes it read, to the masquerade, and returns once the
 splice ends. The cache keeps a bucket per tag epoch, each a file in
 `StateDir` named for its epoch and created whole, header and all. Every opening with a valid tag is
@@ -370,7 +371,8 @@ read-only, fails `NewStreamServer`: hand connections straight to the
 masquerade until it is fixed. Two small reserve files in `StateDir`, one
 for the boot file and one for appends, neither spent by the other's
 writes, let the server record its state on a full volume, so serving
-resumes there. One residual risk remains: if a volume takes no writes at
+resumes there. The boot reserve goes back right after the boot write that
+spent it, before any append, and no append runs while it can't. One residual risk remains: if a volume takes no writes at
 all, so both the boot write and a bucket's creation fail, and the server
 then crashes and restarts with the clock rolled back four or more epochs,
 an opening spliced but never recorded can be served on replay. That lets

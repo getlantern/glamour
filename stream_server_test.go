@@ -1879,11 +1879,10 @@ func TestStreamReplayFullVolume(t *testing.T) {
 }
 
 // TestStreamReplayFullVolumeRestart checks a restart, or a Close, on a
-// volume left full with only the append reserve: an epoch's rollover spent
-// the boot reserve, which had no room to come back, and an outside writer
-// took the rest. With no append to run then, the boot write takes the
+// volume left full with only the append reserve: a boot write spent the
+// boot reserve, and an outside writer took its room and the rest. With no append to run then, the boot write takes the
 // append reserve's room, so the start succeeds and holds after a crash, or
-// serves after a clean Close.
+// serves after a clean Close once the old buckets retire.
 func TestStreamReplayFullVolumeRestart(t *testing.T) {
 	defer func(n int64, f func(string, int64) error) { streamReserveSize, streamSpace = n, f }(streamReserveSize, streamSpace)
 	streamReserveSize = 512
@@ -1922,10 +1921,15 @@ func TestStreamReplayFullVolumeRestart(t *testing.T) {
 		if !r.admit(k(1), 100, 100) {
 			t.Fatalf("%s: not served", end)
 		}
-		capacity.Store(used())
 		if !r.admit(k(2), 101, 101) {
 			t.Fatalf("%s: not served across the rollover", end)
 		}
+		capacity.Store(used())
+		// A boot write spent the boot reserve, and something outside took
+		// its room before it could come back.
+		r.mu.Lock()
+		r.freeReserve(&r.bootRes)
+		r.mu.Unlock()
 		if r.bootRes.held || !r.appendRes.held {
 			t.Fatalf("%s: boot reserve held %v, append reserve held %v", end, r.bootRes.held, r.appendRes.held)
 		}
@@ -1952,8 +1956,10 @@ func TestStreamReplayFullVolumeRestart(t *testing.T) {
 			if !r.admit(k(4), 104, 104) {
 				t.Fatal("crash: not served past the hold")
 			}
-		} else if !r.admit(k(3), 101, 101) {
-			t.Fatal("close: not served after a clean Close")
+		} else if !r.admit(k(3), 103, 103) {
+			// The volume's only room is the boot reserve's, so serving
+			// resumes once the old buckets retire.
+			t.Fatal("close: not served once the old buckets retired")
 		}
 		r.close()
 	}
@@ -2012,5 +2018,155 @@ func TestStreamReplayBucketDirSync(t *testing.T) {
 			t.Fatal("not served though the directory sync succeeded on the retry")
 		}
 		srv.Close()
+	}
+}
+
+// fullVolume simulates a volume of the given capacity under dir for the
+// replay cache's writes; blockReserve also fails every reserve's creation,
+// as when something outside takes the room first.
+type fullVolume struct {
+	dir          string
+	capacity     atomic.Int64
+	blockReserve atomic.Bool
+}
+
+func newFullVolume(t *testing.T, dir string) *fullVolume {
+	v := &fullVolume{dir: dir}
+	v.capacity.Store(1 << 40)
+	old, oldSize := streamSpace, streamReserveSize
+	t.Cleanup(func() { streamSpace, streamReserveSize = old, oldSize })
+	streamReserveSize = 512
+	streamSpace = func(_ string, n int64) error {
+		if (v.blockReserve.Load() && n == streamReserveSize) || v.used()+n > v.capacity.Load() {
+			return errors.New("ENOSPC")
+		}
+		return nil
+	}
+	return v
+}
+
+func (v *fullVolume) used() int64 {
+	ents, _ := os.ReadDir(v.dir)
+	var n int64
+	for _, e := range ents {
+		if fi, err := e.Info(); err == nil {
+			n += fi.Size()
+		}
+	}
+	return n
+}
+
+func (v *fullVolume) fill() { v.capacity.Store(v.used()) }
+
+// TestStreamReplayFullVolumeRollover checks epochs roll over, run after
+// run, on a full volume with appends between: the boot reserve a rollover's
+// boot write spends comes back before any append can take its room, so the
+// poison a full bucket needs still lands, and at 102 the boot write lands,
+// bucket 100 retires and serving goes on.
+func TestStreamReplayFullVolumeRollover(t *testing.T) {
+	dir := t.TempDir()
+	seedStateDir(t, dir, "b", "u", 1000, 100)
+	v := newFullVolume(t, dir)
+	r, err := openStreamReplay(dir, "b", nil, 1000, 100, "u", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	k := func(i int) streamReplayKey {
+		var x streamReplayKey
+		binary.BigEndian.PutUint32(x[:], uint32(i))
+		return x
+	}
+	i := 0
+	for ; i < 10; i++ {
+		if !r.admit(k(i), 100, 100) {
+			t.Fatalf("opening %d not served", i)
+		}
+	}
+	v.fill()
+	served := 0
+	for n := 0; n < 200 && !r.poisoned[101]; n, i = n+1, i+1 {
+		if r.admit(k(i), 101, 101) {
+			served++
+		}
+	}
+	if served == 0 || !r.poisoned[101] {
+		t.Fatalf("at 101 on the full volume: %d served, poisoned %v", served, r.poisoned[101])
+	}
+	if r.dirty {
+		t.Fatal("the poison at 101 wasn't recorded: appends took the boot reserve's room")
+	}
+	if !r.admit(k(i), 102, 102) {
+		t.Fatal("not served at 102")
+	}
+	if _, err := os.Stat(r.bucketPath(100)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("bucket 100 didn't retire at 102: %v", err)
+	}
+}
+
+// TestStreamReplayNoAppendWithoutBootReserve checks an append doesn't run
+// while the boot reserve is spent and can't come back: the opening is
+// spliced and its epoch poisoned, no bucket takes the room, and the
+// poison's boot write lands in it.
+func TestStreamReplayNoAppendWithoutBootReserve(t *testing.T) {
+	dir := t.TempDir()
+	seedStateDir(t, dir, "b", "u", 1000, 100)
+	v := newFullVolume(t, dir)
+	r, err := openStreamReplay(dir, "b", nil, 1000, 100, "u", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	if !r.admit(streamReplayKey{1}, 100, 100) {
+		t.Fatal("not served")
+	}
+	v.fill()
+	v.blockReserve.Store(true)
+	if r.admit(streamReplayKey{2}, 101, 101) {
+		t.Fatal("served with the boot reserve spent and no room to put it back")
+	}
+	if r.bootRes.held {
+		t.Fatal("boot reserve held")
+	}
+	if _, err := os.Stat(r.bucketPath(101)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an append took the boot reserve's room: %v", err)
+	}
+	if !r.poisoned[101] || r.dirty {
+		t.Fatalf("poisoned %v, boot file behind %v", r.poisoned[101], r.dirty)
+	}
+}
+
+// TestStreamReplayLayoutReload checks a reload to a layout whose tag covers
+// the same bytes, r_c[64] split into r_c[32] and pad[32], keeps the replay
+// identity: an opening served before the reload is spliced after it.
+func TestStreamReplayLayoutReload(t *testing.T) {
+	split := strings.NewReplacer(
+		`{"name": "r_c", "bytes": 64, "kind": "random"},`, `{"name": "r_c", "bytes": 32, "kind": "random"}, {"name": "pad", "bytes": 32, "kind": "random"},`,
+		`"over": ["r_c", "epoch"]`, `"over": ["r_c", "pad", "epoch"]`,
+		`{"uniform": [0, 4063]}`, `{"uniform": [0, 4031]}`, // pad counts as garbage
+	).Replace(bip324Spec)
+	s, err := Parse([]byte(split))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pSplit, err := Compile(s, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	x := clientOpening(t, p, clk.env(81))
+	if !servedOpening(t, srv, x) {
+		t.Fatal("not served")
+	}
+	srv.Close()
+	srv = newTestServer(t, pSplit, serverOpts{dir: dir, env: clk.env(80)})
+	if servedOpening(t, srv, x) {
+		t.Fatal("replay served after a reload to an equivalent layout")
+	}
+	if !servedOpening(t, srv, clientOpening(t, pSplit, clk.env(82))) {
+		t.Fatal("a fresh opening under the split layout not served")
 	}
 }

@@ -230,8 +230,7 @@ func (s *StreamServer) classify(conn net.Conn, prefix []byte) net.Conn {
 	if ok == 0 {
 		return nil
 	}
-	sum := sha256.Sum256(fields[0])
-	if !s.replay.admit(streamReplayKey(sum[:16]), under, now) {
+	if !s.replay.admit(streamFingerprint(&fs[s.tag], fields), under, now) {
 		return nil
 	}
 	sc, err := s.newServed(conn, prefix)
@@ -242,6 +241,22 @@ func (s *StreamServer) classify(conn net.Conn, prefix []byte) net.Conn {
 		return halfCloseFramed{sc}
 	}
 	return sc
+}
+
+// streamFingerprint is an opening's replay identity: the first 16 bytes of
+// SHA-256 over the bytes the tag authenticates, its covered fields in
+// order without the epoch. Layouts that cover the same bytes, as r_c[64]
+// and r_c[32] with pad[32], share it, so a reload between them can't serve
+// a captured opening again; a layout that covers other bytes changes the
+// tag too.
+func streamFingerprint(tag *sfield, fields [][]byte) streamReplayKey {
+	h := sha256.New()
+	for _, in := range tag.over {
+		if in >= 0 {
+			h.Write(fields[in])
+		}
+	}
+	return streamReplayKey(h.Sum(nil)[:16])
 }
 
 // newServed returns the server's stream for conn, with the client's
