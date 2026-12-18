@@ -2925,7 +2925,11 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    append reserve once an append lands or buckets retire, and both only
    after the opening's append, so restoring a reserve never takes an
    append's room. One that can't be put back stays absent, tried again at
-   most every 5 seconds. A tag for an epoch below high-water - 1 is never served, and
+   most every 5 seconds. At the start and in `Close`, where no append can
+   run, a boot write that the boot reserve can't save, being gone or too
+   small, may take the append reserve's room too, or a volume left full
+   with only the append reserve would fail every restart; while serving,
+   a boot write never does. A tag for an epoch below high-water - 1 is never served, and
    while the clock reads below high-water - 1, nothing is. A clock set far
    ahead by mistake thus splices everything until real time catches up,
    which fails closed.

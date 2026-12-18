@@ -1877,3 +1877,84 @@ func TestStreamReplayFullVolume(t *testing.T) {
 		t.Fatal("a restart on the full volume didn't serve")
 	}
 }
+
+// TestStreamReplayFullVolumeRestart checks a restart, or a Close, on a
+// volume left full with only the append reserve: an epoch's rollover spent
+// the boot reserve, which had no room to come back, and an outside writer
+// took the rest. With no append to run then, the boot write takes the
+// append reserve's room, so the start succeeds and holds after a crash, or
+// serves after a clean Close.
+func TestStreamReplayFullVolumeRestart(t *testing.T) {
+	defer func(n int64, f func(string, int64) error) { streamReserveSize, streamSpace = n, f }(streamReserveSize, streamSpace)
+	streamReserveSize = 512
+	for _, end := range []string{"crash", "close"} {
+		dir := t.TempDir()
+		seedStateDir(t, dir, "b", "u", 1000, 100)
+		var capacity atomic.Int64
+		capacity.Store(1 << 40)
+		used := func() int64 {
+			ents, _ := os.ReadDir(dir)
+			var n int64
+			for _, e := range ents {
+				if fi, err := e.Info(); err == nil {
+					n += fi.Size()
+				}
+			}
+			return n
+		}
+		streamSpace = func(_ string, n int64) error {
+			if used()+n > capacity.Load() {
+				return errors.New("ENOSPC")
+			}
+			return nil
+		}
+		open := func(now int64) *streamReplay {
+			t.Helper()
+			r, err := openStreamReplay(dir, "b", nil, 1000, now, "u", nil)
+			if err != nil {
+				t.Fatalf("%s: start on a full volume: %v", end, err)
+			}
+			r.retry = 0
+			return r
+		}
+		k := func(i int) streamReplayKey { return streamReplayKey{byte(i)} }
+		r := open(100)
+		if !r.admit(k(1), 100, 100) {
+			t.Fatalf("%s: not served", end)
+		}
+		capacity.Store(used())
+		if !r.admit(k(2), 101, 101) {
+			t.Fatalf("%s: not served across the rollover", end)
+		}
+		if r.bootRes.held || !r.appendRes.held {
+			t.Fatalf("%s: boot reserve held %v, append reserve held %v", end, r.bootRes.held, r.appendRes.held)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "hog"), make([]byte, capacity.Load()-used()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if end == "crash" {
+			r.mu.Lock()
+			r.closeBuckets()
+			r.lock.Close()
+			r.lock, r.closed = nil, true
+			r.mu.Unlock()
+		} else {
+			r.close()
+			if b, _ := os.ReadFile(filepath.Join(dir, streamBootFile)); !strings.Contains(string(b), streamClean) {
+				t.Fatal("close: no clean shutdown recorded on the full volume")
+			}
+		}
+		r = open(101)
+		if end == "crash" {
+			if r.admit(k(3), 101, 101) {
+				t.Fatal("crash: served during the hold")
+			}
+			if !r.admit(k(4), 104, 104) {
+				t.Fatal("crash: not served past the hold")
+			}
+		} else if !r.admit(k(3), 101, 101) {
+			t.Fatal("close: not served after a clean Close")
+		}
+		r.close()
+	}
+}

@@ -231,7 +231,7 @@ func (r *streamReplay) open(bootErr error, now int64) error {
 	}
 	// The hold is durable before any bucket goes, so a start that dies
 	// here still holds the next time.
-	if err := r.writeBoot(); err != nil {
+	if err := r.writeBootIdle(); err != nil {
 		return err
 	}
 	// Untrusted, none is complete, and none matters once the hold ends,
@@ -392,6 +392,18 @@ func (r *streamReplay) loadBucket(e int64) bool {
 func (r *streamReplay) writeBoot() error {
 	err := r.writeBootFile()
 	if err == nil || !r.freeReserve(&r.bootRes) {
+		return err
+	}
+	return r.writeBootFile()
+}
+
+// writeBootIdle is writeBoot where no append can run, at the start and in
+// Close: when the boot reserve is gone or not enough, the append reserve
+// may give its room too, or a full volume would fail every restart. While
+// serving, only writeBoot runs, so an append's room stays its own.
+func (r *streamReplay) writeBootIdle() error {
+	err := r.writeBoot()
+	if err == nil || !r.freeReserve(&r.appendRes) {
 		return err
 	}
 	return r.writeBootFile()
@@ -707,7 +719,7 @@ func (r *streamReplay) close() {
 	defer r.mu.Unlock()
 	if r.dir != "" && !r.closed && !r.dirty && r.lock != nil {
 		r.state = streamClean
-		r.writeBoot() // a failure leaves running: the next start holds
+		r.writeBootIdle() // a failure leaves running: the next start holds
 	}
 	r.closeBuckets()
 	r.closed = true
