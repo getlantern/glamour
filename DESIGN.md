@@ -2912,15 +2912,20 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    Windows, which can't sync a directory). Until then the server splices,
    retrying the write at most every 5 seconds. On a full volume that rule
    alone would never let serving resume, since only retiring buckets makes
-   room and they wait on the boot file, so the server keeps a 64 KiB
-   reserve file in the state directory, made at start. When a boot write
-   fails, it deletes the reserve, syncs the directory and tries once more,
-   and an append that fails does the same, the bucket cut back to its
-   length first, before it poisons the epoch. Once a write lands, it
-   retires the expired buckets, and once an append lands, it puts the
-   reserve back, so the reserve never takes the room that append needed;
-   while that fails the reserve stays absent, tried again at most every
-   5 seconds. A tag for an epoch below high-water - 1 is never served, and
+   room and they wait on the boot file, so the server keeps two 64 KiB
+   reserve files in the state directory, made at start, one per kind of
+   write. When a boot write fails, it deletes the boot reserve, syncs the
+   directory and tries once more. When an append fails, it cuts the bucket
+   back to its length, deletes the append reserve and tries once more
+   before it poisons the epoch. Neither path ever deletes the other's
+   reserve, so an append never takes the boot write's room: appends that
+   fill a volume poison their epochs, but the poisons, and the high-water
+   epoch that retires the buckets, still land. The boot reserve goes back
+   once a boot write has landed and the expired buckets have retired, the
+   append reserve once an append lands or buckets retire, and both only
+   after the opening's append, so restoring a reserve never takes an
+   append's room. One that can't be put back stays absent, tried again at
+   most every 5 seconds. A tag for an epoch below high-water - 1 is never served, and
    while the clock reads below high-water - 1, nothing is. A clock set far
    ahead by mistake thus splices everything until real time catches up,
    which fails closed.

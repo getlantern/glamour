@@ -1655,7 +1655,7 @@ func TestStreamReplayDiskFull(t *testing.T) {
 	var clk streamClock
 	dir := t.TempDir()
 	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
-	reserve := filepath.Join(dir, streamReserveFile)
+	reserve := filepath.Join(dir, streamBootReserve)
 	if st, err := os.Stat(reserve); err != nil || st.Size() != streamReserveSize {
 		t.Fatalf("no reserve at start: %v", err)
 	}
@@ -1772,7 +1772,7 @@ func TestStreamReplayAppendUsesReserve(t *testing.T) {
 	var clk streamClock
 	dir := t.TempDir()
 	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
-	reserve := filepath.Join(dir, streamReserveFile)
+	reserve := filepath.Join(dir, streamAppendReserve)
 	full := func() bool { _, err := os.Stat(reserve); return err == nil }
 	var fails atomic.Int32
 	srv.replay.appendFault = func(f *os.File, rec []byte) error {
@@ -1799,5 +1799,81 @@ func TestStreamReplayAppendUsesReserve(t *testing.T) {
 	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
 	if !servedAt(t, p, srv, &clk, 90) {
 		t.Fatal("held after a run whose appends were retried: a torn record was left")
+	}
+}
+
+// TestStreamReplayFullVolume checks a volume filled by the server's own
+// buckets and an outside hog: appends spend the append reserve, then fail
+// and poison their epoch, but the poison's boot write still lands in the
+// boot reserve's room, which no append can take; the next epoch's boot
+// write retires the buckets, serving resumes, and a restart serves.
+func TestStreamReplayFullVolume(t *testing.T) {
+	defer func(n int64, f func(string, int64) error) { streamReserveSize, streamSpace = n, f }(streamReserveSize, streamSpace)
+	streamReserveSize = 512
+	dir := t.TempDir()
+	seedStateDir(t, dir, "b", "u", 1000, 100)
+	var capacity atomic.Int64
+	capacity.Store(1 << 40)
+	used := func() int64 {
+		ents, _ := os.ReadDir(dir)
+		var n int64
+		for _, e := range ents {
+			if fi, err := e.Info(); err == nil {
+				n += fi.Size()
+			}
+		}
+		return n
+	}
+	streamSpace = func(_ string, n int64) error {
+		if used()+n > capacity.Load() {
+			return errors.New("ENOSPC")
+		}
+		return nil
+	}
+	open := func(now int64) *streamReplay {
+		t.Helper()
+		r, err := openStreamReplay(dir, "b", nil, 1000, now, "u", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.retry = 0
+		return r
+	}
+	k := func(i int) streamReplayKey {
+		var x streamReplayKey
+		binary.BigEndian.PutUint32(x[:], uint32(i))
+		return x
+	}
+	r := open(100)
+	i := 0
+	for ; i < 10; i++ {
+		if !r.admit(k(i), 100, 100) {
+			t.Fatalf("opening %d not served", i)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hog"), make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	capacity.Store(used())
+	for ; !r.poisoned[100]; i++ {
+		if i > 1000 {
+			t.Fatal("appends never failed on the full volume")
+		}
+		r.admit(k(i), 100, 100)
+	}
+	if r.dirty {
+		t.Fatal("the poison wasn't recorded: an append took the boot write's room")
+	}
+	if !r.admit(k(i), 102, 102) {
+		t.Fatal("serving didn't resume on the full volume")
+	}
+	if _, err := os.Stat(r.bucketPath(100)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the poisoned bucket didn't retire: %v", err)
+	}
+	r.close()
+	r = open(102)
+	defer r.close()
+	if !r.admit(k(i+1), 102, 102) {
+		t.Fatal("a restart on the full volume didn't serve")
 	}
 }

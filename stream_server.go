@@ -61,8 +61,9 @@ type StreamServerConfig struct {
 	// caller should keep the cover up by handing each connection straight
 	// to the masquerade (Splice with a nil prefix) while it fixes the
 	// directory or retries NewStreamServer, and must not serve without one.
-	// The server keeps a small reserve file in StateDir, which it gives up
-	// to record its state when the volume fills.
+	// The server keeps two small reserve files in StateDir, one it gives
+	// up to record its state and one to record openings when the volume
+	// fills.
 	StateDir string
 	// BootID returns the host's boot ID; nil reads the system's. A
 	// failure counts as a reboot on every start.

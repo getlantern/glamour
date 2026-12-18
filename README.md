@@ -367,9 +367,10 @@ change of `replay_per_epoch` alone keeps the latest epoch the server has
 shown, and holds three past it. A `StateDir` that fails a test write
 holds the same way, but one the server can't record that hold in, as when
 read-only, fails `NewStreamServer`: hand connections straight to the
-masquerade until it is fixed. A small reserve file in `StateDir` lets the
-server record its state and appends on a full volume, so serving resumes
-there. Without a `StateDir` the latest epoch is lost on restart, so a
+masquerade until it is fixed. Two small reserve files in `StateDir`, one
+for the boot file and one for appends, neither spent by the other's
+writes, let the server record its state on a full volume, so serving
+resumes there. Without a `StateDir` the latest epoch is lost on restart, so a
 restart with the clock rolled back can serve an opening again once the
 hold ends: in production, always set a durable `StateDir`.
 `StreamServerConfig.Logf` says why a start holds. The

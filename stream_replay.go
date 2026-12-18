@@ -26,23 +26,38 @@ import (
 type streamReplayKey [16]byte
 
 const (
-	streamBootFile     = "boot"
-	streamLockFile     = "lock"
-	streamBucketPrefix = "replay-"
-	streamReserveFile  = "reserve"
-	streamBootMagic    = "glamour-stream-boot v5"
-	streamRunning      = "running"
-	streamClean        = "clean"
-	streamBucketMagic  = "glamour-stream-replay v5 "
-	// streamReserveSize is the reserve file's size: room for a few boot
-	// writes, at a block or more each, once the volume is full.
-	streamReserveSize = 64 << 10
+	streamBootFile      = "boot"
+	streamLockFile      = "lock"
+	streamBucketPrefix  = "replay-"
+	streamBootReserve   = "reserve-boot"
+	streamAppendReserve = "reserve-append"
+	streamBootMagic     = "glamour-stream-boot v5"
+	streamRunning       = "running"
+	streamClean         = "clean"
+	streamBucketMagic   = "glamour-stream-replay v5 "
 	// streamRecord is a bucket record: the key, then its CRC-32C, so a
 	// torn or misaligned record is caught rather than read as a key.
 	streamRecord = 16 + 4
 )
 
 var streamCRC = crc32.MakeTable(crc32.Castagnoli)
+
+// streamReserveSize is each reserve file's size: room for a few boot
+// writes, or a few bucket creations and appends, at a block or more each,
+// once the volume is full. Tests shrink it.
+var streamReserveSize int64 = 64 << 10
+
+// streamSpace, in tests, fails a write of n bytes to dir as a full volume
+// would.
+var streamSpace = func(dir string, n int64) error { return nil }
+
+// streamReserve is room on the volume held by a file for one kind of
+// write, so a full volume can't stop it.
+type streamReserve struct {
+	name string
+	held bool      // the file is in place
+	try  time.Time // the last failed attempt to put it back
+}
 
 // streamUnitsID names what the cache's epochs and entries mean: the
 // epoch's length, which numbers the epochs, and the tag's key, by an ID
@@ -116,14 +131,16 @@ type streamReplay struct {
 	// for one is served until it retires. They are kept in the boot file.
 	poisoned map[int64]bool
 
-	lastTry     time.Time // the last write of the boot file that failed
-	retry       time.Duration
-	reserved    bool      // the reserve file is in place
-	reserveTry  time.Time // the last failed attempt to put it back
-	clock       func() time.Time
-	bootFault   func() error                        // tests: fails writeBoot
-	appendFault func(f *os.File, rec []byte) error  // tests: writes rec, or fails partway
-	headFault   func(f *os.File, head []byte) error // tests: writes a new bucket's header, or fails partway
+	lastTry time.Time // the last write of the boot file that failed
+	retry   time.Duration
+	// Two reserves, so neither kind of write can take the other's room:
+	// bootRes is spent only by a failed boot write, appendRes only by a
+	// failed append.
+	bootRes, appendRes streamReserve
+	clock              func() time.Time
+	bootFault          func() error                        // tests: fails writeBoot
+	appendFault        func(f *os.File, rec []byte) error  // tests: writes rec, or fails partway
+	headFault          func(f *os.File, head []byte) error // tests: writes a new bucket's header, or fails partway
 }
 
 type streamBucket struct {
@@ -154,8 +171,11 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64, 
 		return nil, err
 	}
 	r.lock = lock
-	if err := r.makeReserve(); err != nil {
-		r.logf("glamour: stream state directory %s has no room for its reserve: %v", r.dir, err)
+	r.bootRes.name, r.appendRes.name = streamBootReserve, streamAppendReserve
+	for _, res := range []*streamReserve{&r.bootRes, &r.appendRes} {
+		if err := r.makeReserve(res); err != nil {
+			r.logf("glamour: stream state directory %s has no room for its reserve %s: %v", r.dir, res.name, err)
+		}
 	}
 	if err := r.open(bootErr, now); err != nil {
 		r.dirty = true // not a clean run: close mustn't say it was
@@ -367,23 +387,23 @@ func (r *streamReplay) loadBucket(e int64) bool {
 // writeBoot records this boot's ID, the hold and the high-water epoch,
 // durably, so a later start can tell a process restart from a reboot, and
 // a clock that stepped back from one that didn't. When the write fails, as
-// on a full volume, it frees the reserve and tries once more: until the
-// boot file lands no bucket retires, so nothing else would free room.
+// on a full volume, it frees the boot reserve and tries once more: until
+// the boot file lands no bucket retires, so nothing else would free room.
 func (r *streamReplay) writeBoot() error {
 	err := r.writeBootFile()
-	if err == nil || !r.freeReserve() {
+	if err == nil || !r.freeReserve(&r.bootRes) {
 		return err
 	}
 	return r.writeBootFile()
 }
 
-// freeReserve deletes the reserve file, reporting whether it freed it.
-func (r *streamReplay) freeReserve() bool {
-	if !r.reserved {
+// freeReserve deletes res's file, reporting whether it freed it.
+func (r *streamReplay) freeReserve(res *streamReserve) bool {
+	if !res.held {
 		return false
 	}
-	r.reserved = false
-	if err := os.Remove(filepath.Join(r.dir, streamReserveFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	res.held = false
+	if err := os.Remove(filepath.Join(r.dir, res.name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
 	streamSyncDir(r.dir) // commits the removal, so its room can be had; a failure shows in the write after
@@ -392,24 +412,26 @@ func (r *streamReplay) freeReserve() bool {
 
 // restoreReserve puts a spent reserve back, at most once per retry
 // interval while that fails, leaving it absent meanwhile.
-func (r *streamReplay) restoreReserve() {
-	if r.reserved || r.dirty || (!r.reserveTry.IsZero() && r.clock().Sub(r.reserveTry) < r.retry) {
+func (r *streamReplay) restoreReserve(res *streamReserve) {
+	if res.held || (!res.try.IsZero() && r.clock().Sub(res.try) < r.retry) {
 		return
 	}
-	if r.makeReserve() == nil {
-		r.reserveTry = time.Time{}
+	if r.makeReserve(res) == nil {
+		res.try = time.Time{}
 	} else {
-		r.reserveTry = r.clock()
+		res.try = r.clock()
 	}
 }
 
-// makeReserve puts the reserve file in place: room on the volume kept for
-// the boot file. One a past run left whole is kept.
-func (r *streamReplay) makeReserve() error {
-	path := filepath.Join(r.dir, streamReserveFile)
+// makeReserve puts res's file in place. One a past run left whole is kept.
+func (r *streamReplay) makeReserve(res *streamReserve) error {
+	path := filepath.Join(r.dir, res.name)
 	if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() == streamReserveSize {
-		r.reserved = true
+		res.held = true
 		return nil
+	}
+	if err := streamSpace(r.dir, streamReserveSize); err != nil {
+		return err
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -420,7 +442,7 @@ func (r *streamReplay) makeReserve() error {
 		os.Remove(path)
 		return err
 	}
-	r.reserved = true
+	res.held = true
 	return nil
 }
 
@@ -436,6 +458,9 @@ func (r *streamReplay) writeBootFile() error {
 	}
 	slices.Sort(poisoned)
 	body := fmt.Sprintf("%s\n%s\n%d\n%d\n%s\n%s\n%d\n%s\n", streamBootMagic, r.boot, r.hold, r.high, strings.Join(poisoned, ","), r.id, r.max, r.state)
+	if err := streamSpace(r.dir, int64(len(body))); err != nil {
+		return fmt.Errorf("glamour: stream replay: %w", err)
+	}
 	tmp := filepath.Join(r.dir, streamBootFile+".tmp")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -500,6 +525,10 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		r.high, r.dirty = now, r.dir != ""
 	}
 	r.flushBoot()
+	retired, appended := false, false
+	// Reserves go back only after this opening's append, so restoring one
+	// never takes the room that append needs.
+	defer func() { r.restoreReserves(retired, appended) }()
 	// Buckets go only once the boot file holds the high-water epoch that
 	// retires them: a restart would otherwise trust the older one, and the
 	// missing buckets with it.
@@ -509,6 +538,7 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 				b.f.Close()
 			}
 			delete(r.buckets, e)
+			retired = true
 			if r.dir != "" {
 				os.Remove(r.bucketPath(e))
 			}
@@ -517,6 +547,7 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 	for e := range r.poisoned {
 		if e < r.high-1 && !r.dirty {
 			delete(r.poisoned, e)
+			retired = true
 			os.Remove(r.bucketPath(e))
 			os.Remove(r.bucketPath(e) + ".tmp")
 		}
@@ -537,9 +568,10 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		return !r.dirty && now >= r.hold && now >= r.high-1
 	}
 	clean, err := r.appendLocked(b, tagEpoch, k)
-	if err != nil && clean && r.freeReserve() {
-		// The volume may be full: try once more in the reserve's room,
-		// rather than poison an epoch, maybe every epoch.
+	if err != nil && clean && r.freeReserve(&r.appendRes) {
+		// The volume may be full: try once more in the append reserve's
+		// room, never the boot reserve's, rather than poison an epoch,
+		// maybe every epoch.
 		_, err = r.appendLocked(b, tagEpoch, k)
 	}
 	if err != nil {
@@ -557,9 +589,23 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		r.flushBoot()
 		return false
 	}
-	// Only now, with this opening recorded, may the reserve take room back.
-	r.restoreReserve()
+	appended = true
 	return !r.dirty && now >= r.hold && now >= r.high-1
+}
+
+// restoreReserves puts spent reserves back after an admit: the boot
+// reserve once the boot file is current and the expired buckets have
+// gone, the append reserve after an append lands or buckets retire.
+func (r *streamReplay) restoreReserves(retired, appended bool) {
+	if r.dir == "" {
+		return
+	}
+	if !r.dirty {
+		r.restoreReserve(&r.bootRes)
+	}
+	if appended || retired {
+		r.restoreReserve(&r.appendRes)
+	}
 }
 
 // flushBoot writes the boot file when it is behind, at most once per
@@ -591,6 +637,9 @@ func (r *streamReplay) appendLocked(b *streamBucket, e int64, k streamReplayKey)
 		b.f, b.size = f, st.Size()
 	}
 	rec := streamRecordOf(k)
+	if err := streamSpace(r.dir, streamRecord); err != nil {
+		return true, err
+	}
 	if r.appendFault != nil {
 		err = r.appendFault(b.f, rec[:])
 	} else {
@@ -614,12 +663,15 @@ func (r *streamReplay) openBucket(e int64) (*os.File, error) {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return f, err
 	}
+	head := []byte(r.bucketHead())
+	if err := streamSpace(r.dir, int64(len(head))); err != nil {
+		return nil, err
+	}
 	tmp := path + ".tmp"
 	t, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	head := []byte(r.bucketHead())
 	if r.headFault != nil {
 		err = r.headFault(t, head)
 	} else {
