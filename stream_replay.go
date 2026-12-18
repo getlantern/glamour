@@ -127,6 +127,11 @@ func openStreamReplay(dir, boot string, bootErr error, perEpoch int, now int64) 
 
 func (r *streamReplay) open(bootErr error, now int64) error {
 	trusted, hold, high, poisoned := r.load(bootErr, now)
+	// A directory that can't be written can't record what this run
+	// serves, nor, on a failure, that it couldn't.
+	if trusted && streamProbeDir(r.dir) != nil {
+		trusted = false
+	}
 	r.high = max(high, now)
 	if trusted {
 		r.hold = min(hold, r.high+3)
@@ -289,6 +294,21 @@ func (r *streamReplay) writeBoot() error {
 	return nil
 }
 
+// probeDir checks dir takes a write: it creates, writes, syncs and
+// removes a file.
+var streamProbeDir = probeDir
+
+func probeDir(dir string) error {
+	path := filepath.Join(dir, "probe.tmp")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString("glamour")
+	err = errors.Join(err, f.Sync(), f.Close())
+	return errors.Join(err, os.Remove(path))
+}
+
 // syncDir makes a rename in dir durable, so the old boot file, with an
 // older high-water epoch, can't come back after a reboot. Windows can't
 // fsync a directory, and NTFS journals the rename, so there it is skipped.
@@ -361,6 +381,12 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		r.poisoned[tagEpoch] = true
 		r.dirty, r.lastTry = true, time.Time{}
 		r.flushBoot()
+		if r.dirty {
+			// The poison isn't durable, and the bucket may be intact but
+			// for this opening: without a boot file, the next start holds.
+			os.Remove(filepath.Join(r.dir, streamBootFile))
+			streamSyncDir(r.dir) // best effort: the removal is what matters
+		}
 		return false
 	}
 	return !r.dirty && now >= r.hold && now >= r.high-1

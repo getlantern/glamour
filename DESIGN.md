@@ -2839,7 +2839,10 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    since the file may lack an opening or hold a torn record. The poisoned
    epochs are kept in the boot file, written and synced like the
    high-water epoch, so a restart keeps them, and their buckets aren't
-   read at load.
+   read at load. When that write fails too, the server removes the boot
+   file, so the next start holds until E + 3. And a start first probes
+   that the directory takes a write (create, write, sync, remove); one
+   that fails, as on a read-only filesystem, is untrusted and holds.
 
    Buckets go by a high-water epoch, the latest the clock has shown, kept
    in the boot file as it moves, not by the clock: a clock that steps

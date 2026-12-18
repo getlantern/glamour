@@ -1233,3 +1233,54 @@ func TestSpliceRelayReset(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamReplayPoisonUnrecorded checks an append that fails before
+// writing a byte, with a boot write that fails too, still leaves the next
+// start held, so the spliced opening isn't served when replayed.
+func TestStreamReplayPoisonUnrecorded(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 81) {
+		t.Fatal("not served")
+	}
+	srv.replay.appendFault = func(*os.File, []byte) error { return errors.New("ENOSPC") }
+	srv.replay.bootFault = func() error { return errors.New("ENOSPC") }
+	x := clientOpening(t, p, clk.env(82))
+	if servedOpening(t, srv, x) {
+		t.Fatal("served though its append failed")
+	}
+	srv.Close()
+	// Not newTestServer, which would write a boot file where there is none.
+	srv, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	if servedOpening(t, srv, x) {
+		t.Fatal("spliced opening served after a restart with its poison unrecorded")
+	}
+}
+
+// TestStreamReplayProbe checks a state directory that fails the write
+// probe at start is untrusted, and holds.
+func TestStreamReplayProbe(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)}).Close()
+	defer func(f func(string) error) { streamProbeDir = f }(streamProbeDir)
+	streamProbeDir = func(string) error { return errors.New("EROFS") }
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if servedAt(t, p, srv, &clk, 90) {
+		t.Fatal("served from a directory that failed the write probe")
+	}
+	streamProbeDir = probeDir
+	if err := probeDir(dir); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "probe.tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe left its file: %v", err)
+	}
+}
