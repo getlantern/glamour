@@ -357,7 +357,11 @@ on a first start or a wiped `StateDir`, or with no `StateDir`, no boot ID,
 or a file it can't read, the server splices every opening until three
 epochs past its start, when no tag it might have accepted before can still
 check out. So `StateDir` must be durable, on a volume that outlives the
-container, and a new server's first start holds about three epochs. The
+container, and a new server's first start holds about three epochs. So
+does a restart after a crash or kill, or after a run whose state writes
+failed, since only `Close` records a clean shutdown, and a start after a
+change of `classify.epoch_s` or of the key, which renumbers the epochs.
+`StreamServerConfig.Logf` says why a start holds. The
 server also splices while its clock reads more than an epoch behind the
 latest it has shown, which it keeps in `StateDir` too. It locks
 `StateDir`, so a second server on it fails to start: one `StreamServer`

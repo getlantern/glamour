@@ -44,14 +44,18 @@ type StreamServerConfig struct {
 	// It must be durable: on a volume that outlives the process and the
 	// container. The server locks it, and NewStreamServer fails while
 	// another holds it. A start with no state the server can trust (the
-	// first start, a wiped or unreadable directory, or a reboot) serves
-	// nothing for up to three epochs, since an opening served before it
-	// could otherwise be replayed; so does every start with StateDir
-	// empty, which keeps the cache in memory.
+	// first start, a wiped or unreadable directory, a reboot, a crash or
+	// kill of the last run, which Close didn't end cleanly, or a change of
+	// classify.epoch_s or of the key) serves nothing for up to three
+	// epochs, since an opening served before it could otherwise be
+	// replayed; so does every start with StateDir empty, which keeps the
+	// cache in memory.
 	StateDir string
 	// BootID returns the host's boot ID; nil reads the system's. A
 	// failure counts as a reboot on every start.
 	BootID func() (string, error)
+	// Logf, if set, says why a start holds.
+	Logf func(format string, args ...any)
 }
 
 // StreamServer is the server side of a spec's stream section (§18.6):
@@ -106,7 +110,7 @@ func (p *Program) NewStreamServer(cfg StreamServerConfig) (*StreamServer, error)
 		bootID = streamBootID
 	}
 	boot, bootErr := bootID()
-	if s.replay, err = openStreamReplay(cfg.StateDir, boot, bootErr, c.classify.ReplayPerEpoch, s.epoch()); err != nil {
+	if s.replay, err = openStreamReplay(cfg.StateDir, boot, bootErr, c.classify.ReplayPerEpoch, s.epoch(), streamStateID(c.epochS, tagKey), cfg.Logf); err != nil {
 		return nil, err
 	}
 	return s, nil

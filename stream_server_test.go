@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -73,7 +74,7 @@ func newTestServer(t *testing.T, p *Program, o serverOpts) *StreamServer {
 	if o.dir != "" {
 		// A directory a past run left, so the server needn't hold.
 		if _, err := os.Stat(filepath.Join(o.dir, streamBootFile)); errors.Is(err, os.ErrNotExist) {
-			seedStateDir(t, o.dir, o.boot, (o.env.WallStart+o.env.Clock())/1e9/600)
+			seedStateDir(t, o.dir, o.boot, testStateID(t, p, o.env.Key), (o.env.WallStart+o.env.Clock())/1e9/p.stream.epochS)
 		}
 	}
 	srv, err := p.NewStreamServer(StreamServerConfig{Env: o.env, Masquerade: o.masq, StateDir: o.dir, BootID: func() (string, error) { return o.boot, nil }})
@@ -84,11 +85,25 @@ func newTestServer(t *testing.T, p *Program, o serverOpts) *StreamServer {
 	return srv
 }
 
+// testStateID is the streamStateID a server of p under key keeps.
+func testStateID(t *testing.T, p *Program, key []byte) string {
+	t.Helper()
+	k, err := p.deriveKeys(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := streamTagKey(k.master, p.stream.info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return streamStateID(p.stream.epochS, tk)
+}
+
 // seedStateDir writes the boot file a past run of boot would have left at
 // epoch high, with no hold.
-func seedStateDir(t *testing.T, dir, boot string, high int64) {
+func seedStateDir(t *testing.T, dir, boot, id string, high int64) {
 	t.Helper()
-	body := fmt.Sprintf("%s\n%s\n0\n%d\n\n", streamBootMagic, boot, high)
+	body := fmt.Sprintf("%s\n%s\n0\n%d\n\n%s\n%s\n", streamBootMagic, boot, high, id, streamClean)
 	if err := os.WriteFile(filepath.Join(dir, streamBootFile), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -383,8 +398,8 @@ func openingKey(b []byte) streamReplayKey {
 // closed.
 func TestStreamReplayBuckets(t *testing.T) {
 	dir := t.TempDir()
-	seedStateDir(t, dir, "b", 100)
-	r, err := openStreamReplay(dir, "b", nil, 2, 100)
+	seedStateDir(t, dir, "b", "id", 100)
+	r, err := openStreamReplay(dir, "b", nil, 2, 100, "id", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1282,5 +1297,145 @@ func TestStreamReplayProbe(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "probe.tmp")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("probe left its file: %v", err)
+	}
+}
+
+// TestStreamReplayEpochChange checks state written under another epoch_s,
+// or another key, is untrusted: the server holds three epochs in the new
+// units, then serves, both ways.
+func TestStreamReplayEpochChange(t *testing.T) {
+	p600 := streamProg(t, nil)
+	p3600 := streamProg(t, func(s *Spec) { s.Stream.Classify.EpochS = 3600 })
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p600, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p600, srv, &clk, 81) {
+		t.Fatal("not served")
+	}
+	srv.Close()
+	var logged []string
+	start := func(p *Program, env Env) *StreamServer {
+		t.Helper()
+		srv, err := p.NewStreamServer(StreamServerConfig{Env: env, Masquerade: &spliceRec{}, StateDir: dir,
+			BootID: func() (string, error) { return "boot-a", nil },
+			Logf:   func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	for i, step := range []struct {
+		p      *Program
+		epochS int64
+	}{{p3600, 3600}, {p600, 600}} {
+		logged = nil
+		srv := start(step.p, clk.env(80))
+		if servedAt(t, step.p, srv, &clk, byte(90+i)) {
+			t.Fatalf("epoch_s now %d: served at once", step.epochS)
+		}
+		if len(logged) != 1 || !strings.Contains(logged[0], "another epoch_s or key") {
+			t.Fatalf("epoch_s now %d: logged %q", step.epochS, logged)
+		}
+		clk.off.Add(3 * step.epochS * 1e9)
+		if !servedAt(t, step.p, srv, &clk, byte(95+i)) {
+			t.Fatalf("epoch_s now %d: not served three of its epochs on", step.epochS)
+		}
+		srv.Close()
+	}
+	// Another key.
+	env := clk.env(80)
+	env.Key = bytes.Repeat([]byte{9}, 32)
+	srv = start(p600, env)
+	defer srv.Close()
+	ce := clk.env(99)
+	ce.Key = env.Key
+	if probe(t, srv, clientOpening(t, p600, ce), false).c != nil {
+		t.Fatal("served at once under another key")
+	}
+}
+
+// TestStreamReplayUncleanRun checks a run whose state writes all failed,
+// so Close couldn't record a clean shutdown, leaves the next start held,
+// and that a clean Close doesn't.
+func TestStreamReplayUncleanRun(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 81) {
+		t.Fatal("not served")
+	}
+	srv.Close()
+	// A clean Close: the restart serves at once.
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("held after a clean Close")
+	}
+	// Now every write fails: the directory went read-only.
+	fail := func() error { return errors.New("EROFS") }
+	srv.replay.appendFault = func(*os.File, []byte) error { return fail() }
+	srv.replay.bootFault = fail
+	srv.replay.removeBoot = fail
+	x := clientOpening(t, p, clk.env(83))
+	if servedOpening(t, srv, x) {
+		t.Fatal("served though its append failed")
+	}
+	srv.Close()
+	srv2, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Close()
+	if servedOpening(t, srv2, x) {
+		t.Fatal("replay served after an unclean run")
+	}
+}
+
+// TestStreamReplayKilled checks a run that never reached Close, as after a
+// crash or kill, leaves the next start held.
+func TestStreamReplayKilled(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if !servedAt(t, p, srv, &clk, 81) {
+		t.Fatal("not served")
+	}
+	// Killed: the lock goes with the process, but nothing else runs.
+	srv.replay.mu.Lock()
+	srv.replay.closeBuckets()
+	srv.replay.lock.Close()
+	srv.replay.lock, srv.replay.closed = nil, true
+	srv.replay.mu.Unlock()
+	srv = newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	if servedAt(t, p, srv, &clk, 82) {
+		t.Fatal("served after a run that was killed")
+	}
+}
+
+// TestStreamReplayCloseAfterFailures checks Close records no clean
+// shutdown once a state write failed in the run, though the directory
+// takes writes again by then.
+func TestStreamReplayCloseAfterFailures(t *testing.T) {
+	p := streamProg(t, nil)
+	var clk streamClock
+	dir := t.TempDir()
+	srv := newTestServer(t, p, serverOpts{dir: dir, env: clk.env(80)})
+	fail := func() error { return errors.New("EIO") }
+	srv.replay.bootFault = fail
+	srv.replay.removeBoot = fail
+	clk.epochs(1)
+	if servedAt(t, p, srv, &clk, 81) {
+		t.Fatal("served with the boot file behind")
+	}
+	srv.replay.bootFault = nil
+	srv.Close()
+	srv2, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Close()
+	if servedAt(t, p, srv2, &clk, 82) {
+		t.Fatal("served after a run with a failed state write")
 	}
 }

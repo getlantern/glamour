@@ -2844,6 +2844,20 @@ returns the served stream, or splices and returns `ErrStreamSpliced`:
    that the directory takes a write (create, write, sync, remove); one
    that fails, as on a read-only filesystem, is untrusted and holds.
 
+   The boot file also records an ID of what numbers the epochs and keys
+   the tags: a hash of `classify.epoch_s` and an HMAC under the tag key,
+   never the key. State written under another ID, after a change of
+   `epoch_s` or of the key, means nothing in the new epochs, so the start
+   holds until E + 3 in the new units, rewriting the boot file before it
+   drops the old buckets, and says so through the server's `Logf`. And it
+   records the run's state: `running`, synced at the start before anything
+   is served, and `clean`, written by `Close` only when every state write
+   of the run landed. A start that finds `running` holds until E + 3, as
+   after a reboot: that covers a crash, a kill, and a directory that went
+   read-only, which can leave the buckets short of a spliced opening with
+   no way to record it. So a restart after a crash or kill holds about
+   three epochs, and a graceful one doesn't.
+
    Buckets go by a high-water epoch, the latest the clock has shown, kept
    in the boot file as it moves, not by the clock: a clock that steps
    ahead, then back, would otherwise have dropped buckets whose tags check
