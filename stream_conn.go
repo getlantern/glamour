@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,8 +127,8 @@ func putStreamLen(b []byte, n int, le bool) {
 }
 
 // streamConn is a stream framed by a spec's stream section, as the client
-// or, for tests and the server to come, the server. It runs the handshake
-// on the first Read or Write.
+// or, once a StreamServer has classified the opening, the server. It runs
+// the handshake on the first Read or Write.
 type streamConn struct {
 	net.Conn
 	c      *streamCfg
@@ -137,6 +138,10 @@ type streamConn struct {
 	master []byte
 	tagKey []byte
 	unix   func() int64 // Unix nanoseconds
+
+	// classified: a StreamServer checked the client's tag, under the epoch
+	// it saw, before handing the opening over, so it isn't checked again.
+	classified bool
 
 	hsDone      atomic.Bool
 	hsMu        sync.Mutex // one handshake at a time; a Read or Write waits on it, not on rmu or wmu
@@ -176,7 +181,7 @@ func (p *Program) newStreamConn(c net.Conn, env Env, me int) (*streamConn, error
 		return nil, fmt.Errorf("glamour: seeding the stream: %w", err)
 	}
 	cfg := p.stream
-	tagKey, err := streamTagKey(k.master, cfg.info)
+	tagKey, err := streamTagKey(k.master, cfg.info, cfg.epochS)
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +248,11 @@ func (s *streamConn) handshake() error {
 	s.hsDone.Store(true)
 	return nil
 }
+
+// Handshake runs the handshake if it hasn't run yet, as the first Read or
+// Write would. As with crypto/tls, the caller bounds it with the
+// connection's deadlines.
+func (s *streamConn) Handshake() error { return s.handshake() }
 
 // streamHandshakeError is a failed handshake's error. It wraps both
 // ErrStreamHandshake and the cause, and is a net.Error that reports a
@@ -447,7 +457,7 @@ func (s *streamConn) recvTo(idx int) error {
 				return err
 			}
 			s.peer[i] = bytes.Clone(b)
-			if f.kind == sfTag && !s.tagValid(f, s.peer, s.peer[i]) {
+			if f.kind == sfTag && !s.classified && !s.tagValid(f, s.peer, s.peer[i]) {
 				return errStreamTag
 			}
 			if i == 0 {
@@ -530,7 +540,11 @@ func (s *streamConn) epoch() int64 {
 // tag computes a tag over fields and epoch: HMAC-SHA256 under a key
 // derived from the spec's, truncated to the tag's width.
 func (s *streamConn) tag(f *sfield, fields [][]byte, epoch int64) []byte {
-	m := hmac.New(sha256.New, s.tagKey)
+	return streamTag(s.tagKey, f, fields, epoch)
+}
+
+func streamTag(key []byte, f *sfield, fields [][]byte, epoch int64) []byte {
+	m := hmac.New(sha256.New, key)
 	for _, in := range f.over {
 		if in < 0 {
 			var e [8]byte
@@ -792,9 +806,13 @@ func (s halfCloseFramed) CloseWrite() error {
 // streamTagLabel is the HKDF info of the stream tag's key. Its prefix keeps
 // it apart from every other key glamour derives from the master key, which
 // all use fixed "glamour/..." labels: with info "glamour", a bare info+"/tag"
-// would be "glamour/tag", the SipHash tag key's label.
-func streamTagLabel(info string) string { return "glamour/stream/" + info + "/tag" }
+// would be "glamour/tag", the SipHash tag key's label. Its suffix, the
+// epoch's length in seconds, binds the tag to it: the tag authenticates
+// only the epoch's number, which under another epoch_s names another time.
+func streamTagLabel(info string, epochS int64) string {
+	return "glamour/stream/" + info + "/tag/" + strconv.FormatInt(epochS, 10)
+}
 
-func streamTagKey(master []byte, info string) ([]byte, error) {
-	return hkdf.Key(sha256.New, master, nil, streamTagLabel(info), 32)
+func streamTagKey(master []byte, info string, epochS int64) ([]byte, error) {
+	return hkdf.Key(sha256.New, master, nil, streamTagLabel(info, epochS), 32)
 }

@@ -2643,7 +2643,11 @@ info, `info` followed by `/client/length`, `/client/aead`,
 the one Extract. The tag's HMAC key is separate and doesn't depend on the
 connection, since the tag must check out before the peer's opening is read:
 HKDF-SHA256 with the spec's master key as input keying material, no salt,
-and `glamour/stream/`, then `info`, then `/tag` as its info, 32 bytes. The
+and `glamour/stream/`, then `info`, then `/tag/`, then `classify.epoch_s`
+in decimal as its info, 32 bytes. The tag authenticates only the epoch's
+number, and epoch N under another `epoch_s` is another time: without
+`epoch_s` in the key, an opening served in epoch N at 600 s would check
+out again in epoch N at 601 s, after a reload had cleared its bucket. The
 `glamour/stream/` prefix keeps it apart from the keys glamour derives from
 the same master key under fixed labels (`glamour/tag`, `glamour/decoy-tag`,
 `glamour/iv-pad`): without it, `info` of `glamour` would give the SipHash
@@ -2774,7 +2778,10 @@ accept injected TCP connections, as vless, trojan and Shadowsocks do
 pattern). sing-box marks the inbound `detour` deprecated in favour of rule
 actions (`adapter/inbound.go`), though it works in the pinned version, so
 G5b may inject into the proxy inbound directly instead. In glamour, it is
-`prog.WrapStreamServer(conn, env, masq)`:
+`prog.NewStreamServer(cfg)`, made once per server and shared by all of
+its listeners, since the replay cache spans connections and listeners
+(below), and `srv.Accept(conn)` per connection, which
+returns the served stream, or splices and returns `ErrStreamSpliced`:
 
 1. **Read the opening** up to the tag (64 + t bytes), under two deadlines:
    `accept_ms` (a few hundred milliseconds) from the accept, and
@@ -2786,7 +2793,7 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
    connect, so both deadlines can be short.
 2. **Classify**:
    - **Serve** when the tag checks out for the current epoch or the one
-     before or after, and the 64 opening bytes aren't in the replay cache.
+     before or after, and the bytes it covers aren't in the replay cache.
      The cache is a bucket per epoch, keyed by the epoch the tag checked out
      under, not the epoch it arrived in, and each bucket is dropped whole
      once its epoch can no longer be accepted, so an opening is remembered
@@ -2813,12 +2820,152 @@ G5b may inject into the proxy inbound directly instead. In glamour, it is
 
    A connection is classified once and never switches, as §5.1's flows
    aren't.
+
+   G5b1 settles what this leaves open. A bucket entry, the opening's
+   replay fingerprint, is the first 16 bytes of SHA-256 over exactly the
+   bytes the tag authenticates, less the epoch: the fields its `over`
+   names, in order. Layouts that cover the same bytes share it, as
+   r_c[64] and r_c[32] with pad[32] do, so a reload between them can't
+   serve a captured opening again, and a layout that covers other bytes
+   changes the tag anyway. A bucket is a file per epoch,
+   named for the units ID (below) and the epoch, its first line the units
+   ID, the capacity and the boot ID. A new bucket appears whole or not at
+   all: its first line goes into a temporary file, which is synced, renamed
+   into place, and the directory synced. Every opening whose tag checks out is
+   recorded when its bucket has room, during the hold too, so one spliced
+   then can't be served when replayed after it. A separate boot file holds
+   the boot ID of the run that wrote the buckets, the epoch serving resumes
+   at, so a process restart during the hold keeps it, and a high-water
+   epoch, below. It is written and synced before any bucket is removed, so
+   a start that dies between the two still holds. A state directory with
+   no boot file holds as a reboot does: it may be a first start, or a
+   wiped one whose openings from the last epochs could otherwise be
+   replayed. So the directory must be durable, and a new server's first
+   start holds until E + 3. With no state directory, or no boot ID on the
+   platform, every start holds so. With no state directory, the high-water
+   epoch (below) is lost on a restart too, so a restart with the clock
+   rolled back can serve an opening served before it, once the hold ends:
+   that is inherent without a disk, so production always sets a durable
+   state directory.
+
+   A bucket record is the 16-byte entry and its CRC-32C, so a torn or
+   misaligned record fails the load, which then holds as for any bucket it
+   can't read. A failed append, whole or partway, poisons its epoch: the
+   connection is spliced, the bucket isn't written again, and no opening
+   whose tag checked out under that epoch is served until it retires,
+   since the file may lack an opening or hold a torn record. The poisoned
+   epochs are kept in the boot file, written and synced like the
+   high-water epoch, so a restart keeps them, and their buckets aren't
+   read at load. When that write fails too, the boot file still says the
+   run is `running` (below), so the next start holds, from the high-water
+   epoch it keeps. And a start first probes
+   that the directory takes a write (create, write, sync, remove). One
+   that fails is untrusted, but that alone is a serving hold, not a
+   startup error: if the start can still write and sync the boot file
+   recording the hold, `NewStreamServer` returns a server that splices
+   until it ends. If that write fails too, as in a read-only directory,
+   `NewStreamServer` returns an error and no server, since it can't make
+   the hold survive a restart. The caller then has no `Accept`: it keeps
+   the cover up by handing each connection straight to the masquerade
+   (`Splice` with no prefix) while it repairs the directory or retries
+   `NewStreamServer`, and serves nothing meanwhile.
+
+   The boot file also records what its epochs and entries mean, in two
+   parts. The units ID, a hash of `classify.epoch_s` and an HMAC under
+   the tag key, never the key, numbers the epochs and keys the tags:
+   state under another units ID means nothing in the new epochs, so the
+   start drops all of it and holds until E + 3 in the new units, rewriting
+   the boot file before it drops the old buckets, and says so through the
+   server's `Logf`. The capacity, `classify.replay_per_epoch`, decides
+   only what a bucket holds: a bigger one would give a full bucket room
+   for an opening it spliced. A start that finds only the capacity changed
+   keeps the stored high-water epoch and poisons, since the epochs still
+   mean what they did, treats the buckets' contents as untrusted, and
+   holds until three past the latest of the high-water epoch and the
+   buckets' epochs. Otherwise a clock rolled back across a capacity change
+   would lose the high-water epoch and serve again an opening served
+   before the rollback. And it
+   records the run's state: `running`, synced at the start before anything
+   is served, and `clean`, written by `Close` only when every state write
+   of the run landed. A start that finds `running` holds until E + 3, as
+   after a reboot: that covers a crash, a kill, and a directory that went
+   read-only, which can leave the buckets short of a spliced opening with
+   no way to record it. So a restart after a crash or kill holds about
+   three epochs, and a graceful one doesn't.
+
+   Buckets go by a high-water epoch, the latest the clock has shown, kept
+   in the boot file as it moves, not by the clock: a clock that steps
+   ahead, then back, would otherwise have dropped buckets whose tags check
+   out again. The boot file can lag the run, if writing it failed while
+   appends didn't, or be lost, so an untrusted start holds from the latest
+   epoch the stored high-water epoch, a surviving bucket or a poison
+   names, before it removes anything. A bucket's name carries its units
+   ID, so its epoch reads right with no header and no boot file, and a
+   temporary file a failed creation left counts too: its name records the
+   epoch the run reached, though the poison may not have been written.
+   The scan checks every bucket's own units ID, even when the boot file's
+   matches: a boot file vouches only
+   for its own epochs, and a start that changed `epoch_s` and died before
+   removing the old buckets leaves buckets in the old units beside a boot
+   file in the new. A bucket under another units ID or none counts for
+   nothing, since read in the new units its epoch could hold the server
+   for centuries (epoch 3,000,000 at 600 s read at 3,600 s), and is
+   removed with the rest. A file under the bucket prefix whose name
+   doesn't parse, or a directory that can't be listed, fails the start:
+   the epoch either may record can't be trusted, nor ignored. A bucket goes only once the boot file holding the epoch that
+   retires it is durable, the directory synced after the rename (except on
+   Windows, which can't sync a directory). Until then the server splices,
+   retrying the write at most every 5 seconds. On a full volume that rule
+   alone would never let serving resume, since only retiring buckets makes
+   room and they wait on the boot file, so the server keeps two 64 KiB
+   reserve files in the state directory, made at start, one per kind of
+   write. When a boot write fails, it deletes the boot reserve, syncs the
+   directory and tries once more. When an append fails, it cuts the bucket
+   back to its length, deletes the append reserve and tries once more
+   before it poisons the epoch. Neither path ever deletes the other's
+   reserve, so an append never takes the boot write's room: appends that
+   fill a volume poison their epochs, but the poisons, and the high-water
+   epoch that retires the buckets, still land. A boot write replaces the
+   boot file by rename, freeing the old copy, so it costs next to
+   nothing: the boot reserve it spent goes back at once, in the same
+   critical section, before any append, not only once buckets retire, or
+   a rollover on a full volume would let appends take its room until no
+   boot write could land again. While it can't come back, as when
+   something outside took the room, no append runs: the opening is
+   spliced and its epoch poisoned, so an append is never what takes the
+   boot reserve's room. The append reserve goes back once an append lands
+   or buckets retire, after the opening's append, so restoring it never
+   takes that append's room. One that can't be put back stays absent, tried again at
+   most every 5 seconds. At the start and in `Close`, where no append can
+   run, a boot write that the boot reserve can't save, being gone or too
+   small, may take the append reserve's room too, or a volume left full
+   with only the append reserve would fail every restart; while serving,
+   a boot write never does.
+
+   One residual risk is accepted. If the boot write and the bucket's
+   creation both fail, on a volume that takes no writes, then the server
+   crashes, then it restarts with the clock rolled back four epochs or
+   more, an opening that was spliced but never recorded can be served
+   when replayed. That is a distinguisher for an active prober, not a
+   risk to clients, and it needs three faults at once, the first of them
+   made rare by the boot reserve. Operators keep the state directory on a
+   healthy volume and alert on its write errors. A tag for an epoch below high-water - 1 is never served, and
+   while the clock reads below high-water - 1, nothing is. A clock set far
+   ahead by mistake thus splices everything until real time catches up,
+   which fails closed.
+
+   The server locks its state directory, and a second server on it fails
+   to start: two caches over one key would each serve an opening the
+   other has served. One server serves all of a host's listeners, IPv4 and
+   IPv6 alike.
 3. **On the serve path, mirror a node's failures.** A peer that sends
    garbage with no terminator within 4095 + 16 bytes is dropped, as Core drops
    it, and so is a handshake not finished within Core's 60-second connect
    timeout (`-peertimeout`). Only a replay that slips past the cache and the
    epoch can reach this path, and it can't produce a valid record without
-   the key.
+   the key. The 60 seconds are the caller's deadline (`StreamPeerTimeout`),
+   as §18.7 has it for the client: the codec keeps no timer, and the only
+   deadlines it sets are the spec's classify deadlines.
 
 As in spark's design (§5.2 there), the path a prober can reach is real
 software, `bitcoind` itself, and the path that is a reimplementation can't
@@ -2853,7 +3000,10 @@ it.
 #### 18.6.1 The masquerade is pluggable
 
 glamour classifies; the deployment decides where an unauthenticated
-connection goes. `prog.WrapStreamServer` takes a masquerade:
+connection goes. `prog.NewStreamServer` takes a masquerade, which
+`Accept` calls in the caller's goroutine, returning when the splice ends.
+The prefix is what classification read, at most the opening through the
+tag; the rest stays in the socket for the relay:
 
 ```go
 // A StreamMasquerade takes over a connection the server won't serve,
@@ -2869,13 +3019,18 @@ configuration, which clients never see (as on QUIC, §8.2):
 - **`dial`**: an ordinary connection to an upstream from a list, chosen
   per peer by the peer's source address, as spark's egress does (spark
   `upstream.rs`), so a prober sees one node's user agent and height across
-  connections. It runs anywhere, unprivileged, and has all three tells
-  above.
+  connections. The choice is an HMAC of the IPv4 address or the IPv6 /64,
+  not the port, under a seed the configuration can pin so that it survives
+  restarts: a host is commonly given a /64, and a prober rotating through
+  it would otherwise see several nodes behind one server. It runs
+  anywhere, unprivileged, and has all three tells above.
 - **`transparent`** (Linux only): a connection from the prober's own
   address, so the node sees, answers and bans the real peer. glamour binds
   with `IP_TRANSPARENT` and sets the socket's mark (`SO_MARK`); the
   routing that brings the node's replies back is the host's, set up by
-  the deployment, not glamour. It needs `CAP_NET_ADMIN`.
+  the deployment, not glamour. It needs `CAP_NET_ADMIN`. It dials in the
+  prober's family, an IPv4-mapped address as IPv4, and takes a nonzero
+  mark and one upstream, the server's own node-side address.
 
 Those two cover the deployments this cover needs, with no change to
 glamour or to a spec:

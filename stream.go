@@ -307,8 +307,9 @@ func (c *streamCfg) compileField(f *StreamFieldSpec, side, flight int, nextID fu
 			}
 			sf.over = append(sf.over, in)
 		}
-		// The server's replay cache keys on the opening bytes, for as long
-		// as the epoch lets the tag check out (§18.6).
+		// The server's replay cache keys on the bytes the tag covers, the
+		// opening bytes among them, for as long as the epoch lets the tag
+		// check out (§18.6).
 		if !slices.Contains(sf.over, 0) || !slices.Contains(sf.over, -1) {
 			return sf, errors.New("over: must cover the client's opening bytes and epoch")
 		}

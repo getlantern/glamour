@@ -296,8 +296,12 @@ server must run glamour. It can't also have `rules`, `prelude`, `framing`,
 - `keys` salts HKDF-SHA256 over the spec's key with both sides' opening
   bytes, in the order named, and expands `info` into a length key, an AEAD
   key and a terminator per side. The tag's key is HKDF over the spec's master key,
-  unsalted, with `glamour/stream/` + `info` + `/tag`, a namespace no other
-  glamour key's label can share.
+  unsalted, with `glamour/stream/` + `info` + `/tag/` + `classify.epoch_s`
+  in decimal, a namespace no other glamour key's label can share; the
+  `epoch_s` binds the tag to the epoch's length, not just its number. This
+  changed the wire format: both ends must derive the tag key alike, and a
+  peer built before the change can't validate a tag from one built after,
+  so update both ends together.
 - `records`: an enciphered length (2 or 3 bytes, ChaCha20), a header byte
   whose `decoy_bit` marks a decoy the receiver drops, and ChaCha20-Poly1305
   over the header and contents. Each direction's record counter, as a
@@ -320,7 +324,89 @@ handshake, including one past a deadline, closes the connection and
 returns an error wrapping `glamour.ErrStreamHandshake`, and the caller
 redials with a fresh opening. `CloseWrite`, where the connection has one,
 fails before the handshake.
-The server side (G5b) and the `bip324-like` builtin (G5c) come later.
+
+The server is `prog.NewStreamServer(cfg)`, one shared by all of a
+server's listeners, since its replay cache spans connections and
+listeners. `srv.Accept(conn)` classifies each
+accepted connection (§18.6):
+
+```go
+srv, err := prog.NewStreamServer(glamour.StreamServerConfig{
+	Env:        glamour.Env{Key: key},
+	Masquerade: masq,              // glamour.NewDialMasquerade or NewTransparentMasquerade
+	StateDir:   "/var/lib/glamour/stream", // the replay cache, kept across restarts
+})
+if err != nil {
+	// No server: keep the cover up by splicing each connection straight
+	// to the masquerade, masq.Splice(conn, nil), and serve nothing until
+	// NewStreamServer succeeds.
+	return err
+}
+// per accepted connection:
+inner, err := srv.Accept(conn)
+if err != nil {
+	return // spliced to the masquerade (errors.Is ErrStreamSpliced), or failed; conn is handled
+}
+inner.SetDeadline(time.Now().Add(glamour.StreamPeerTimeout))
+if err := inner.(interface{ Handshake() error }).Handshake(); err != nil {
+	return // the handshake failed and closed conn: don't use inner
+}
+inner.SetDeadline(time.Time{})
+// inner's bytes are the inner protocol's
+```
+
+`Accept` reads the opening through the tag under `classify.accept_ms` from
+the call and `classify.deadline_ms` from the first byte. It serves a
+connection whose tag checks out for the server's epoch or the one either
+side, and whose fingerprint, a hash of exactly the bytes the tag covers
+less the epoch, the replay cache hasn't seen, once the cache has recorded
+it (so a reload to a layout covering the same bytes keeps it); the handshake then runs as on the client. Anything else
+it hands, with the bytes it read, to the masquerade, and returns once the
+splice ends. The cache keeps a bucket per tag epoch, each a file in
+`StateDir` named for its epoch and created whole, header and all. Every opening with a valid tag is
+recorded there, served or not, before the server answers, each record
+checksummed. An epoch whose append fails is never served again until it
+retires, across restarts too. After a reboot,
+on a first start or a wiped `StateDir`, or with no `StateDir`, no boot ID,
+or a file it can't read, the server splices every opening until three
+epochs past its start, when no tag it might have accepted before can still
+check out. So `StateDir` must be durable, on a volume that outlives the
+container, and a new server's first start holds about three epochs. So
+does a restart after a crash or kill, or after a run whose state writes
+failed, since only `Close` records a clean shutdown, and a start after a
+change of `classify.epoch_s`, `classify.replay_per_epoch` or the key; a
+change of `replay_per_epoch` alone keeps the latest epoch the server has
+shown, and holds three past it. A `StateDir` that fails a test write
+holds the same way, but one the server can't record that hold in, as when
+read-only, fails `NewStreamServer`. So does a `StateDir` that can't be
+listed, or that holds a file under the bucket prefix whose name doesn't
+parse, both before any hold is recorded. In each case, hand connections
+straight to the masquerade until it is fixed. Two small reserve files in
+`StateDir`, one for the boot file and one for appends, let the server
+record its state on a full volume, so serving resumes there. While
+serving, neither is spent by the other's writes; at the start and in
+`Close`, where no append can run, a boot write the boot reserve can't save
+may take the append reserve's room too. The boot reserve goes back right after the boot write that
+spent it, before any append, and no append runs while it can't. One residual risk remains: if a volume takes no writes at
+all, so both the boot write and a bucket's creation fail, and the server
+then crashes and restarts with the clock rolled back four or more epochs,
+an opening spliced but never recorded can be served on replay. That lets
+an active prober tell the server apart, but doesn't endanger clients;
+keep `StateDir` on a healthy volume and alert on its write errors. Without a `StateDir` the latest epoch is lost on restart, so a
+restart with the clock rolled back can serve an opening again once the
+hold ends: in production, always set a durable `StateDir`.
+`StreamServerConfig.Logf` says why a start holds. The
+server also splices while its clock reads more than an epoch behind the
+latest it has shown, which it keeps in `StateDir` too. It locks
+`StateDir`, so a second server on it fails to start: one `StreamServer`
+serves all of a server's listeners, IPv4 and IPv6 alike, and a reload
+closes the old one before making the new.
+`DialMasquerade` relays to an upstream chosen by the peer's IPv4 address
+or IPv6 /64;
+`TransparentMasquerade` (Linux, `CAP_NET_ADMIN`) dials the node from the
+peer's own address and port with `IP_TRANSPARENT` and `SO_MARK`, and the
+host's routing brings the replies back. The `bip324-like` builtin (G5c)
+comes later.
 
 ## CLI
 
