@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 )
 
@@ -168,35 +169,51 @@ func (m *TransparentMasquerade) Splice(conn net.Conn, prefix []byte) error {
 // spliceRelay writes prefix to up, then copies both ways until both
 // directions end, passing each clean end of stream on as a half-close
 // where the other connection can, and closes both. An error either way,
-// such as a reset, closes both at once.
+// such as a reset, closes both at once. The prefix goes from the forward
+// copy's goroutine, with the reverse copy already running, so an upstream
+// that writes before it reads can't deadlock it. The error returned is the
+// first that either direction met before the relay closed anything itself:
+// the errors its own closes cause in the other direction don't count.
 func spliceRelay(conn net.Conn, prefix []byte, up net.Conn) error {
-	defer conn.Close()
-	defer up.Close()
-	if len(prefix) > 0 {
-		if _, err := up.Write(prefix); err != nil {
-			return err
+	var (
+		mu     sync.Mutex
+		first  error
+		closed bool
+	)
+	end := func(err error) {
+		mu.Lock()
+		if !closed && err != nil {
+			first = err
 		}
+		closed = true
+		mu.Unlock()
+		conn.Close()
+		up.Close()
 	}
-	errc := make(chan error, 2)
-	pipe := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
+	done := make(chan struct{}, 2)
+	pipe := func(dst, src net.Conn, prefix []byte) {
+		defer func() { done <- struct{}{} }()
+		var err error
+		if len(prefix) > 0 {
+			_, err = dst.Write(prefix)
+		}
+		if err == nil {
+			_, err = io.Copy(dst, src)
+		}
 		// A clean end of stream passes on as a half-close. An error (a
 		// reset, say) or no half-close ends both, or the other direction
 		// could wait forever on an idle peer.
 		if cw, ok := dst.(interface{ CloseWrite() error }); err != nil || !ok || cw.CloseWrite() != nil {
-			conn.Close()
-			up.Close()
+			end(err)
 		}
-		errc <- err
 	}
-	go pipe(up, conn)
-	go pipe(conn, up)
-	err := <-errc
-	if err2 := <-errc; err == nil {
-		err = err2
+	go pipe(conn, up, nil)
+	go pipe(up, conn, prefix)
+	<-done
+	<-done
+	end(nil)
+	if errors.Is(first, net.ErrClosed) {
+		return nil // closed from outside, as by the caller
 	}
-	if errors.Is(err, net.ErrClosed) {
-		err = nil
-	}
-	return err
+	return first
 }

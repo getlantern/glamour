@@ -563,6 +563,7 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 			delete(r.buckets, e)
 			delete(r.unsynced, e)
 			retired = true
+			r.bootRes.try = time.Time{} // the room it frees may let the reserve back
 			if r.dir != "" {
 				os.Remove(r.bucketPath(e))
 			}
@@ -572,6 +573,7 @@ func (r *streamReplay) admit(k streamReplayKey, tagEpoch, now int64) bool {
 		if e < r.high-1 && !r.dirty {
 			delete(r.poisoned, e)
 			retired = true
+			r.bootRes.try = time.Time{}
 			os.Remove(r.bucketPath(e))
 			os.Remove(r.bucketPath(e) + ".tmp")
 		}

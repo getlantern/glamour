@@ -1552,7 +1552,9 @@ func TestStreamReplayRollbackPastHigh(t *testing.T) {
 	// A bucket from another state ID, far ahead, is ignored.
 	var clk streamClock
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s0123456789abcdef0123456789abcdef-%d", streamBucketPrefix, streamWall/600e9+1000)), []byte(streamBucketMagic+"0123456789abcdef0123456789abcdef 4 boot-a\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s0123456789abcdef0123456789abcdef-%d", streamBucketPrefix, streamWall/600e9+1000)), []byte(streamBucketMagic+"0123456789abcdef0123456789abcdef 4 boot-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	srv, err := p.NewStreamServer(StreamServerConfig{Env: clk.env(80), Masquerade: &spliceRec{}, StateDir: dir, BootID: func() (string, error) { return "boot-a", nil }})
 	if err != nil {
 		t.Fatal(err)
@@ -1757,7 +1759,9 @@ func TestStreamReplayHeaderWriteFails(t *testing.T) {
 		t.Fatal("started with a directory it couldn't list")
 	}
 	streamReadDir = os.ReadDir
-	os.WriteFile(filepath.Join(dir, streamBucketPrefix+"123"), nil, 0o600)
+	if err := os.WriteFile(filepath.Join(dir, streamBucketPrefix+"123"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := start(); err == nil {
 		t.Fatal("started with a bucket file whose epoch it can't read")
 	}
@@ -2168,5 +2172,163 @@ func TestStreamReplayLayoutReload(t *testing.T) {
 	}
 	if !servedOpening(t, srv, clientOpening(t, pSplit, clk.env(82))) {
 		t.Fatal("a fresh opening under the split layout not served")
+	}
+}
+
+// TestSpliceRelayUpstreamWritesFirst checks the prefix can't deadlock the
+// relay over an unbuffered upstream that writes before it reads: the
+// reverse copy is already running when the prefix goes.
+func TestSpliceRelayUpstreamWritesFirst(t *testing.T) {
+	client, conn := net.Pipe()
+	up, node := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- spliceRelay(conn, []byte("prefix"), up) }()
+	go func() {
+		node.Write([]byte("hello")) // before reading anything
+		io.ReadFull(node, make([]byte, 6))
+		node.Close()
+	}()
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(client, got); err != nil || string(got) != "hello" {
+		t.Fatalf("relay deadlocked on the prefix: %q %v", got, err)
+	}
+	client.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay still running")
+	}
+}
+
+// failConn fails its Read with err.
+type failConn struct {
+	net.Conn
+	err error
+}
+
+func (c failConn) Read([]byte) (int, error) { return 0, c.err }
+
+// slowCloseConn's Read waits for Close, then fails as a closed TCP
+// connection does; Close lingers, so the other direction's error from it
+// reaches the relay first.
+type slowCloseConn struct {
+	net.Conn
+	once sync.Once
+	done chan struct{}
+}
+
+func (c *slowCloseConn) Read([]byte) (int, error)    { <-c.done; return 0, net.ErrClosed }
+func (c *slowCloseConn) Write(b []byte) (int, error) { return len(b), nil }
+func (c *slowCloseConn) Close() error {
+	first := false
+	c.once.Do(func() { close(c.done); first = true })
+	if first {
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil
+}
+
+// TestSpliceRelayFirstError checks the relay returns the error a direction
+// met first, though the error its close causes in the other direction
+// arrives before it.
+func TestSpliceRelayFirstError(t *testing.T) {
+	a, _ := net.Pipe()
+	b, _ := net.Pipe()
+	reset := errors.New("connection reset")
+	err := spliceRelay(failConn{a, reset}, nil, &slowCloseConn{Conn: b, done: make(chan struct{})})
+	if !errors.Is(err, reset) {
+		t.Fatalf("relay returned %v, want the reset", err)
+	}
+}
+
+// deadlineConn fails SetReadDeadline from its failFrom-th call on.
+type deadlineConn struct {
+	net.Conn
+	calls    atomic.Int32
+	failFrom int32
+}
+
+var errDeadline = errors.New("set deadline failed")
+
+func (c *deadlineConn) SetReadDeadline(t time.Time) error {
+	if c.calls.Add(1) >= c.failFrom {
+		return errDeadline
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+// TestStreamServerDeadlineFails checks a read deadline that can't be set
+// ends the opening's read with what it has and the error, rather than
+// reading with no deadline: at the start, or after the first bytes.
+func TestStreamServerDeadlineFails(t *testing.T) {
+	p := streamProg(t, nil)
+	srv := newTestServer(t, p, serverOpts{dir: t.TempDir()})
+	for _, failFrom := range []int32{1, 2} {
+		client, conn := net.Pipe()
+		dc := &deadlineConn{Conn: conn, failFrom: failFrom}
+		go client.Write(make([]byte, 10))
+		type result struct {
+			prefix []byte
+			err    error
+		}
+		ch := make(chan result, 1)
+		go func() { b, err := srv.readOpening(dc, time.Now()); ch <- result{b, err} }()
+		select {
+		case r := <-ch:
+			want := 0
+			if failFrom == 2 {
+				want = 10
+			}
+			if !errors.Is(r.err, errDeadline) || len(r.prefix) != want {
+				t.Fatalf("deadline fails from call %d: %d bytes, %v", failFrom, len(r.prefix), r.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("deadline fails from call %d: the read never ended", failFrom)
+		}
+		client.Close()
+		conn.Close()
+	}
+	// Accept splices what it read.
+	client, conn := net.Pipe()
+	defer client.Close()
+	go client.Write(make([]byte, 10))
+	masq := &spliceRec{}
+	srv2 := newTestServer(t, p, serverOpts{dir: t.TempDir(), masq: masq})
+	if _, err := srv2.Accept(&deadlineConn{Conn: conn, failFrom: 2}); !errors.Is(err, ErrStreamSpliced) || masq.count() != 1 || len(masq.prefixes[0]) != 10 {
+		t.Fatalf("Accept: %v, %d splices", err, masq.count())
+	}
+}
+
+// TestStreamReplayRetireResetsThrottle checks a bucket retiring clears the
+// boot reserve's retry throttle: the room it frees lets the reserve back
+// at once, so the next opening is served rather than spliced until the
+// interval ends.
+func TestStreamReplayRetireResetsThrottle(t *testing.T) {
+	dir := t.TempDir()
+	seedStateDir(t, dir, "b", "u", 1000, 100)
+	v := newFullVolume(t, dir)
+	r, err := openStreamReplay(dir, "b", nil, 1000, 100, "u", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	r.retry = time.Hour
+	for i := range 20 {
+		if !r.admit(streamReplayKey{byte(i)}, 100, 100) {
+			t.Fatalf("opening %d not served", i)
+		}
+	}
+	v.fill()
+	v.blockReserve.Store(true)
+	if r.admit(streamReplayKey{100}, 101, 101) || r.bootRes.held || r.bootRes.try.IsZero() {
+		t.Fatal("served, or the reserve's restore not throttled, with no room for it")
+	}
+	v.blockReserve.Store(false)
+	if !r.admit(streamReplayKey{101}, 102, 102) {
+		t.Fatal("not served at 102 though retiring bucket 100 made room for the reserve")
+	}
+	if !r.bootRes.held {
+		t.Fatal("boot reserve not back")
 	}
 }

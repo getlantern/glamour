@@ -157,15 +157,16 @@ func (s *StreamServer) epoch() int64 { return s.unix() / 1e9 / s.p.stream.epochS
 // Anything else (a bad tag, a short or late opening, a replay, a full
 // cache, or the hold after a reboot) it splices: it hands conn and the
 // bytes it read to the masquerade, waits for the splice to end, and
-// returns an error wrapping ErrStreamSpliced. A read error other than a
-// deadline or the end of the stream closes conn and is returned.
+// returns an error wrapping ErrStreamSpliced; so it does when a read
+// deadline can't be set, with what it read by then. A read error other
+// than a deadline or the end of the stream closes conn and is returned.
 func (s *StreamServer) Accept(conn net.Conn) (net.Conn, error) {
 	prefix, err := s.readOpening(conn, time.Now())
 	var served net.Conn
 	switch {
 	case err == nil:
 		served = s.classify(conn, prefix)
-	case !errors.Is(err, os.ErrDeadlineExceeded) && err != io.EOF:
+	case !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, errStreamNoDeadline) && err != io.EOF:
 		conn.Close()
 		return nil, fmt.Errorf("glamour: reading the stream opening: %w", err)
 	}
@@ -181,6 +182,11 @@ func (s *StreamServer) Accept(conn net.Conn) (net.Conn, error) {
 	return nil, ErrStreamSpliced
 }
 
+// errStreamNoDeadline: the opening's read deadline couldn't be set, so the
+// read ended there rather than risk waiting forever. Like a deadline that
+// passes, it splices what was read.
+var errStreamNoDeadline = errors.New("glamour: the stream opening's read deadline couldn't be set")
+
 // readOpening reads the client's fields through its tag. A real BIP324
 // initiator that sends less waits for the responder, so only the
 // deadlines end the read: accept_ms after start, and deadline_ms after the
@@ -188,14 +194,20 @@ func (s *StreamServer) Accept(conn net.Conn) (net.Conn, error) {
 func (s *StreamServer) readOpening(conn net.Conn, start time.Time) ([]byte, error) {
 	k := s.p.stream.classify
 	acceptBy := start.Add(time.Duration(k.AcceptMS) * time.Millisecond)
-	conn.SetReadDeadline(acceptBy) // fails only once closed, as Read reports
+	// A read with no deadline could wait forever, so a deadline that
+	// can't be set ends the read, with what it has.
+	if err := conn.SetReadDeadline(acceptBy); err != nil {
+		return nil, fmt.Errorf("%w: %w", errStreamNoDeadline, err)
+	}
 	buf := make([]byte, s.need)
 	n := 0
 	for n < len(buf) {
 		m, err := conn.Read(buf[n:])
 		if n == 0 && m > 0 {
 			if by := time.Now().Add(time.Duration(k.DeadlineMS) * time.Millisecond); by.Before(acceptBy) {
-				conn.SetReadDeadline(by) // fails only once closed, as the next Read reports
+				if err := conn.SetReadDeadline(by); err != nil {
+					return buf[:m], fmt.Errorf("%w: %w", errStreamNoDeadline, err)
+				}
 			}
 		}
 		n += m

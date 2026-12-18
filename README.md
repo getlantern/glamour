@@ -298,7 +298,10 @@ server must run glamour. It can't also have `rules`, `prelude`, `framing`,
   key and a terminator per side. The tag's key is HKDF over the spec's master key,
   unsalted, with `glamour/stream/` + `info` + `/tag/` + `classify.epoch_s`
   in decimal, a namespace no other glamour key's label can share; the
-  `epoch_s` binds the tag to the epoch's length, not just its number.
+  `epoch_s` binds the tag to the epoch's length, not just its number. This
+  changed the wire format: both ends must derive the tag key alike, and a
+  peer built before the change can't validate a tag from one built after,
+  so update both ends together.
 - `records`: an enciphered length (2 or 3 bytes, ChaCha20), a header byte
   whose `decoy_bit` marks a decoy the receiver drops, and ChaCha20-Poly1305
   over the header and contents. Each direction's record counter, as a
@@ -333,13 +336,21 @@ srv, err := prog.NewStreamServer(glamour.StreamServerConfig{
 	Masquerade: masq,              // glamour.NewDialMasquerade or NewTransparentMasquerade
 	StateDir:   "/var/lib/glamour/stream", // the replay cache, kept across restarts
 })
+if err != nil {
+	// No server: keep the cover up by splicing each connection straight
+	// to the masquerade, masq.Splice(conn, nil), and serve nothing until
+	// NewStreamServer succeeds.
+	return err
+}
 // per accepted connection:
 inner, err := srv.Accept(conn)
 if err != nil {
 	return // spliced to the masquerade (errors.Is ErrStreamSpliced), or failed; conn is handled
 }
 inner.SetDeadline(time.Now().Add(glamour.StreamPeerTimeout))
-err = inner.(interface{ Handshake() error }).Handshake()
+if err := inner.(interface{ Handshake() error }).Handshake(); err != nil {
+	return // the handshake failed and closed conn: don't use inner
+}
 inner.SetDeadline(time.Time{})
 // inner's bytes are the inner protocol's
 ```
@@ -367,11 +378,15 @@ change of `classify.epoch_s`, `classify.replay_per_epoch` or the key; a
 change of `replay_per_epoch` alone keeps the latest epoch the server has
 shown, and holds three past it. A `StateDir` that fails a test write
 holds the same way, but one the server can't record that hold in, as when
-read-only, fails `NewStreamServer`: hand connections straight to the
-masquerade until it is fixed. Two small reserve files in `StateDir`, one
-for the boot file and one for appends, neither spent by the other's
-writes, let the server record its state on a full volume, so serving
-resumes there. The boot reserve goes back right after the boot write that
+read-only, fails `NewStreamServer`. So does a `StateDir` that can't be
+listed, or that holds a file under the bucket prefix whose name doesn't
+parse, both before any hold is recorded. In each case, hand connections
+straight to the masquerade until it is fixed. Two small reserve files in
+`StateDir`, one for the boot file and one for appends, let the server
+record its state on a full volume, so serving resumes there. While
+serving, neither is spent by the other's writes; at the start and in
+`Close`, where no append can run, a boot write the boot reserve can't save
+may take the append reserve's room too. The boot reserve goes back right after the boot write that
 spent it, before any append, and no append runs while it can't. One residual risk remains: if a volume takes no writes at
 all, so both the boot write and a bucket's creation fail, and the server
 then crashes and restarts with the clock rolled back four or more epochs,
