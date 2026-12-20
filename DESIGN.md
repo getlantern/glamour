@@ -2651,7 +2651,17 @@ out again in epoch N at 601 s, after a reload had cleared its bucket. The
 `glamour/stream/` prefix keeps it apart from the keys glamour derives from
 the same master key under fixed labels (`glamour/tag`, `glamour/decoy-tag`,
 `glamour/iv-pad`): without it, `info` of `glamour` would give the SipHash
-tag key's label. Each direction keeps one record
+tag key's label. An owner running several servers needs to know when two
+accept the same openings, so that they share one replay cache: comparing
+configured secrets misses aliases, as `raw` over SHA-256(K) and
+`sha256-prefix` with empty `info` over K derive one master key.
+`Program.StreamKeyID(env)` gives a 32-byte identifier instead, HKDF-SHA256
+over the same master key, unsalted, with `glamour/stream/`, then `info`,
+then `/key-id` as its info. It is equal for any two configurations whose
+tag key is, one-way, and apart from every key glamour derives (its label
+ends in a letter, the tag key's in a digit). It leaves out `epoch_s`, so
+configurations that differ only there count as one; it errors with no
+stream section or no key. Each direction keeps one record
 counter, starting at zero. The AEAD (ChaCha20-Poly1305) takes as nonce
 the counter as a 12-byte little-endian integer. The length cipher
 (ChaCha20) uses the same counter as nonce, with its own key, and encrypts

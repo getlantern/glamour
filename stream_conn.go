@@ -816,3 +816,32 @@ func streamTagLabel(info string, epochS int64) string {
 func streamTagKey(master []byte, info string, epochS int64) ([]byte, error) {
 	return hkdf.Key(sha256.New, master, nil, streamTagLabel(info, epochS), 32)
 }
+
+// streamKeyIDLabel is the HKDF info of a stream key's identifier, in the
+// tag key's namespace. It ends in a letter, every tag label in a digit, so
+// no info makes the two meet.
+func streamKeyIDLabel(info string) string {
+	return "glamour/stream/" + info + "/key-id"
+}
+
+// StreamKeyID returns a 32-byte identifier of the key that authenticates
+// p's stream openings under env.Key, for an owner to tell when two
+// servers accept the same openings and so must share a replay cache: it
+// is equal for any two configurations that derive the same tag key,
+// whatever their kdf and secret, as with kdf raw over SHA-256(K) and kdf
+// sha256-prefix with no info over K. It is one-way, HKDF-SHA256 from the
+// master key the tag key comes from, under its own label (§18.3), and
+// reveals nothing usable about either. It doesn't depend on
+// classify.epoch_s, which the tag key does, so configurations that differ
+// only there share it. It fails if the spec has no stream section or env
+// has no key.
+func (p *Program) StreamKeyID(env Env) ([]byte, error) {
+	if p.stream == nil {
+		return nil, errors.New("glamour: the spec has no stream section")
+	}
+	k, err := p.deriveKeys(env.Key)
+	if err != nil {
+		return nil, err
+	}
+	return hkdf.Key(sha256.New, k.master, nil, streamKeyIDLabel(p.stream.info), 32)
+}

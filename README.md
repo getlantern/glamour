@@ -301,7 +301,14 @@ server must run glamour. It can't also have `rules`, `prelude`, `framing`,
   `epoch_s` binds the tag to the epoch's length, not just its number. This
   changed the wire format: both ends must derive the tag key alike, and a
   peer built before the change can't validate a tag from one built after,
-  so update both ends together.
+  so update both ends together. `prog.StreamKeyID(env)` returns a
+  32-byte, one-way identifier of that key, for telling when two servers
+  accept the same openings and must share one replay cache: HKDF over the
+  same master key with `glamour/stream/` + `info` + `/key-id`. It is equal
+  whenever the master key and `info` are, as for `raw` over SHA-256(K) and
+  `sha256-prefix` with no `info` over K, so compare it, not the configured
+  secrets. It ignores `epoch_s`, and fails with no `stream` section or no
+  key.
 - `records`: an enciphered length (2 or 3 bytes, ChaCha20), a header byte
   whose `decoy_bit` marks a decoy the receiver drops, and ChaCha20-Poly1305
   over the header and contents. Each direction's record counter, as a
