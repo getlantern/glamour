@@ -3032,6 +3032,16 @@ configuration, which clients never see (as on QUIC, §8.2):
   prober's family, an IPv4-mapped address as IPv4, and takes a nonzero
   mark and one upstream, the server's own node-side address.
 
+Both take a `WrapUpstream func(net.Conn) net.Conn` hook, the supported way
+for the owner to track the upstreams and close them, as lantern-box does
+on Close: a splice half-closed toward a silent upstream otherwise waits on
+it forever. glamour calls it on each upstream it dials, once the dial
+succeeds and before relaying, and splices through what it returns, which
+it still closes when the splice ends. The relay passes an end of stream on
+as a half-close, so a wrapper without `CloseWrite` keeps the upstream's,
+and one with `CloseWrite` must pass it on. The dial masquerade's `Dial`
+override stays for tests.
+
 Those two cover the deployments this cover needs, with no change to
 glamour or to a spec:
 

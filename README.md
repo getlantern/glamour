@@ -405,7 +405,12 @@ closes the old one before making the new.
 or IPv6 /64;
 `TransparentMasquerade` (Linux, `CAP_NET_ADMIN`) dials the node from the
 peer's own address and port with `IP_TRANSPARENT` and `SO_MARK`, and the
-host's routing brings the replies back. The `bip324-like` builtin (G5c)
+host's routing brings the replies back. Both take a `WrapUpstream` hook,
+the supported way for an owner to track the upstreams and close them on
+shutdown: glamour calls it on each upstream it dials, before relaying, and
+splices through what it returns, which closing from outside ends. A
+wrapper without `CloseWrite` keeps the upstream's half-close; one with
+`CloseWrite` must pass it on. The `bip324-like` builtin (G5c)
 comes later.
 
 ## CLI

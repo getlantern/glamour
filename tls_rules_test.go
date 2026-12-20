@@ -1029,8 +1029,6 @@ type upstreamOnly struct {
 
 func (u *upstreamOnly) Upstream() any { return u.up }
 
-type closeWriter interface{ CloseWrite() error }
-
 // The wrapper has CloseWrite exactly when the conn it wraps does, itself.
 // CloseWrite sends a first flight still held, as written, then half-closes;
 // a failed send ends the stream, and a failed half-close with nothing held
