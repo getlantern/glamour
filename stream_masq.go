@@ -29,6 +29,27 @@ type DialMasqueradeConfig struct {
 	Seed []byte
 	// Dial overrides the dialer, for tests.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// WrapUpstream, if set, is the supported way for the masquerade's
+	// owner to track the upstream connections and close them, as on
+	// shutdown. The splice calls it on each upstream connection it dials,
+	// once the dial succeeds and before it relays anything, and uses the
+	// connection it returns throughout: for every read, write, half-close
+	// and close. Closing that connection from outside ends a splice that
+	// waits on the upstream, even a silent one. A splice whose upstream
+	// has already ended waits on the peer's connection instead, so to end
+	// every splice the owner closes the accepted connection as well. The
+	// splice still closes the upstream when it ends, as before, so its
+	// Close may run more than once.
+	//
+	// The splice passes a clean end of stream on as a half-close, through
+	// CloseWrite. If the returned connection has no CloseWrite but the
+	// upstream does, the splice half-closes the upstream directly; a
+	// wrapper that has CloseWrite must pass it on. The splice relays a
+	// wrapped upstream through its Read and Write only, never a ReadFrom
+	// or WriteTo it has, as from an embedded *net.TCPConn, so a wrapper
+	// sees every relayed byte. Returning nil fails the splice and closes
+	// both connections.
+	WrapUpstream func(net.Conn) net.Conn
 }
 
 // DialMasquerade splices over an ordinary connection to an upstream
@@ -41,6 +62,7 @@ type DialMasquerade struct {
 	ups  []string
 	seed []byte
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	wrap func(net.Conn) net.Conn
 }
 
 // NewDialMasquerade returns a DialMasquerade.
@@ -53,7 +75,7 @@ func NewDialMasquerade(cfg DialMasqueradeConfig) (*DialMasquerade, error) {
 			return nil, fmt.Errorf("glamour: dial masquerade upstream %q: %w", u, err)
 		}
 	}
-	m := &DialMasquerade{ups: append([]string(nil), cfg.Upstreams...), seed: append([]byte(nil), cfg.Seed...), dial: cfg.Dial}
+	m := &DialMasquerade{ups: append([]string(nil), cfg.Upstreams...), seed: append([]byte(nil), cfg.Seed...), dial: cfg.Dial, wrap: cfg.WrapUpstream}
 	if len(m.seed) == 0 {
 		m.seed = make([]byte, 32)
 		if _, err := rand.Read(m.seed); err != nil {
@@ -90,11 +112,7 @@ func (m *DialMasquerade) Splice(conn net.Conn, prefix []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), streamSpliceDialTimeout)
 	up, err := m.dial(ctx, "tcp", m.upstream(conn.RemoteAddr()))
 	cancel()
-	if err != nil {
-		conn.Close()
-		return err
-	}
-	return spliceRelay(conn, prefix, up)
+	return spliceDialed(conn, prefix, up, err, m.wrap)
 }
 
 // TransparentMasqueradeConfig configures a TransparentMasquerade.
@@ -106,6 +124,9 @@ type TransparentMasqueradeConfig struct {
 	// Mark is the socket mark (SO_MARK), nonzero, that the host's routing
 	// matches to bring the node's replies back to this host.
 	Mark int
+	// WrapUpstream, if set, wraps each upstream connection, as
+	// DialMasqueradeConfig.WrapUpstream does.
+	WrapUpstream func(net.Conn) net.Conn
 }
 
 // TransparentMasquerade splices over a connection from the prober's own
@@ -115,6 +136,9 @@ type TransparentMasqueradeConfig struct {
 // CAP_NET_ADMIN; the routing that brings replies back is the host's.
 type TransparentMasquerade struct {
 	cfg TransparentMasqueradeConfig
+	// dial, set by tests, dials in place of the transparent dialer, which
+	// needs privileges.
+	dial func(network, addr string) (net.Conn, error)
 }
 
 // NewTransparentMasquerade returns a TransparentMasquerade. It fails off
@@ -158,13 +182,64 @@ func (m *TransparentMasquerade) Splice(conn net.Conn, prefix []byte) error {
 		conn.Close()
 		return err
 	}
-	up, err := d.Dial(network, m.cfg.Upstream)
+	dial := d.Dial
+	if m.dial != nil {
+		dial = m.dial
+	}
+	up, err := dial(network, m.cfg.Upstream)
+	return spliceDialed(conn, prefix, up, err, m.cfg.WrapUpstream)
+}
+
+// spliceDialed relays conn, after prefix, to up, the upstream a dial
+// returned with err, through the masquerade's WrapUpstream hook, wrap. A
+// failed dial or hook closes conn.
+func spliceDialed(conn net.Conn, prefix []byte, up net.Conn, err error, wrap func(net.Conn) net.Conn) error {
+	if err == nil {
+		up, err = wrapUpstream(wrap, up)
+	}
 	if err != nil {
 		conn.Close()
 		return err
 	}
 	return spliceRelay(conn, prefix, up)
 }
+
+// wrapUpstream applies a WrapUpstream hook to up, just dialed, and keeps
+// the half-close of up when the wrapper has none.
+func wrapUpstream(wrap func(net.Conn) net.Conn, up net.Conn) (net.Conn, error) {
+	if wrap == nil {
+		return up, nil
+	}
+	w := wrap(up)
+	if w == nil {
+		up.Close()
+		return nil, errors.New("glamour: WrapUpstream returned no connection")
+	}
+	// The relay sees only net.Conn's methods and CloseWrite, so io.Copy
+	// can't reach a ReadFrom or WriteTo the wrapper inherits and go around
+	// its Read and Write.
+	if cw, ok := w.(closeWriter); ok {
+		return halfCloseUpstream{w, cw}, nil
+	}
+	if cw, ok := up.(closeWriter); ok {
+		return halfCloseUpstream{w, cw}, nil
+	}
+	return wrappedUpstream{w}, nil
+}
+
+type closeWriter interface{ CloseWrite() error }
+
+// wrappedUpstream is a wrapped upstream with only net.Conn's methods.
+type wrappedUpstream struct{ net.Conn }
+
+// halfCloseUpstream is a wrapped upstream with only net.Conn's methods and
+// a CloseWrite: the wrapper's, or else the upstream's.
+type halfCloseUpstream struct {
+	net.Conn
+	cw closeWriter
+}
+
+func (c halfCloseUpstream) CloseWrite() error { return c.cw.CloseWrite() }
 
 // spliceRelay writes prefix to up, then copies both ways until both
 // directions end, passing each clean end of stream on as a half-close

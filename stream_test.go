@@ -1251,3 +1251,72 @@ func TestStreamTagKeyIsItsOwn(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamKeyID checks the key identity: equal across the raw and
+// sha256-prefix aliases of one master key and across epoch_s, different
+// under another key or stream info, unlike every key derived from the
+// master, and unavailable with no stream section or no key.
+func TestStreamKeyID(t *testing.T) {
+	id := func(t *testing.T, edit func(*Spec), key []byte) []byte {
+		t.Helper()
+		b, err := streamProg(t, edit).StreamKeyID(Env{Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) != 32 {
+			t.Fatalf("%d bytes", len(b))
+		}
+		return b
+	}
+	k := []byte("the operator's secret")
+	h := sha256.Sum256(k)
+	raw := id(t, nil, h[:])
+	prefix := id(t, func(s *Spec) { s.Key = &KeySpec{KDF: "sha256-prefix"} }, k)
+	if !bytes.Equal(raw, prefix) {
+		t.Fatal("raw SHA-256(K) and sha256-prefix K differ")
+	}
+	if !bytes.Equal(raw, id(t, func(s *Spec) { s.Stream.Classify.EpochS = 300 }, h[:])) {
+		t.Fatal("epoch_s changed the ID")
+	}
+	for name, other := range map[string][]byte{
+		"another key":        id(t, nil, k),
+		"sha256-prefix info": id(t, func(s *Spec) { s.Key = &KeySpec{KDF: "sha256-prefix", Info: "x"} }, k),
+		"hkdf":               id(t, func(s *Spec) { s.Key = &KeySpec{KDF: "hkdf-sha256"} }, h[:]),
+		"stream info":        id(t, func(s *Spec) { s.Stream.Keys.Info = "glamour/other" }, h[:]),
+	} {
+		if bytes.Equal(raw, other) {
+			t.Fatalf("%s: the same ID", name)
+		}
+	}
+
+	p := streamProg(t, nil)
+	ks, err := p.deriveKeys(h[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	derived := [][]byte{ks.master, ks.chachaKey, ks.ivPad[:]}
+	for _, label := range []string{"glamour/tag", "glamour/decoy-tag", "glamour/iv-pad"} {
+		b, _ := hkdf.Key(sha256.New, ks.master, nil, label, 32)
+		derived = append(derived, b)
+	}
+	for _, e := range []int64{p.stream.epochS, 1, 300, 3600} {
+		b, _ := streamTagKey(ks.master, p.stream.info, e)
+		derived = append(derived, b)
+	}
+	for i, d := range derived {
+		if n := min(len(d), len(raw)); n > 0 && bytes.Equal(raw[:n], d[:n]) {
+			t.Fatalf("the ID matches derived key %d", i)
+		}
+	}
+
+	if _, err := p.StreamKeyID(Env{}); err == nil {
+		t.Fatal("no key: no error")
+	}
+	np, err := Builtin(BuiltinNames()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := np.StreamKeyID(Env{Key: h[:]}); err == nil || np.HasStream() {
+		t.Fatalf("no stream section: %v", err)
+	}
+}

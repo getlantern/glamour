@@ -2651,7 +2651,17 @@ out again in epoch N at 601 s, after a reload had cleared its bucket. The
 `glamour/stream/` prefix keeps it apart from the keys glamour derives from
 the same master key under fixed labels (`glamour/tag`, `glamour/decoy-tag`,
 `glamour/iv-pad`): without it, `info` of `glamour` would give the SipHash
-tag key's label. Each direction keeps one record
+tag key's label. An owner running several servers needs to know when two
+accept the same openings, so that they share one replay cache: comparing
+configured secrets misses aliases, as `raw` over SHA-256(K) and
+`sha256-prefix` with empty `info` over K derive one master key.
+`Program.StreamKeyID(env)` gives a 32-byte identifier instead, HKDF-SHA256
+over the same master key, unsalted, with `glamour/stream/`, then `info`,
+then `/key-id` as its info. It is equal for any two configurations whose
+tag key is, one-way, and apart from every key glamour derives (its label
+ends in a letter, the tag key's in a digit). It leaves out `epoch_s`, so
+configurations that differ only there count as one; it errors with no
+stream section or no key. Each direction keeps one record
 counter, starting at zero. The AEAD (ChaCha20-Poly1305) takes as nonce
 the counter as a 12-byte little-endian integer. The length cipher
 (ChaCha20) uses the same counter as nonce, with its own key, and encrypts
@@ -3031,6 +3041,19 @@ configuration, which clients never see (as on QUIC, §8.2):
   the deployment, not glamour. It needs `CAP_NET_ADMIN`. It dials in the
   prober's family, an IPv4-mapped address as IPv4, and takes a nonzero
   mark and one upstream, the server's own node-side address.
+
+Both take a `WrapUpstream func(net.Conn) net.Conn` hook, the supported way
+for the owner to track the upstreams and close them, as lantern-box does
+on Close: a splice half-closed toward a silent upstream otherwise waits on
+it forever. glamour calls it on each upstream it dials, once the dial
+succeeds and before relaying, and splices through what it returns, which
+it still closes when the splice ends. Closing the wrapped upstream ends a
+splice waiting on it; once the upstream has ended, the relay waits on the
+peer's connection, so an owner that ends every splice on Close closes the
+accepted connection as well, as lantern-box does. The relay passes an end of stream on
+as a half-close, so a wrapper without `CloseWrite` keeps the upstream's,
+and one with `CloseWrite` must pass it on. The dial masquerade's `Dial`
+override stays for tests.
 
 Those two cover the deployments this cover needs, with no change to
 glamour or to a spec:

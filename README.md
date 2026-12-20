@@ -301,7 +301,14 @@ server must run glamour. It can't also have `rules`, `prelude`, `framing`,
   `epoch_s` binds the tag to the epoch's length, not just its number. This
   changed the wire format: both ends must derive the tag key alike, and a
   peer built before the change can't validate a tag from one built after,
-  so update both ends together.
+  so update both ends together. `prog.StreamKeyID(env)` returns a
+  32-byte, one-way identifier of that key, for telling when two servers
+  accept the same openings and must share one replay cache: HKDF over the
+  same master key with `glamour/stream/` + `info` + `/key-id`. It is equal
+  whenever the master key and `info` are, as for `raw` over SHA-256(K) and
+  `sha256-prefix` with no `info` over K, so compare it, not the configured
+  secrets. It ignores `epoch_s`, and fails with no `stream` section or no
+  key.
 - `records`: an enciphered length (2 or 3 bytes, ChaCha20), a header byte
   whose `decoy_bit` marks a decoy the receiver drops, and ChaCha20-Poly1305
   over the header and contents. Each direction's record counter, as a
@@ -405,7 +412,14 @@ closes the old one before making the new.
 or IPv6 /64;
 `TransparentMasquerade` (Linux, `CAP_NET_ADMIN`) dials the node from the
 peer's own address and port with `IP_TRANSPARENT` and `SO_MARK`, and the
-host's routing brings the replies back. The `bip324-like` builtin (G5c)
+host's routing brings the replies back. Both take a `WrapUpstream` hook,
+the supported way for an owner to track the upstreams and close them on
+shutdown: glamour calls it on each upstream it dials, before relaying, and
+splices through what it returns. Closing that from outside ends a splice
+waiting on the upstream; one whose upstream has already ended waits on the
+peer, so an owner ending every splice closes the accepted conn too. A
+wrapper without `CloseWrite` keeps the upstream's half-close; one with
+`CloseWrite` must pass it on. The `bip324-like` builtin (G5c)
 comes later.
 
 ## CLI
