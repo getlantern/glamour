@@ -3047,7 +3047,10 @@ for the owner to track the upstreams and close them, as lantern-box does
 on Close: a splice half-closed toward a silent upstream otherwise waits on
 it forever. glamour calls it on each upstream it dials, once the dial
 succeeds and before relaying, and splices through what it returns, which
-it still closes when the splice ends. The relay passes an end of stream on
+it still closes when the splice ends. Closing the wrapped upstream ends a
+splice waiting on it; once the upstream has ended, the relay waits on the
+peer's connection, so an owner that ends every splice on Close closes the
+accepted connection as well, as lantern-box does. The relay passes an end of stream on
 as a half-close, so a wrapper without `CloseWrite` keeps the upstream's,
 and one with `CloseWrite` must pass it on. The dial masquerade's `Dial`
 override stays for tests.

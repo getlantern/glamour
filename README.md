@@ -415,7 +415,9 @@ peer's own address and port with `IP_TRANSPARENT` and `SO_MARK`, and the
 host's routing brings the replies back. Both take a `WrapUpstream` hook,
 the supported way for an owner to track the upstreams and close them on
 shutdown: glamour calls it on each upstream it dials, before relaying, and
-splices through what it returns, which closing from outside ends. A
+splices through what it returns. Closing that from outside ends a splice
+waiting on the upstream; one whose upstream has already ended waits on the
+peer, so an owner ending every splice closes the accepted conn too. A
 wrapper without `CloseWrite` keeps the upstream's half-close; one with
 `CloseWrite` must pass it on. The `bip324-like` builtin (G5c)
 comes later.

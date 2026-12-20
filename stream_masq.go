@@ -34,9 +34,12 @@ type DialMasqueradeConfig struct {
 	// shutdown. The splice calls it on each upstream connection it dials,
 	// once the dial succeeds and before it relays anything, and uses the
 	// connection it returns throughout: for every read, write, half-close
-	// and close. Closing that connection from outside ends the splice,
-	// even one that waits on a silent upstream. The splice still closes
-	// it when it ends, as before, so its Close may run more than once.
+	// and close. Closing that connection from outside ends a splice that
+	// waits on the upstream, even a silent one. A splice whose upstream
+	// has already ended waits on the peer's connection instead, so to end
+	// every splice the owner closes the accepted connection as well. The
+	// splice still closes the upstream when it ends, as before, so its
+	// Close may run more than once.
 	//
 	// The splice passes a clean end of stream on as a half-close, through
 	// CloseWrite. If the returned connection has no CloseWrite but the
