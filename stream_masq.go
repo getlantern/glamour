@@ -44,8 +44,11 @@ type DialMasqueradeConfig struct {
 	// The splice passes a clean end of stream on as a half-close, through
 	// CloseWrite. If the returned connection has no CloseWrite but the
 	// upstream does, the splice half-closes the upstream directly; a
-	// wrapper that has CloseWrite must pass it on. Returning nil fails the
-	// splice and closes both connections.
+	// wrapper that has CloseWrite must pass it on. The splice relays a
+	// wrapped upstream through its Read and Write only, never a ReadFrom
+	// or WriteTo it has, as from an embedded *net.TCPConn, so a wrapper
+	// sees every relayed byte. Returning nil fails the splice and closes
+	// both connections.
 	WrapUpstream func(net.Conn) net.Conn
 }
 
@@ -212,24 +215,31 @@ func wrapUpstream(wrap func(net.Conn) net.Conn, up net.Conn) (net.Conn, error) {
 		up.Close()
 		return nil, errors.New("glamour: WrapUpstream returned no connection")
 	}
-	if _, ok := w.(closeWriter); !ok {
-		if cw, ok := up.(closeWriter); ok {
-			return halfCloseUpstream{w, cw}, nil
-		}
+	// The relay sees only net.Conn's methods and CloseWrite, so io.Copy
+	// can't reach a ReadFrom or WriteTo the wrapper inherits and go around
+	// its Read and Write.
+	if cw, ok := w.(closeWriter); ok {
+		return halfCloseUpstream{w, cw}, nil
 	}
-	return w, nil
+	if cw, ok := up.(closeWriter); ok {
+		return halfCloseUpstream{w, cw}, nil
+	}
+	return wrappedUpstream{w}, nil
 }
 
 type closeWriter interface{ CloseWrite() error }
 
-// halfCloseUpstream is a wrapped upstream that half-closes through the
-// connection it wraps.
+// wrappedUpstream is a wrapped upstream with only net.Conn's methods.
+type wrappedUpstream struct{ net.Conn }
+
+// halfCloseUpstream is a wrapped upstream with only net.Conn's methods and
+// a CloseWrite: the wrapper's, or else the upstream's.
 type halfCloseUpstream struct {
 	net.Conn
-	inner closeWriter
+	cw closeWriter
 }
 
-func (c halfCloseUpstream) CloseWrite() error { return c.inner.CloseWrite() }
+func (c halfCloseUpstream) CloseWrite() error { return c.cw.CloseWrite() }
 
 // spliceRelay writes prefix to up, then copies both ways until both
 // directions end, passing each clean end of stream on as a half-close

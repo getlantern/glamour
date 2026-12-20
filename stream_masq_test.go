@@ -174,3 +174,77 @@ func TestMasqueradeWrapUpstreamNil(t *testing.T) {
 		t.Fatalf("prober: %v", err)
 	}
 }
+
+// tcpCounted is a wrapper that embeds *net.TCPConn, so it inherits its
+// ReadFrom and WriteTo, and counts bytes in Read and Write only.
+type tcpCounted struct {
+	*net.TCPConn
+	read, written atomic.Int64
+}
+
+func (c *tcpCounted) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func (c *tcpCounted) Write(b []byte) (int, error) {
+	n, err := c.TCPConn.Write(b)
+	c.written.Add(int64(n))
+	return n, err
+}
+
+// TestMasqueradeWrapUpstreamTCPEmbed checks a wrapper embedding
+// *net.TCPConn sees every relayed byte both ways: the relay doesn't go
+// around its Read and Write through the ReadFrom and WriteTo it inherits.
+func TestMasqueradeWrapUpstreamTCPEmbed(t *testing.T) {
+	const out, in = 1 << 20, 3 << 19
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	nodeGot := make(chan int64, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			nodeGot <- -1
+			return
+		}
+		defer c.Close()
+		n, _ := io.Copy(io.Discard, c)
+		c.Write(make([]byte, in))
+		nodeGot <- n
+	}()
+	ups := make(chan *tcpCounted, 1)
+	m, err := NewDialMasquerade(DialMasqueradeConfig{Upstreams: []string{l.Addr().String()}, WrapUpstream: func(c net.Conn) net.Conn {
+		w := &tcpCounted{TCPConn: c.(*net.TCPConn)}
+		ups <- w
+		return w
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := tcpPair(t)
+	done := make(chan error, 1)
+	go func() { done <- m.Splice(b, []byte("pre:")) }()
+	a.SetDeadline(time.Now().Add(10 * time.Second))
+	go func() {
+		a.Write(make([]byte, out))
+		a.CloseWrite()
+	}()
+	back, err := io.Copy(io.Discard, a)
+	if err != nil || back != in {
+		t.Fatalf("prober got %d, %v", back, err)
+	}
+	if n := <-nodeGot; n != out+4 {
+		t.Fatalf("node got %d", n)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("splice: %v", err)
+	}
+	up := <-ups
+	if w, r := up.written.Load(), up.read.Load(); w != out+4 || r != in {
+		t.Fatalf("through the wrapper: %d written, %d read; want %d, %d", w, r, out+4, in)
+	}
+}
