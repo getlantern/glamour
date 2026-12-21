@@ -2493,7 +2493,10 @@ correct answer arrives, through the same compile-first and repeat rules.
    transport a Lantern client runs, and the server is a glamour inbound
    (§8.2), so engine specs get their normalizer. G4b's loopback and
    in-country stages are an exception, recorded in §19.10: they run G4a's
-   `glamour-loop`, and the check on this stack waits for G4b2.
+   `glamour-loop`, and the check on this stack waits for G4b2. G4b2's
+   server starts as a stock hysteria2 inbound (§19.4), so until the
+   normalizer joins with §16 phase 3 the check covers only `client_only`
+   and `stock_compatible` specs.
 3. **A full handshake.** A blocked or failed handshake scores zero.
 4. **A data transfer.** After the handshake, the connection carries a
    random 50–100 KB, checked byte for byte. This catches:
@@ -3298,8 +3301,9 @@ scored live.
    handshake and transfer through the same client and server the
    in-country stage uses, so a spec that passes here can run there. That
    is G4a's `glamour-loop` through G4b, as G4a's search already runs it,
-   and `hysteria2x` with the glamour inbound, normalizer included, from
-   G4b2 (§19.10). It rejects the many specs that compile but break
+   and `glamour-eval` on `hysteria2x` from G4b2 (§19.10), first against a
+   stock hysteria2 inbound and with the normalizer once §16 phase 3 adds
+   it (§19.4). It rejects the many specs that compile but break
    the connection, as engine operations can (§3.4), without spending an
    in-country run.
 3. **The ladder.** Every enabled rung of §19.9, in docker. In a live
@@ -3321,7 +3325,8 @@ the stack a Lantern client runs, which is lantern-box's, and glamour stays
 free of lantern-box (§17.4). It has two roles:
 
 - **`glamour-eval server`**, outside the country. It runs the `hysteria2x`
-  inbound with glamour and its normalizer on a pool of ports, and an echo
+  inbound with glamour and its normalizer on a pool of ports (until §16
+  phase 3, a stock inbound: see below), and an echo
   service behind it, and logs when each run's datagrams arrive. Its
   certificate is self-signed for a domain the country's censor blocks, and
   the client pins it (`pinServerCert`, §8.3) and sends that domain as its
@@ -3338,9 +3343,10 @@ free of lantern-box (§17.4). It has two roles:
   cuts the ClientHello in the middle of the SNI by default, and that alone
   evades the GFW (§8.1, §4.8). With it on, the unshaped control would pass
   in China, and every search would measure glamour on top of an evasion
-  already present. The harness's client therefore turns SNI cutting and
-  Chrome parroting off, which needs an option in lantern-box's QUIC
-  options (G4b2). A spec that wins is checked again on the production stack
+  already present. The harness's client therefore turns SNI cutting off,
+  with quic-go's process-wide switch in the harness's own process (below);
+  Chrome parroting is already off in `hysteria2x`. A per-connection option
+  waits for the move to photon. A spec that wins is checked again on the production stack
   at confirmation, since that is what users run. Under G4b, whose
   confirmation runs still use `glamour-loop` (§19.10), that check moves to
   G4b2, and no G4b elite becomes a track (G4d) without it.
@@ -3397,9 +3403,13 @@ that isn't done, and the first `glamour-eval` (G4b2) stands in for them:
 - **A stock server.** Until the `hysteria2x` inbound has the Initial
   normalizer (§16 phase 3, §3.4), `glamour-eval server` runs a stock
   hysteria2 inbound, with the stock obfs a `stock_compatible` spec matches.
-  A stock server closes the connection on an `engine` spec's Initials, so
-  only `client_only` and `stock_compatible` specs are searched in country,
-  the classes the `hysteria2x` outbound accepts against a stock inbound.
+  A stock server closes the connection on the Initials an `engine` spec's
+  Initial operations produce (§3.4), and it can't undo custom framing,
+  such as `utpshape`'s, at all. So only `client_only` and
+  `stock_compatible` specs are searched in country, the classes the
+  `hysteria2x` outbound accepts against a stock inbound, and the
+  production-stack check covers server-dependent specs only once the
+  normalizer joins.
   The known-good control's framing builtin must then be a
   `stock_compatible` one, such as `salamander-compat`. The server keeps a
   place for the normalizer between its socket and the inbound, and refuses
@@ -3473,7 +3483,7 @@ points, dates, controls and timings. Before one becomes a track:
 | G4a | The fork emits specs: the spec-as-candidate scenario, the generated prompt from `glamour vocab`, the compile stage and the loopback stage. In glamour, `glamour check --max-level` and a `Program` method listing the vocab entries a spec uses. A search runs end to end against OpenGFW in docker, with no VPS |
 | G4a2 | The censor ladder (§19.9): CensorLab as the docker censor, with scripts for the measured GFW and TSPU and for stronger hypothetical censors, and OpenGFW kept as one rung |
 | G4b | The in-country stage behind the ladder's gate (§19.10), first with G4a's `glamour-loop` as the in-country client: the gate, the sample of gate failures, the coordinator with ports, controls and onset, and China vantage points provisioned per run through Alibaba Cloud |
-| G4b2 | `glamour-eval` client and server in lantern-box, on `hysteria2x`, with a QUIC option turning off SNI cutting and Chrome parroting for the harness's client, once lantern-box's `hysteria2x` has glamour; it replaces `glamour-loop` in the in-country stage and unblocks `next-shape` (§19.9) |
+| G4b2 | `glamour-eval` client and server in lantern-box: the client on the `hysteria2x` outbound with glamour, SNI cutting off through quic-go's process-wide switch and Chrome parroting already off; the server a stock hysteria2 inbound, so only `client_only` and `stock_compatible` specs, until the normalizer joins with §16 phase 3 (§19.4). It replaces `glamour-loop` in the in-country stage and unblocks `next-shape` (§19.9) |
 | G4c | Russia, starting on a standing machine and then at a second ISP, then the confirmation vantage points; the DNS scenario on `DNSClient` (§17.7: scored by the right answer) |
 | G4d | The path to a track: the evidence export, review, canary tracks through lantern-cloud, and the weekly regression |
 | Later | Iran, once a vantage point is sourced and `next-sni` is enabled, since an Iran scenario gates on it (§19.10); TLS over TCP once G3c2 opens ClientHello content, and G5's stream framing as a search space once it ships |
@@ -3776,7 +3786,10 @@ client stack isn't the one users run. G4b's elites are therefore
 evidence about the censor, not about the production stack: the
 production-stack check §19.4 and §17.7 require waits for G4b2, when
 `glamour-eval` replaces `glamour-loop`, and no G4b elite becomes a track
-(G4d) before it passes that check. The
+(G4d) before it passes that check. G4b2's server starts as a stock
+hysteria2 inbound, so its check covers `client_only` and
+`stock_compatible` specs; server-dependent specs wait for the normalizer
+(§16 phase 3, §19.4). The
 in-country stage builds on G4a2's harness changes, the late exchange and
 the oversized-datagram check, but G4b still has to add what a real censor
 needs and a docker rung doesn't: §19.4's datagram traces, probes and
