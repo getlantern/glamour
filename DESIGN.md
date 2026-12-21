@@ -3391,6 +3391,32 @@ puts on the wire for its fixed transfer against the unshaped baseline's, so
 injected, duplicated and padded traffic counts. `MaxOverhead` covers only
 framing headers and tails, and would score every rule spec alike.
 
+**The first `glamour-eval`.** Two parts of the harness above wait on work
+that isn't done, and the first `glamour-eval` (G4b2) stands in for them:
+
+- **A stock server.** Until the `hysteria2x` inbound has the Initial
+  normalizer (§16 phase 3, §3.4), `glamour-eval server` runs a stock
+  hysteria2 inbound, with the stock obfs a `stock_compatible` spec matches.
+  A stock server closes the connection on an `engine` spec's Initials, so
+  only `client_only` and `stock_compatible` specs are searched in country,
+  the classes the `hysteria2x` outbound accepts against a stock inbound.
+  The known-good control's framing builtin must then be a
+  `stock_compatible` one, such as `salamander-compat`. The server keeps a
+  place for the normalizer between its socket and the inbound, and refuses
+  `engine` specs until it is filled.
+- **SNI cutting off by environment.** Rather than through an option in
+  lantern-box's QUIC options, the client turns quic-go's ClientHello
+  scrambling off with quic-go's process-wide environment variable,
+  `QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING`, set as the process starts. A
+  process-wide switch would be wrong in a Lantern client, whose other QUIC
+  connections should keep the cut, but `glamour-eval` is a dedicated
+  process that runs only the harness's connections, so it is acceptable
+  there. It is the harness's one QUIC-stack knob, behind one function.
+- **Then photon.** The QUIC stack under `hysteria2x` is expected to move
+  from quic-go to photon, Lantern's own QUIC implementation, which will
+  carry such knobs per connection, as options rather than the process's
+  environment. The harness's switch moves to that option then.
+
 ### 19.5 Vantage points and validation
 
 Datacenter VPSes are where the search runs, not where it ends. A
