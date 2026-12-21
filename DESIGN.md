@@ -3267,7 +3267,7 @@ sequenceDiagram
     GC-->>CV: class, level, overhead or the compile error
     Note over CV: canonical hash, reused within the run and day
     CV->>LB: stage 2, a full transfer with no censor
-    LB-->>CV: works through the real stack and normalizer?
+    LB-->>CV: works through the harness stack?<br/>normalizer from §16 phase 3
     CV->>LD: stage 3, every enabled rung
     LD-->>CV: per-rung verdicts, the gate's decision
     CV->>CO: stage 4, a gate pass or a sampled failure
