@@ -3374,7 +3374,10 @@ CircumVolve's remote mode does today. It owns three things:
     `Versions` patch (§8.1) lands.
 
   If either control goes the wrong way, the batch is void: its candidates
-  get no score, and are queued again, rather than scored on noise.
+  get no score, and are queued again, rather than scored on noise. So is a
+  batch any of whose servers fails to start, or exits before its runs end.
+  Each spec has its own server, so the controls passing says nothing about
+  a candidate's, and runs against a dead server time out as a block does.
 - **Onset.** §17.7 asks for a final exchange after the measured block
   onset. The coordinator measures it from the failing control, whose
   client keeps a timestamped trace of every datagram it sends, each
