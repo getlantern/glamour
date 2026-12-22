@@ -3405,9 +3405,10 @@ that isn't done, and the first `glamour-eval` (G4b2) stands in for them:
   hysteria2 inbound, configured for its spec's class as in §2's table. A
   `client_only` spec, the empty control included, gets a plain inbound with
   no obfs, and a `stock_compatible` one an inbound with the native obfs it
-  matches. Each batch starts its own server process on its own ports, so
-  the empty control never meets an inbound that expects obfs, where it
-  would fail with no censor on the path.
+  matches. Each spec in a batch, controls included, runs against its own
+  server process on its own ports, so the empty control never meets an
+  inbound that expects obfs, where it would fail with no censor on the
+  path.
   A stock server closes the connection on the Initials an `engine` spec's
   Initial operations produce (§3.4), and it can't undo custom framing,
   such as `utpshape`'s, at all. So only `client_only` and
